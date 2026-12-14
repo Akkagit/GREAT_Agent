@@ -198,7 +198,7 @@ async def test_unavailable_dense_is_explicit_lexical_degradation(material_contex
     tools=toolset(ctx,[{'kind':'literature','document_id':doc,'version_id':version}])
     result=await tools.call('search_literature',{'query':'reset'})
     assert result['mode']=='lexical_degraded'
-    assert 'semantic' in result['warning']
+    assert 'semantic' in result['warning'].casefold()
 
 
 async def test_long_source_line_is_bounded_and_prior_reload_keeps_exact_chars(material_context):

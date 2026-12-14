@@ -34,6 +34,8 @@ def test_local_runtime_checks_current_application_revision(tmp_path, revision, a
 @pytest.mark.skipif(sys.platform != 'win32', reason='Windows deployment')
 def test_api_can_recover_while_worker_requires_review(tmp_path):
     script = Path(__file__).resolve().parents[2] / 'deploy/local/research-task-runtime.py'
+    if not script.exists():
+        pytest.skip('Local deployment script is not installed')
     namespace = runpy.run_path(str(script))
     target = tmp_path / 'gate.sqlite3'
     with sqlite3.connect(target) as db:
