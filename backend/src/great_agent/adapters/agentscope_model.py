@@ -21,6 +21,7 @@ from great_agent.adapters.model_provider import (
     canonicalize_station_selection,
 )
 from great_agent.config import ModelSettings
+from great_agent.adapters.model_streaming import send_with_preview
 from great_agent.domain.plans import ExperimentSpec
 
 
@@ -40,7 +41,8 @@ class _ClientTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         # The surrounding AsyncExitStack owns and closes this client. Its
         # normal transport=None path retains HTTPS_PROXY/NO_PROXY semantics.
-        return await self._client.send(request, stream=True)
+        from great_agent.monitoring.usage import tracked_send
+        return await tracked_send(self._client, request, send_with_preview)
 
 
 class _SingleRequestTransport(httpx.AsyncBaseTransport):

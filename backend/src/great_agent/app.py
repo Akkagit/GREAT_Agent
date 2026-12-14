@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
+from great_agent.frontend_delivery import FrontendStaticFiles
 from contextlib import asynccontextmanager
 import mimetypes
 
@@ -58,7 +58,20 @@ def create_app(
 
     app = FastAPI(title="GREAT Agent", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
+    from great_agent.monitoring.usage import UsageStore, UsageMiddleware
+    app.state.usage_store = UsageStore(settings.database_path)
+    app.add_middleware(UsageMiddleware, store=app.state.usage_store)
+    if settings.web_auth_enabled:
+        from great_agent.web_auth import install_web_auth
+
+        install_web_auth(
+            app, settings.project_root,
+            database_path=settings.database_path.with_name("web_auth.db"),
+            local_port=settings.port,
+        )
     app.include_router(diagnostics_router)
+    from great_agent.api.usage import router as usage_router
+    app.include_router(usage_router)
     if services is not None:
         app.state.services = services
         app.include_router(experiments_router)
@@ -170,6 +183,6 @@ def create_app(
 
     frontend_dist = settings.project_root / "frontend" / "dist"
     if frontend_dist.is_dir():
-        app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")
+        app.mount("/", FrontendStaticFiles(directory=frontend_dist, html=True), name="frontend")
 
     return app

@@ -4,6 +4,9 @@
 # with `caddy hash-password`. Add/remove rows here to invite/revoke people.
 # Official syntax: https://caddyserver.com/docs/caddyfile/directives/basic_auth
 {$TRIAL_HOST} {
+    # Device clients use their own scoped bearer token, not gateway Basic Auth.
+    # Keep this list exact: account authorization/management stays protected.
+    @connector_device path /api/v1/tool-bridge/device/* /api/v1/connectors/device/*
     # GET/HEAD/OPTIONS are read-only. Every other method requires the exact
     # HTTPS Origin, including requests to uploads, models, tasks and cancel APIs.
     # An absent, null, HTTP or foreign Origin fails this matcher check.
@@ -15,6 +18,16 @@
     # Preserve ordering: authentication covers every path, including diagnostics,
     # static assets, PDFs, health probes and event streams, before proxying.
     route {
+        handle @connector_device {
+            reverse_proxy 127.0.0.1:18765 {
+                # Preserve Authorization. The application validates device/code,
+                # Host, owner, enabled account, grant, lease and upload limits.
+                transport http {
+                    response_header_timeout 60s
+                }
+            }
+        }
+        handle {
         basic_auth {
             trial_admin {$TRIAL_ADMIN_HASH}
             invitee_01 {$TRIAL_INVITEE_01_HASH}
@@ -27,6 +40,7 @@
         reverse_proxy 127.0.0.1:18765 {
             # The backend does not need the user's reusable Basic Auth secret.
             header_up -Authorization
+        }
         }
     }
 }

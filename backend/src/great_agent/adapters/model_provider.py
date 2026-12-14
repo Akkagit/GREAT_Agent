@@ -16,6 +16,18 @@ class ModelTimeout(ModelProviderError):
     """Raised when the configured model does not answer in time."""
 
 
+class ModelContextBudgetError(ModelProviderError):
+    """Local input limits rejected the turn before an upstream model request."""
+
+
+class ModelAnswerValidationError(ModelProviderError):
+    """A response failed format or evidence validation, not service connectivity."""
+
+
+class ModelOutputTruncatedError(ModelProviderError):
+    """The provider stopped because the bounded output length was exhausted."""
+
+
 class InvalidModelJson(ModelProviderError):
     """Raised when a model response is not valid JSON."""
 
@@ -24,12 +36,15 @@ class InvalidModelSchema(ModelProviderError):
     """Raised when model JSON does not match the allowed plan schema."""
 
 
-ModelErrorCategory = Literal["schema", "invalid_json", "timeout", "provider"]
+ModelErrorCategory = Literal["schema", "invalid_json", "timeout", "provider", "context_budget", "answer_validation", "output_truncated"]
 MODEL_ERROR_MESSAGES = {
     "schema": "模型建议未通过计划校验，请重试。",
     "invalid_json": "模型返回格式无效，请重试。",
     "timeout": "模型响应超时，请稍后重试。",
     "provider": "模型服务暂时不可用，请稍后重试。",
+    "context_budget": "本轮文献、历史或技能内容超过上下文预算，请减少所选技能、缩小问题范围或开启新对话。",
+    "answer_validation": "模型回答未通过格式或引用校验，请重试。",
+    "output_truncated": "回答过长被截断，请缩小范围或分段提问。",
 }
 
 

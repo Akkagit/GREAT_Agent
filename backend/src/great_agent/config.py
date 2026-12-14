@@ -78,10 +78,18 @@ class ResearchSettings(BaseModel):
     poll_interval_seconds: float = Field(default=0.5, gt=0, le=10)
 
 
+class SolverConfigurationSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    max_file_bytes: int = Field(default=256 * 1024**2, ge=1, le=2 * 1024**3)
+    max_files: int = Field(default=1000, ge=1, le=10000)
+    max_total_bytes: int = Field(default=4 * 1024**3, ge=1, le=100 * 1024**3)
+
+
 class AppSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: Literal["local"] = "local"
+    web_auth_enabled: bool = False
     project_root: Path
     run_root: Path
     database_path: Path
@@ -94,6 +102,7 @@ class AppSettings(BaseModel):
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     research: ResearchSettings = Field(default_factory=ResearchSettings)
     pppflt: PppfltSettings
+    solver_configuration: SolverConfigurationSettings = Field(default_factory=SolverConfigurationSettings)
 
     @classmethod
     def load(cls, path: Path, environ: Mapping[str, str]) -> AppSettings:

@@ -6,6 +6,9 @@ import { ConfigProvider } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import { workbenchTheme } from './theme'
 import './antd-workbench.css'
+import { installAuthClient } from './authClient'
+
+installAuthClient()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
