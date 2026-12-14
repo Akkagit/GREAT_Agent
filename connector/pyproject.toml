@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling==1.30.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "great-connector"
+version = "0.2.2"
+description = "User-scoped GREAT desktop connector and supervised MCP runtime"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+  "great-connector-contracts==1.0.0",
+  "httpx==0.28.1",
+  "mcp==2.3.0",
+  "jsonschema==4.26.0",
+  "cryptography==50.0.2",
+  "pystray==0.19.5",
+  "Pillow==12.0.0",
+  "pywin32==311; sys_platform == 'win32'",
+]
+
+[dependency-groups]
+dev = ["pytest==9.1.1", "pytest-asyncio==1.3.0"]
+build = ["pyinstaller==6.22.3"]
+
+[project.scripts]
+great-connector = "great_connector.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/great_connector"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+
+[tool.uv.sources]
+great-connector-contracts = { path = "../packages/connector-contracts", editable = true }
+

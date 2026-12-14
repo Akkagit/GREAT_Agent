@@ -1,0 +1,29 @@
+.zotero-device-wizard { display: grid; gap: 20px; min-width: 0; color: var(--text-primary, #17243b); }
+.zotero-device-wizard h3 { margin: 0 0 8px; font-size: 20px; }
+.zotero-device-wizard h4 { margin: 0; font-size: 15px; }
+.zotero-device-wizard p { margin: 0; line-height: 1.7; }
+.zotero-device-wizard header p, .zotero-device-lifecycle, .zotero-device-instruction > p { color: var(--text-muted, #68778f); font-size: 13px; }
+.zotero-device-steps { display: flex; list-style: none; padding: 0; margin: 0; gap: 20px; border-bottom: 1px solid #dce3ef; }
+.zotero-device-steps li { padding: 0 0 14px; display: flex; align-items: center; gap: 8px; color: #71809a; font-size: 13px; border-bottom: 2px solid transparent; }
+.zotero-device-steps li[aria-current] { color: #244adc; border-color: #244adc; font-weight: 600; }
+.zotero-device-steps span { display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid #d7e0ef; border-radius: 50%; flex-shrink: 0; }
+.zotero-device-steps li[aria-current] span { border-color: #244adc; background: #f2f6ff; }
+.zotero-device-body, .zotero-device-instruction, .zotero-device-advanced { display: grid; gap: 14px; min-width: 0; }
+.zotero-device-instruction { padding: 18px; border: 1px solid #dce3ef; border-radius: 8px; background: #fff; }
+.zotero-device-instruction > .ant-btn { justify-self: start; }
+.zotero-device-instruction label:not(.ant-checkbox-wrapper), .zotero-device-advanced label { display: grid; gap: 7px; font-size: 13px; }
+.skills-manager .zotero-device-wizard label.ant-checkbox-wrapper { display: inline-flex; align-items: flex-start; gap: 0; }
+.zotero-device-instruction .ant-select { width: 100%; }
+.zotero-command-shell select { width: 100%; min-width: 0; padding: 9px; border: 1px solid #cbd5e1; border-radius: 5px; background: white; color: #17243b; }
+.zotero-device-instruction summary { cursor: pointer; font-size: 13px; color: #244adc; padding: 4px 0; }
+.zotero-device-advanced { padding-top: 12px; }
+.zotero-device-command { border: 1px solid #dce3ef; border-radius: 6px; overflow: hidden; }
+.zotero-device-command > div { padding: 10px 12px; display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; background: #f7f9fd; }
+.zotero-device-command pre { margin: 0; padding: 14px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; font-size: 12px; user-select: text; }
+.zotero-device-command > p { padding: 0 12px 12px; font-size: 12px; color: #9b5b0f; }
+.zotero-device-code { display: grid; gap: 10px; background: #f3f7ff; border: 1px solid #dce6fb; border-radius: 6px; padding: 16px; }
+.zotero-device-code code { font-size: 17px; font-weight: 600; letter-spacing: .04em; color: #244adc; overflow-wrap: anywhere; }
+.zotero-device-code span, .zotero-device-code p { font-size: 12px; color: #68778f; }
+.zotero-device-code > .ant-btn { justify-self: start; }
+.zotero-device-footer { display: flex; justify-content: flex-end; gap: 10px; padding-top: 18px; border-top: 1px solid #dce3ef; flex-wrap: wrap; }
+@media (max-width: 600px) { .zotero-device-steps { gap: 12px; }.zotero-device-steps li { gap: 5px; font-size: 12px; }.zotero-device-instruction { padding: 14px; }.zotero-device-footer { justify-content: center; }.zotero-device-wizard { gap: 16px; } }

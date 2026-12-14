@@ -1,0 +1,35 @@
+.zotero-source-choice, .zotero-setup { min-width: 0; display: grid; gap: 18px; }
+.zotero-wizard-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.zotero-wizard-heading h3 { color: #17243b; margin: 5px 0 0; font-size: 21px; }
+.zotero-eyebrow { font-size: 12px; color: #527098; }
+.zotero-location-card { display: flex; align-items: center; gap: 14px; width: 100%; border: 1px solid #d7dee9; border-radius: 8px; padding: 19px 16px; color: #17243b; background: #fff; text-align: left; font: inherit; cursor: pointer; }
+.zotero-location-card.is-recommended { border-color: #9ab1f7; background: #f7f9ff; }
+.zotero-location-card:hover { border-color: #3154d8; background: #f4f7ff; }
+.zotero-location-card:focus-visible { outline: 2px solid #3154d8; outline-offset: 3px; }
+.zotero-location-number { color: #8493a9; font-size: 13px; align-self: flex-start; padding-top: 4px; }
+.zotero-location-card > div { flex: 1; min-width: 0; }
+.zotero-location-card strong { font-size: 16px; }
+.zotero-location-card p { margin: 8px 0 5px; line-height: 1.65; }
+.zotero-location-card div > span, .zotero-field-note { font-size: 12px; color: #647188; line-height: 1.7; }
+.zotero-import-note { padding: 12px 14px; background: #f4f6f9; border-radius: 5px; font-size: 13px; color: #527098; line-height: 1.7; margin: 0; }
+.zotero-back-link { width: fit-content; border: 0; background: transparent; color: #3154d8; padding: 0; cursor: pointer; font: inherit; font-size: 13px; }
+.zotero-steps { display: flex; list-style: none; padding: 0 0 16px; margin: 0; border-bottom: 1px solid #dce3ef; gap: 12px; }
+.zotero-steps li { flex: 1; font-size: 12px; color: #647188; display: flex; align-items: center; gap: 7px; }
+.zotero-steps li > span { display: inline-grid; place-items: center; width: 23px; height: 23px; flex-shrink: 0; border: 1px solid #d2dbe9; border-radius: 50%; }
+.zotero-steps li[aria-current=step] { color: #244adc; font-weight: 600; }
+.zotero-steps li[aria-current=step] > span { background: #244adc; color: white; border-color: #244adc; }
+.zotero-steps li.is-complete > span { background: #edf2ff; color: #244adc; }
+.zotero-step-content { display: grid; gap: 16px; min-width: 0; }
+.zotero-step-content h4 { font-size: 18px; color: #17243b; margin: 0; }
+.zotero-step-content p { margin: 0; line-height: 1.75; }
+.zotero-facts { margin: 0; display: grid; gap: 15px; padding: 18px; background: #f7f9fc; border-radius: 7px; }
+.zotero-facts dt { color: #17243b; font-weight: 600; font-size: 13px; margin-bottom: 6px; }
+.zotero-facts dd { margin: 0; color: #52627b; font-size: 13px; line-height: 1.7; }
+.zotero-wizard-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; padding-top: 12px; }
+.zotero-wizard-actions button { min-width: 108px; }
+.zotero-success-mark { background: #eef7f1; color: #368358; width: 42px; height: 42px; display: grid; place-items: center; font-size: 25px; border-radius: 50%; }
+.zotero-setup summary { cursor: pointer; color: #527098; margin-bottom: 12px; }
+.zotero-empty { border: 1px dashed #d7dee9; border-radius: 8px; padding: 20px; color: #647188; }
+.zotero-empty h3 { margin: 0 0 8px; color: #17243b; font-size: 15px; }
+.zotero-empty p { margin: 0; line-height: 1.7; }
+@media (max-width: 480px) { .zotero-location-card { padding: 16px 12px; gap: 10px; } .zotero-steps { gap: 5px; } .zotero-steps li { gap: 5px; } .zotero-wizard-heading h3 { font-size: 18px; } }

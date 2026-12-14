@@ -1,0 +1,24 @@
+.zotero-tools, .zotero-browser, .zotero-library { display: grid; gap: 16px; font-family: var(--app-font); min-width: 0; }
+.zotero-heading, .zotero-attachment { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.zotero-heading h2 { margin: 0 0 6px; font-size: 20px; }
+.zotero-heading span, .zotero-connection p, .zotero-result span { color: var(--text-muted, #68778f); }
+.zotero-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.zotero-actions .ant-select { min-width: 210px; }
+.zotero-connection, .zotero-form, .zotero-attachments { padding: 16px; border: 1px solid #dce3ef; border-radius: 12px; background: #fff; min-width: 0; }
+.zotero-form { display: grid; gap: 14px; }
+.zotero-form label { display: grid; gap: 6px; min-width: 0; }
+.zotero-form .ant-select, .zotero-library .ant-select { width: 100%; }
+.zotero-form-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.zotero-search { display: grid; grid-template-columns: minmax(150px, 1fr) minmax(180px, 2fr) minmax(100px, 1fr) auto; gap: 8px; }
+.zotero-results { display: grid; gap: 8px; max-height: 440px; overflow: auto; }
+.zotero-result { display: grid; gap: 6px; width: 100%; text-align: left; padding: 12px 14px; border: 1px solid #e3e8f2; border-radius: 10px; background: #fff; font: inherit; color: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.zotero-result:hover, .zotero-result.is-selected { background: #f2f6ff; border-color: #8099f6; }
+.zotero-result:focus-visible { outline: 2px solid #3154d8; outline-offset: 2px; }
+.zotero-attachments h3 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.zotero-attachment { padding: 10px 0; border-top: 1px solid #eef1f6; }
+.zotero-attachment span, .zotero-connection { overflow-wrap: anywhere; }
+.zotero-attachment button { flex-shrink: 0; }
+.knowledge-source-tabs { display: flex; gap: 6px; margin-bottom: 16px; }
+.knowledge-source-tabs button { border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 8px 12px; font: inherit; cursor: pointer; }
+.knowledge-source-tabs button[aria-pressed="true"] { color: #244adc; border-bottom-color: #244adc; }
+@media (max-width: 760px) { .zotero-search { grid-template-columns: 1fr; } .zotero-form-pair { grid-template-columns: 1fr; } }

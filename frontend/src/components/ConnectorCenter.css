@@ -1,0 +1,63 @@
+.connector-center { --connector-line: #dbe3ed; --connector-ink: #172b43; --connector-muted: #64748b; display: grid; gap: 22px; min-width: 0; color: var(--connector-ink); font-family: var(--app-font); }
+.connector-header { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 5px 0 0; }
+.connector-header h2 { margin: 6px 0 8px; font-size: 25px; font-weight: 650; letter-spacing: -.6px; }
+.connector-header p { margin: 0; color: var(--connector-muted); font-size: 13px; line-height: 1.7; }
+.connector-eyebrow { font-size: 10px; font-weight: 700; letter-spacing: 1.7px; color: #52708c; }
+.connector-tabs { display: flex; gap: 24px; border-bottom: 1px solid var(--connector-line); }
+.connector-tabs button { display: inline-flex; align-items: center; gap: 8px; padding: 11px 0; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--connector-muted); font: inherit; font-size: 13px; cursor: pointer; }
+.connector-tabs button[aria-pressed="true"] { border-bottom-color: #2457af; color: #1f4d9b; font-weight: 600; }
+.connector-tabs button span { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 4px; background: #edf2f8; font-size: 11px; }
+.connector-tabs button:focus-visible, .connector-center a:focus-visible, .connector-center summary:focus-visible { outline: 2px solid #2457af; outline-offset: 4px; }
+.connector-assistant { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 24px; padding: 20px 22px; border: 1px solid #cad9e9; border-left: 3px solid #527fa8; border-radius: 6px; background: #f5f8fc; }
+.connector-assistant h3 { margin: 0 0 7px; font-size: 15px; }
+.connector-assistant p { margin: 0; color: var(--connector-muted); font-size: 12px; line-height: 1.8; }
+.connector-assistant > a, .connector-assistant > .connector-muted { grid-column: 1 / -1; justify-self: start; font-size: 12px; }
+.connector-assistant > details { grid-column: 1 / -1; font-size: 12px; line-height: 1.8; }
+.connector-assistant > details summary { cursor: pointer; color: #2457af; }
+.connector-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.connector-actions a { font-size: 12px; }
+.connector-muted { color: var(--connector-muted, #64748b); font-size: 12px; }
+.connector-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 16px; }
+.connector-section-heading h3 { margin: 0; font-size: 15px; }
+.connector-empty { padding: 30px 24px; text-align: center; border: 1px dashed var(--connector-line); border-radius: 6px; color: var(--connector-muted); font-size: 13px; line-height: 1.8; }
+.connector-empty > span { display: inline-grid; place-items: center; width: 36px; height: 36px; border: 1px solid #d6e0eb; border-radius: 8px; background: #f5f8fc; color: #52708c; font-size: 22px; }
+.connector-empty h3 { color: var(--connector-ink); font-size: 15px; font-weight: 600; }
+.connector-service { display: flex; align-items: flex-start; gap: 16px; padding: 19px 0; border-bottom: 1px solid var(--connector-line); }
+.connector-service-mark { display: grid; place-items: center; flex: 0 0 39px; height: 39px; background: #f8eeee; border: 1px solid #ead9d9; border-radius: 6px; color: #ab4244; font-family: Georgia, serif; font-size: 23px; }
+.connector-service-mark.is-legacy { color: #64748b; border-color: #dbe3ed; background: #f4f6f9; }
+.connector-service-main { flex: 1; min-width: 0; }
+.connector-service-title { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.connector-service h4, .connector-device h4 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.connector-service p, .connector-device p { margin: 7px 0 10px; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.connector-device { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 18px 0; border-bottom: 1px solid var(--connector-line); }
+.connector-device h4 .ant-tag { margin-left: 9px; }
+.connector-device p { color: var(--connector-muted); }
+.connector-binding { padding: 22px; border: 1px solid #cbd9e8; border-radius: 6px; background: #fff; }
+.connector-launch-status { margin-bottom: 18px; border-left: 2px solid #7c9bb9; padding-left: 12px; color: var(--connector-muted); font-size: 12px; line-height: 1.8; }
+.connector-launch-status p { margin: 4px 0; }
+.connector-code-form { display: grid; gap: 8px; font-size: 13px; }
+.connector-code-form > div { display: flex; gap: 10px; max-width: 360px; }
+.connector-code-form .ant-input { font-family: ui-monospace, Consolas, monospace; letter-spacing: 2px; }
+.connector-code-form p { margin: 0; color: var(--connector-muted); font-size: 12px; }
+.connector-authorization { display: grid; gap: 14px; margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--connector-line); font-size: 13px; line-height: 1.8; }
+.connector-authorization dl { display: grid; gap: 8px; margin: 0; }
+.connector-authorization dl > div { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 10px; }
+.connector-authorization dt { color: var(--connector-muted); }
+.connector-authorization dd, .connector-authorization p { margin: 0; overflow-wrap: anywhere; }
+.connector-advanced { display: grid; gap: 20px; }
+.connector-advanced > p { font-size: 13px; color: var(--connector-muted); margin: 0; line-height: 1.8; }
+.connector-add-form, .connector-library { display: grid; gap: 18px; }
+.connector-add-form label, .connector-import-target label { display: grid; gap: 7px; font-size: 13px; }
+.connector-add-form details { display: grid; gap: 10px; font-size: 13px; }
+.connector-add-form details label { margin-top: 12px; }
+.connector-add-form p, .connector-import-target p { font-size: 12px; color: #64748b; line-height: 1.8; margin: 0; }
+.connector-import-target { display: grid; gap: 12px; padding: 14px; background: #f5f8fc; border: 1px solid #dbe3ed; border-radius: 6px; }
+.connector-import-target .ant-select { width: 100%; }
+@media (max-width: 740px) {
+  .connector-header { align-items: flex-start; gap: 12px; }
+  .connector-header h2 { font-size: 22px; }
+  .connector-assistant { grid-template-columns: 1fr; padding: 16px; }
+  .connector-device { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .connector-binding { padding: 16px; }
+  .connector-tabs { gap: 20px; }
+}

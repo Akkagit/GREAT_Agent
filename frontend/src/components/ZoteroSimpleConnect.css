@@ -1,0 +1,17 @@
+.zotero-simple { display: grid; gap: 20px; min-width: 0; color: #17243b; }
+.zotero-simple h3 { margin: 6px 0 10px; font-size: 22px; line-height: 1.4; }
+.zotero-simple p { margin: 0; line-height: 1.7; color: #647188; font-size: 13px; }
+.zotero-simple-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 0; border: 1px solid #dce3ef; border-radius: 8px; overflow: hidden; }
+.zotero-simple-steps li { display: flex; gap: 14px; padding: 18px; align-items: flex-start; }
+.zotero-simple-steps li + li { border-top: 1px solid #e7ecf3; }
+.zotero-simple-steps li > span { flex-shrink: 0; display: grid; place-items: center; color: #3154d8; width: 27px; height: 27px; border-radius: 50%; background: #eef3ff; font-size: 13px; }
+.zotero-simple-steps strong { font-size: 14px; line-height: 1.7; }
+.zotero-simple-steps p { margin-top: 5px; overflow-wrap: anywhere; }
+.zotero-simple footer { display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; padding-top: 8px; }
+.zotero-simple footer button { min-width: 116px; height: 39px; }
+.zotero-simple-wait { display: flex; gap: 12px; padding: 16px; background: #f5f8ff; border: 1px solid #dce5fb; border-radius: 7px; font-size: 14px; }
+.zotero-wait-dot { flex-shrink: 0; margin-top: 7px; width: 8px; height: 8px; border-radius: 50%; background: #3154d8; animation: zotero-pulse 1.6s ease-in-out infinite; }
+.zotero-simple-existing { padding-top: 16px; border-top: 1px solid #e4e9f1; }
+@keyframes zotero-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .zotero-wait-dot { animation: none; } }
+@media (max-width: 480px) { .zotero-simple-steps li { padding: 15px 12px; gap: 10px; } .zotero-simple h3 { font-size: 20px; } }
