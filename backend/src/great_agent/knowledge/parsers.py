@@ -39,8 +39,8 @@ def _unique_locations(elements: list[Element]) -> list[Location]:
     return result
 
 
-def _split_long_paragraph(text: str) -> list[str]:
-    if estimate_tokens(text) <= TARGET_TOKENS:
+def _split_long_paragraph(text: str, target: int) -> list[str]:
+    if estimate_tokens(text) <= target:
         return [text]
     # Prefer sentence boundaries; a pathological long sentence falls back to words.
     units = re.split(r"(?<=[.!?。！？])\s+", text)
@@ -48,20 +48,20 @@ def _split_long_paragraph(text: str) -> list[str]:
         units = re.findall(r"\S+\s*", text)
     pieces, current = [], ""
     for unit in units:
-        if estimate_tokens(unit) > TARGET_TOKENS:
+        if estimate_tokens(unit) > target:
             if current:
                 pieces.append(current.strip())
                 current = ""
             # CJK/no-whitespace text must still respect the estimated token budget.
             segment = ""
             for char in unit:
-                if estimate_tokens(segment + char) > TARGET_TOKENS:
+                if estimate_tokens(segment + char) > target:
                     pieces.append(segment)
                     segment = ""
                 segment += char
             if segment:
                 current = segment
-        elif current and estimate_tokens(current + " " + unit) > TARGET_TOKENS:
+        elif current and estimate_tokens(current + " " + unit) > target:
             pieces.append(current.strip())
             current = unit
         else:
@@ -71,7 +71,7 @@ def _split_long_paragraph(text: str) -> list[str]:
     return pieces
 
 
-def _chunks(elements: list[Element]) -> list[Chunk]:
+def chunk_elements(elements: list[Element], target=TARGET_TOKENS, overlap_limit=OVERLAP_TOKENS) -> list[Chunk]:
     chunks: list[Chunk] = []
     pending: list[tuple[Element, str, bool]] = []
     section = None
@@ -82,7 +82,7 @@ def _chunks(elements: list[Element]) -> list[Chunk]:
         value = "\n\n".join(text for _, text, _ in parts).strip()
         if not value:
             return
-        if kind != "text" and estimate_tokens(value) > TARGET_TOKENS:
+        if kind != "text" and estimate_tokens(value) > target:
             flags.append("oversized_atomic_block")
         chunks.append(Chunk(ordinal=len(chunks), kind=kind, section=owners[0].section,
                             text=value, locations=_unique_locations(owners),
@@ -113,27 +113,27 @@ def _chunks(elements: list[Element]) -> list[Chunk]:
                     continue
                 neighbor = elements[neighbor_index]
                 if (neighbor.kind in {"paragraph", "caption"} and neighbor.section == element.section
-                        and estimate_tokens(neighbor.text) <= OVERLAP_TOKENS):
+                        and estimate_tokens(neighbor.text) <= overlap_limit):
                     if neighbor_index < index:
                         parts.insert(0, (neighbor, neighbor.text, True))
                     else:
                         parts.append((neighbor, neighbor.text, True))
             emit(parts, element.kind)
             continue
-        pieces = _split_long_paragraph(element.text)
+        pieces = _split_long_paragraph(element.text, target)
         for piece in pieces:
             complete = len(pieces) == 1
             pending_text = "\n\n".join(text for _, text, _ in pending)
-            if pending and estimate_tokens(pending_text + "\n\n" + piece) > TARGET_TOKENS:
+            if pending and estimate_tokens(pending_text + "\n\n" + piece) > target:
                 emit(pending)
                 overlap, overlap_size = [], 0
                 for prior in reversed(pending):
                     cost = estimate_tokens(prior[1])
-                    if not prior[2] or overlap_size + cost > OVERLAP_TOKENS:
+                    if not prior[2] or overlap_size + cost > overlap_limit:
                         break
                     overlap.insert(0, prior)
                     overlap_size += cost
-                if overlap and estimate_tokens("\n\n".join(p[1] for p in overlap) + "\n\n" + piece) > TARGET_TOKENS:
+                if overlap and estimate_tokens("\n\n".join(p[1] for p in overlap) + "\n\n" + piece) > target:
                     overlap = []
                 pending = overlap
             pending.append((element, piece, complete))
@@ -203,7 +203,7 @@ def _parse_text(source: Path, media_type: str) -> ParsedDocument:
             warnings.append("Markdown table structure is heuristic and unverified.")
         elements.append(Element(id=f"e{len(elements)}", kind=kind, text=text, section=section,
             locations=[Location(page_index=0, page_label="1")], quality_flags=flags, structure=structure))
-    chunks = _chunks(elements)
+    chunks = chunk_elements(elements)
     if not chunks:
         raise ValueError("empty text document has no indexable paragraphs")
     return ParsedDocument(parser=_parser_info("text", "1", media_type=media_type),
@@ -369,7 +369,7 @@ def _parse_pdf(source: Path, max_pages: int) -> ParsedDocument:
     if not any(len(re.sub(r"\W", "", page.raw_text)) >= 20 for page in pages):
         raise ValueError("PDF is scanned or nearly empty; OCR is required before indexing")
     elements = _exclude_publisher_terms(pages, elements, warnings)
-    chunks = _chunks(elements)
+    chunks = chunk_elements(elements)
     if not chunks:
         raise ValueError("PDF has no indexable text; OCR may be required")
     return ParsedDocument(parser=_parser_info("pdfplumber", pdfplumber.__version__, max_pages=max_pages,
@@ -444,7 +444,7 @@ def normalize_docling_document(raw: dict, *, parser_version: str = "fixture", ma
             section=section, locations=locations, quality_flags=flags, structure=structure))
     warnings = ["Docling formula, table values and picture semantics require source verification."]
     elements = _exclude_publisher_terms(pages, elements, warnings)
-    chunks = _chunks(elements)
+    chunks = chunk_elements(elements)
     if not chunks:
         raise ValueError("Docling produced no indexable text; OCR may be required")
     return ParsedDocument(parser=_parser_info("docling", parser_version,

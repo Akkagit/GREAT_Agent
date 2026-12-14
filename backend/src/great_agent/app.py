@@ -29,6 +29,7 @@ from great_agent.errors import (
 )
 from great_agent.adapters.model_provider import MODEL_ERROR_MESSAGES, ModelProposalError
 from great_agent.research.errors import ResearchError
+from great_agent.skills.errors import SkillError
 
 
 def create_app(
@@ -95,6 +96,8 @@ def create_app(
         app.include_router(knowledge_translation_router)
         from great_agent.api.research import router as research_router
         app.include_router(research_router)
+        from great_agent.api.skills import router as skills_router
+        app.include_router(skills_router)
 
     def error_response(status_code: int, code: str, message: str, details=None):
         return JSONResponse(
@@ -111,6 +114,10 @@ def create_app(
     @app.exception_handler(ResearchError)
     async def research_error(request: Request, error: ResearchError):
         return error_response(error.status_code, error.code, error.message, error.details)
+
+    @app.exception_handler(SkillError)
+    async def skill_error(request: Request, error: SkillError):
+        return error_response(error.status_code, error.code, error.message)
 
     @app.exception_handler(ExperimentNotFoundError)
     async def experiment_not_found(request: Request, error: ExperimentNotFoundError):
