@@ -244,3 +244,18 @@ def test_python_test_network_guard_refuses_external_connections(method, args):
     with app.offline_network():
         with pytest.raises(RuntimeError, match='offline'):
             method()(*args)
+
+
+def test_gate_includes_connector_tests_and_fingerprints_its_installer_and_lock(tmp_path):
+    app = verifier()
+    root, _ = project(tmp_path)
+    for relative in ('connector/pyproject.toml', 'connector/uv.lock', 'connector/installer/windows.iss'):
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('fixture', encoding='utf-8')
+    steps = app._steps(root, sys.executable, 'npm', tmp_path / 'build')
+    assert 'connector/tests' in next(step for step in steps if step['name'] == 'connector-tests')['command']
+    first = app._source_fingerprint(root)
+    (root / 'connector/installer/windows.iss').write_text('changed', encoding='utf-8')
+    assert app._source_fingerprint(root)['sha256'] != first['sha256']
+    assert 'connector/uv.lock' in first['files']

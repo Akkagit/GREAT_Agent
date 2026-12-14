@@ -87,7 +87,7 @@ def run_command(command, *, cwd, env, stdout, stderr, timeout):
 
 def _steps(root, python, npm, output):
     frontend = root / 'frontend'
-    return [
+    steps = [
         {'name': 'python-tests', 'cwd': root, 'command': [
             str(python), '-u', str(Path(__file__).resolve()), '--pytest-offline',
             'backend/tests', 'scripts/tests', '-q', '-p', 'pytest_asyncio.plugin',
@@ -101,6 +101,12 @@ def _steps(root, python, npm, output):
             npm, 'run', 'build', '--', '--outDir', str(output), '--emptyOutDir',
         ]},
     ]
+    if (root / 'connector/pyproject.toml').is_file():
+        connector_python = root / ('connector/.venv/Scripts/python.exe' if os.name == 'nt' else 'connector/.venv/bin/python')
+        steps.insert(1, {'name': 'connector-tests', 'cwd': root, 'command': [str(connector_python), '-u',
+            str(Path(__file__).resolve()), '--pytest-offline', 'connector/tests', '-q', '-p', 'pytest_asyncio.plugin',
+            '-o', 'pythonpath=connector/src backend/src', '-o', 'asyncio_mode=auto']})
+    return steps
 
 
 def _now():
@@ -116,13 +122,15 @@ def _write_report(path, report):
 def _source_fingerprint(root):
     """Identify the tested working tree, including uncommitted code, not secrets."""
     paths = set()
-    for directory in ('backend/src', 'backend/tests', 'frontend/src', 'scripts', 'config/agent', '.github/workflows'):
+    for directory in ('backend/src', 'backend/tests', 'frontend/src', 'scripts', 'config/agent', '.github/workflows',
+                      'connector/src', 'connector/tests', 'connector/installer', 'packages/connector-contracts/src'):
         base = root / directory
         if base.is_dir():
             paths.update(path for path in base.rglob('*') if path.is_file()
-                and path.suffix in ('.py', '.ps1', '.ts', '.tsx', '.css', '.json', '.xml', '.md', '.yml', '.yaml')
+                and path.suffix in ('.py', '.ps1', '.ts', '.tsx', '.css', '.json', '.xml', '.md', '.yml', '.yaml', '.iss')
                 and '__pycache__' not in path.parts)
-    for name in ('pyproject.toml', 'uv.lock', 'frontend/package.json', 'frontend/package-lock.json',
+    for name in ('pyproject.toml', 'uv.lock', 'connector/pyproject.toml', 'connector/uv.lock',
+                 'packages/connector-contracts/pyproject.toml', 'frontend/package.json', 'frontend/package-lock.json',
                  'frontend/vite.config.ts', 'frontend/tsconfig.json', 'frontend/tsconfig.app.json'):
         if (root / name).is_file():
             paths.add(root / name)

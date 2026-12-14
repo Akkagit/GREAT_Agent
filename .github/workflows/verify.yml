@@ -32,6 +32,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install Python dependencies from lockfile
         run: uv sync --frozen --group dev --python 3.11
+      - name: Install isolated connector dependencies from lockfile
+        run: uv sync --project connector --frozen --group dev --python 3.11
       - name: Install frontend dependencies from lockfile
         working-directory: frontend
         run: npm ci
