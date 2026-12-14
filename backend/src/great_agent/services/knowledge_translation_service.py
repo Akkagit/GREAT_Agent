@@ -252,7 +252,8 @@ class KnowledgeTranslationService:
                     timeout=httpx.Timeout(self.timeout_seconds, connect=min(settings.connect_timeout_seconds, self.timeout_seconds)),
                     follow_redirects=False) as client:
                 await self._validate(args, citation, flight)
-                response = await client.post(str(settings.base_url).rstrip('/') + '/chat/completions',
+                from great_agent.monitoring.usage import monitored_post
+                response = await monitored_post(client, str(settings.base_url).rstrip('/') + '/chat/completions',
                     headers={'Authorization':'Bearer ' + settings.api_key.get_secret_value()}, json=payload)
                 self._live(flight)
                 response.raise_for_status()

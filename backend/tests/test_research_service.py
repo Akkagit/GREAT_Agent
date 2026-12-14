@@ -12,6 +12,7 @@ from great_agent.config import AppSettings
 from great_agent.db.engine import create_engine_and_session_factory
 from great_agent.db.models import Base
 from great_agent.research.engine import ResearchEngine
+from model_stream_fixtures import streaming_response
 
 
 class FixtureEngine:
@@ -60,6 +61,25 @@ def research(valid_config):
 
 def create(service):
     return service.create_session(goal='解释收敛差异', materials=[{'kind': 'code', 'source_id': 'project', 'paths': ['algorithm.py']}])
+
+
+async def test_untitled_session_first_answer_persists_model_summary(research, monkeypatch):
+    service, worker, provider, _ = research
+    original_reply = provider.reply
+
+    async def with_title(*args, **kwargs):
+        result = await original_reply(*args, **kwargs)
+        return {**result, 'conversation_title': '窗口缺测与收敛差异'}
+
+    monkeypatch.setattr(provider, 'reply', with_title)
+    session = service.create_session(materials=[{'kind': 'code', 'source_id': 'project', 'paths': ['algorithm.py']}])
+    assert session['title'] == '新对话' and session['goal'] == ''
+    service.submit(session['id'], request_id=str(uuid4()), expected_version=session['version'], message='请帮我核查窗口缺测对收敛的影响')
+    assert await worker.run_once()
+    current = service.get_session(session['id'])
+    assert current['title'] == '窗口缺测与收敛差异'
+    assert provider.contexts[0]['generate_title'] is True
+    assert len(provider.contexts) == 1 and len(current['messages']) == 2
 
 
 async def test_two_turns_preserve_hypothesis_and_bind_independent_evidence(research):
@@ -175,8 +195,8 @@ async def test_history_revoked_between_physical_requests_stops_the_next_send(res
         if len(requests) == 1:
             assert 'algorithm.py' in str(json.loads(request.content)['messages'])
             service.settings.research.code_roots = {'other': other}
-            return httpx.Response(200, json=completion(calls=[tool_call('read_code_excerpt', {'material_id': material_id})]))
-        return httpx.Response(200, json=completion(json.dumps({'answer': '未重查历史材料。', 'source_ids': []})))
+            return streaming_response(completion(calls=[tool_call('read_code_excerpt', {'material_id': material_id})]))
+        return streaming_response(completion(json.dumps({'answer': '未重查历史材料。', 'source_ids': []})))
 
     service.engine = ResearchEngine(service.model_settings, transport=httpx.MockTransport(response))
     run = service.submit(session['id'], request_id=str(uuid4()), expected_version=current['version'], message='继续')
@@ -227,7 +247,7 @@ async def test_recovery_replays_tools_and_models_after_original_source_changes(r
 
     def response(request):
         requests.append(request)
-        return httpx.Response(200, json=completion(calls=[tool_call('read_code_excerpt', {'material_id': material_id})])
+        return streaming_response(completion(calls=[tool_call('read_code_excerpt', {'material_id': material_id})])
             if len(requests) == 1 else completion(json.dumps({'answer': '窗口实现[C1]', 'source_ids': ['C1']})))
 
     service.engine = ResearchEngine(service.model_settings, transport=httpx.MockTransport(response))

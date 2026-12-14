@@ -1,0 +1,8 @@
+.model-stream { min-width: 0; margin: 12px 0; padding: 12px 14px; border-left: 2px solid var(--blue, #3b73cc); background: #f6f8fc; border-radius: 4px; font-size: 13px; line-height: 1.75; }
+.model-stream[hidden] { display: none; }
+.model-stream summary { cursor: pointer; font-weight: 600; }
+.model-stream small { color: var(--muted, #65728a); font-size: 11px; }
+.model-stream-thought { margin-top: 10px; }
+.model-stream-thought > div { white-space: pre-wrap; overflow-wrap: anywhere; color: #526078; }
+.model-stream-answer { margin-top: 10px; }
+.model-stream-answer .markdown-content { margin-top: 6px; }

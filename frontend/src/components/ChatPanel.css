@@ -1,0 +1,22 @@
+.chat-panel.chat-panel{height:100%;min-height:0;display:flex;flex-direction:column;overflow:hidden;border:0}
+.chat-panel .panel-heading{padding:14px 16px;min-height:57px;flex-shrink:0;gap:10px;align-items:center;border-bottom:1px solid var(--line)}
+.chat-panel .panel-heading h2{font-size:16px;margin:0;overflow-wrap:anywhere}
+.conversation-actions{display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap}
+.chat-panel .chat-history{flex:1;min-height:0;overflow:auto;padding:18px 20px}
+.chat-panel .chat-bubble{min-width:0;max-width:100%;text-align:start}
+/* Keep the whole user message on the right while its text reads naturally. */
+.chat-panel .chat-bubble.user{width:fit-content;max-width:80%;margin-inline-start:auto;margin-inline-end:0}
+.chat-panel .empty-message{padding:24px 0;color:var(--muted);font-size:16px;background:none;border:0}
+.chat-panel .composer{flex-shrink:0;margin:0 14px 14px;padding:10px 12px;border:1px solid var(--line);border-radius:16px;background:white;box-shadow:0 4px 18px #172c5110}
+.chat-panel .composer .ant-input{border:0;box-shadow:none;background:transparent;padding:5px 2px;min-height:64px;max-height:200px;resize:vertical}
+.chat-panel .composer .chat-composer-toolbar{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:6px}
+.chat-panel .composer .ant-btn{width:auto;margin:0;flex-shrink:0}
+.chat-panel .composer .ant-btn-circle{width:34px;height:34px;min-width:34px}
+.chat-composer-options{display:flex;align-items:center;gap:2px;min-width:0;flex-wrap:wrap}
+.chat-composer-options .ant-btn{font-size:12px;max-width:180px;overflow:hidden}
+.chat-plan-status{font-size:11px;color:var(--muted);padding-inline:4px}
+.chat-panel .chat-request-status{margin:4px 0;font-size:11px}
+.chat-panel .chat-request-status p{margin:4px 0}
+.chat-panel .chat-request-status .chat-timings{margin:4px 0}
+@media(max-width:560px){.chat-panel .panel-heading{padding:12px;flex-wrap:wrap}.chat-panel .chat-history{padding:14px 12px}.chat-panel .composer{margin:0 8px 8px;padding:8px}}
+@media(max-width:1000px){.chat-panel .chat-bubble.user{max-width:92%}}

@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from great_agent.knowledge.types import PARSER_OUTPUT_MAX_BYTES, ParsedDocument
 from great_agent.runtime.worker_lock import WorkerLock
+from great_agent.skills.errors import SkillError
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +26,13 @@ class ParserFailure(RuntimeError):
 
 class KnowledgeService:
     def __init__(self, repository, storage, *, parser_timeout_seconds=300,
-                 max_pages=300, docling_artifacts=None, poll_interval_seconds=0.25):
+                 max_pages=300, docling_artifacts=None, poll_interval_seconds=0.25, parser_resolver=None, parser_validator=None):
         self.repository, self.storage = repository, storage
+        from great_agent.knowledge.creation import CreationSessions
+        self.creation = CreationSessions(self,parser_validator)
         self.parser_timeout_seconds, self.max_pages = parser_timeout_seconds, max_pages
         self.docling_artifacts = docling_artifacts
+        self.parser_resolver = parser_resolver
         self.poll_interval_seconds = poll_interval_seconds
         self.owner_id = str(uuid4())
         database = repository.sessions.kw['bind'].url.database
@@ -73,9 +77,14 @@ class KnowledgeService:
                 self._lock = None
 
     async def _run(self):
+        next_cleanup = 0
         while True:
             job = None
             try:
+                now = asyncio.get_running_loop().time()
+                if now >= next_cleanup:
+                    next_cleanup = now + 600
+                    await asyncio.to_thread(self.creation.cleanup)
                 # Cancellation can arrive during claim. Finish the short claim so
                 # the owner can release it, instead of losing the claimed job ID.
                 claim = asyncio.create_task(asyncio.to_thread(self.repository.claim_job, self.owner_id))
@@ -107,13 +116,34 @@ class KnowledgeService:
 
     async def _process_job(self, job):
         try:
-            parsed = await self._parse(job)
+            options = {"max_pages": self.max_pages, "artifacts_path": self.docling_artifacts}
+            parser_name, media_type = job["parser_name"], job["blob"]["media_type"]
+            if self.parser_resolver:
+                plan = await asyncio.to_thread(self.parser_resolver, parser_name, media_type, **options)
+                host_parser, descriptor = plan["host_parser"], plan["descriptor"]
+            else:
+                from great_agent.knowledge.parser_adapters import parser_cache_descriptor
+                host_parser = parser_name
+                descriptor = await asyncio.to_thread(parser_cache_descriptor, parser_name, media_type, **options)
+            while True:
+                reservation = await asyncio.to_thread(self.repository.claim_extraction, job["id"],
+                                                      self.owner_id, descriptor)
+                if reservation == "finished":
+                    return
+                if reservation == "claimed":
+                    break
+                await asyncio.sleep(self.poll_interval_seconds)
+            if job["request_id"] == "upload" and await asyncio.to_thread(
+                    self.repository.reuse_parsed_job, job["id"], self.owner_id, descriptor):
+                return
+            parsed = await self._parse({**job, "parser_name": host_parser})
             if await asyncio.to_thread(self.repository.mark_indexing, job['id'], self.owner_id):
                 await asyncio.to_thread(self.repository.publish_job, job['id'], self.owner_id,
-                                        parsed.model_dump(mode='json'))
+                                        parsed.model_dump(mode='json'), cache_descriptor=descriptor)
         except asyncio.CancelledError:
+            await asyncio.to_thread(self.repository.release_job, job["id"], self.owner_id)
             raise
-        except ParserFailure as error:
+        except (ParserFailure, SkillError) as error:
             await asyncio.to_thread(self.repository.fail_job, job['id'], self.owner_id, error.code, str(error)[:1500])
         except (ValueError, OSError) as error:
             await asyncio.to_thread(self.repository.fail_job, job['id'], self.owner_id, 'parse_failed', str(error)[:1500])
@@ -180,11 +210,11 @@ class KnowledgeService:
             with suppress(OSError):
                 parent.rmdir()
 
-    def register_staged_upload(self, base_id, filename, staged_path):
-        self.repository.get_base(base_id)
+    def register_staged_upload(self, base_id, filename, staged_path, parser_name="pdfplumber", *, source=None):
+        self.repository.get_base(base_id, manage=True)
         blob = self.storage.store_file(staged_path, filename)
         return self.repository.register_upload(base_id=base_id,filename=filename,
-            parser_name='pdfplumber', **blob)
+            parser_name=parser_name, source=source, **blob)
 
     def original(self, document_id):
         from great_agent.db.knowledge_repository import KnowledgeNotFound

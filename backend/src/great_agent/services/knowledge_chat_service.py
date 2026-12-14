@@ -10,19 +10,32 @@ import re
 import time
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import func, select
 
-from great_agent.adapters.model_provider import ModelProposalError, ModelTimeout
+from great_agent.runtime.turn_skills import TurnSkills
+from great_agent.adapters.model_provider import (ModelContextBudgetError, ModelProposalError, ModelTimeout,
+    ModelAnswerValidationError, ModelOutputTruncatedError)
+from great_agent.adapters.model_streaming import model_preview
 from great_agent.db.conversation_models import ConversationRunModel
 from great_agent.db.knowledge_chat_repository import (
     KnowledgeChatConflict, KnowledgeChatScopeChanged, KnowledgeChatValidationError,
 )
 from great_agent.knowledge.formula_recognition import FormulaRecognitionError, is_formula_question
+from great_agent.knowledge.conversation_preferences import analysis_budget
+from great_agent.knowledge.turn_intent import (
+    full_document_requested, continue_full_document, skill_status_requested, skill_status_text,
+    document_overview_requested, paper_section_role,
+)
+from great_agent.knowledge.full_document_context import build_full_document_context
 
 logger=logging.getLogger(__name__)
+OVERVIEW_KEYWORDS = 'Abstract Introduction Conclusion Conclusions 摘要 引言 结论'
 _SAFE_FAILURE_CODES={
     'knowledge evidence budget exceeded; narrow the question':'evidence_budget',
     'knowledge context budget exceeded; narrow the question':'context_budget',
+    'knowledge token budget exceeded; narrow the question':'context_tokens',
+    'knowledge skill prompt budget exceeded; select fewer skills':'skill_prompt_budget',
+    'knowledge skill token budget exceeded; select fewer skills':'skill_token_budget',
     'model request limit exceeded':'request_budget',
     'knowledge model returned an invalid or ungrounded answer':'answer_schema',
     'knowledge answer or citations failed validation':'answer_schema',
@@ -36,7 +49,8 @@ _SAFE_FAILURE_CODES={
 
 
 class KnowledgeChatService:
-    def __init__(self, repository, retriever, engine, model_settings, *, timeout_seconds=90, formula_service=None):
+    def __init__(self, repository, retriever, engine, model_settings, *, timeout_seconds=90, formula_service=None, skill_library=None):
+        self.skill_library = skill_library
         self.repository, self.retriever, self.engine = repository, retriever, engine
         self.model_settings = model_settings
         self.formula_service = formula_service
@@ -49,6 +63,13 @@ class KnowledgeChatService:
         self._pending = set()
         self._closed = False
         self._probe_lock = asyncio.Lock()
+        self._topic_tasks = {}
+        self.zotero_research_seconds = 240
+
+    def start_indexing(self):
+        start = getattr(self.retriever, 'start_indexing', None)
+        if start is not None:
+            start()
 
     def model_profiles(self):
         return [{'id':'default', 'name':self.model_settings.name,
@@ -77,11 +98,12 @@ class KnowledgeChatService:
             self.repository._revalidate(session,snapshot)
             # Read layout metadata only. Chunk text is read only after one
             # overlapping parent has been selected on the requested page.
-            versions=session.execute(select(KnowledgeVersionModel.id,KnowledgeVersionModel.metadata_json)
-                .where(KnowledgeVersionModel.id.in_(sources)))
-            for version_id,encoded in versions:
+            from great_agent.db.knowledge_artifacts import CHUNKS, extraction_version
+            versions=session.scalars(select(KnowledgeVersionModel).where(KnowledgeVersionModel.id.in_(sources)))
+            for version in versions:
+                version_id = version.id
                 try:
-                    metadata=json.loads(encoded)
+                    metadata=json.loads(extraction_version(session, version).metadata_json)
                     regions=metadata.get('equation_regions',[])
                     if not isinstance(regions,list):
                         raise ValueError('invalid formula metadata')
@@ -94,12 +116,13 @@ class KnowledgeChatService:
                 if len(matches[number]) != 1:
                     continue
                 source,region=matches[number][0]
-                rows=session.execute(text('''SELECT c.id,c.locations_json,c.ordinal FROM knowledge_chunks c
-                    WHERE c.document_id=:document AND c.version_id=:version AND EXISTS (
-                        SELECT 1 FROM json_each(c.locations_json) AS location
-                        WHERE json_extract(location.value,'$.page_index')=:page)
-                    ORDER BY c.ordinal,c.id'''),{'document':source['document_id'],
-                        'version':source['version_id'],'page':region['page_index']})
+                locations = func.json_each(CHUNKS.c.locations_json).table_valued('value')
+                on_page = select(1).select_from(locations).where(
+                    func.json_extract(locations.c.value, '$.page_index') == region['page_index']
+                ).correlate(CHUNKS).exists()
+                rows=session.execute(select(CHUNKS.c.id, CHUNKS.c.locations_json, CHUNKS.c.ordinal)
+                    .where(CHUNKS.c.document_id==source['document_id'], CHUNKS.c.version_id==source['version_id'], on_page)
+                    .order_by(CHUNKS.c.ordinal, CHUNKS.c.id))
                 best=None; best_area=0; following=[]
                 a,b,c,d=region['bbox']
                 for identifier,locations_json,ordinal in rows:
@@ -161,14 +184,59 @@ class KnowledgeChatService:
                 ok=False
             return {'ok':ok,'message':'模型连接成功。' if ok else '模型连接失败，请检查服务端凭据、地址和模型名称。'}
 
-    async def send_message(self, conversation_id, message, request_id):
+    async def send_message(self, conversation_id, message, request_id, *, analysis_depth=None, skill_ids=None):
+        from great_agent.tools.zotero_research import topic_requested
+        if not topic_requested(message):
+            return await self._send_message(conversation_id, message, request_id,
+                analysis_depth=analysis_depth, skill_ids=skill_ids)
         if self._closed:
             raise KnowledgeChatConflict('knowledge service is closing')
+        # Validate the subscriber before attaching to an already-running task.
+        await asyncio.to_thread(self.repository.get_conversation, str(conversation_id))
+        from great_agent.knowledge.access import principal
+        key = (principal.get() or 'local', str(conversation_id), str(request_id))
+        signature = (message, analysis_depth, tuple(skill_ids) if skill_ids is not None else None)
+        existing = self._topic_tasks.get(key)
+        if existing:
+            if existing[1] != signature:
+                raise KnowledgeChatConflict('request ID already used with different content')
+            task = existing[0]
+        else:
+            task = asyncio.create_task(self._send_message(conversation_id, message, request_id,
+                analysis_depth=analysis_depth, skill_ids=skill_ids))
+            self._topic_tasks[key] = (task, signature)
+            def finished(done):
+                self._topic_tasks.pop(key, None)
+                if not done.cancelled():
+                    done.exception()  # Consume errors even when every subscriber disconnected.
+            task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def zotero_results(self, conversation_id, *, run_id=None, offset=0, limit=20):
+        from .zotero_chat import result_page
+        return await result_page(self, conversation_id, run_id=run_id, offset=offset, limit=limit)
+
+    async def _send_message(self, conversation_id, message, request_id, *, analysis_depth=None, skill_ids=None):
+        if self._closed:
+            raise KnowledgeChatConflict('knowledge service is closing')
+        try:
+            selected = analysis_budget(analysis_depth)
+        except ValueError as error:
+            raise KnowledgeChatValidationError(str(error)) from None
+        full_document = full_document_requested(message)
+        timeout_seconds = min(self.timeout_seconds, 90 if full_document else selected.seconds)
         cid, rid = str(conversation_id), str(request_id)
         task=asyncio.current_task()
         self._pending.add(task)
         # Finish the short claim if its caller disconnects, then revoke its owner.
-        claim=asyncio.create_task(asyncio.to_thread(self.repository.claim_turn,cid,message,rid,self.timeout_seconds+5))
+        turn_skills = TurnSkills(self.skill_library, f'knowledge:{cid}', skill_ids)
+        # The fixed snapshot is known only after claiming. Reserve enough lease
+        # for a full-reading follow-up, while the actual engine retains its budget.
+        from great_agent.tools.zotero_research import topic_requested
+        topic_turn = topic_requested(message)
+        lease_seconds = self.zotero_research_seconds + 75 if topic_turn else self.timeout_seconds + 5
+        claim=asyncio.create_task(asyncio.to_thread(self.repository.claim_turn,cid,message,rid,lease_seconds,
+            analysis_depth=analysis_depth, turn_skills=turn_skills))
         try:
             run,replay,snapshot=await asyncio.shield(claim)
         except asyncio.CancelledError:
@@ -193,6 +261,22 @@ class KnowledgeChatService:
         formula_run=self.formula_service.start_run(snapshot) if self.formula_service else None
         formula_by_chunk={}
         mode='lexical'; timings={}; last_budget={}
+        retrieval_passes = []
+        searched_sources = {}
+        overview_roles = set()
+        sources = snapshot['document_versions']
+        overview = (snapshot.get('scope_mode') == 'selected' and len(sources) == 1
+                    and document_overview_requested(message))
+        comparison = (snapshot.get('analysis_depth') == 'deep' and snapshot['scope_mode'] == 'selected'
+                      and len(sources) > 1 and bool(re.search(r'对比|比较|区别|差异|异同|\bcompare\b|\bversus\b', message, re.I)))
+        back_matter_requested = bool(re.search(r'参考文献|作者贡献|作者分工|致谢|\breferences\b|author contributions', message, re.I))
+        timings.update(retrieval_rounds=0, max_retrieval_rounds=selected.retrieval_rounds)
+
+        def remaining_time():
+            seconds = timeout_seconds - (time.monotonic() - started)
+            if seconds <= 0:
+                raise ModelTimeout('knowledge turn timeout')
+            return seconds
 
         async def persist():
             await asyncio.to_thread(self.repository.save_trace,run.id,queries=queries,candidates=candidates,
@@ -227,11 +311,13 @@ class KnowledgeChatService:
 
         def tool_result(items,existing_source_ids,warning=None):
             nonlocal tool_characters
-            remaining_requests=max(0,4-last_budget.get('physical_model_requests',0))
+            request_limit=last_budget.get('max_model_requests',selected.model_requests)
+            remaining_requests=max(0,request_limit-last_budget.get('physical_model_requests',0))
             result={'items':items,'existing_source_ids':list(dict.fromkeys(existing_source_ids)),
                     'mode':mode,'remaining_model_requests':remaining_requests,
                     'budget_remaining':{'tool_characters':0,
-                        'registry_characters':max(0,5200-wire_size([public(e) for e in evidence]))}}
+                        'registry_characters':max(0,5200-wire_size([public(e) for e in evidence])),
+                        'retrieval_rounds':selected.retrieval_rounds-len(retrieval_passes)}}
             if warning:
                 result['warning']=warning
             if remaining_requests<=1:
@@ -269,7 +355,7 @@ class KnowledgeChatService:
             # Continue the current passage before going back to earlier context.
             return sorted(gaps,key=lambda gap:(gap[0]<cursor,gap[0]))
 
-        def register(item,*,expand=False):
+        def register(item, *, expand=False, registry_limit=5200):
             ident=item.get('chunk_id',item.get('id'))
             previous=by_chunk.get(ident,[])
             if (previous and not expand) or len(evidence)>=8:
@@ -292,7 +378,7 @@ class KnowledgeChatService:
                 return value
 
             def fits(value):
-                return wire_size([public(x) for x in evidence]+[public(value)])<=5200
+                return wire_size([public(x) for x in evidence]+[public(value)])<=registry_limit
 
             def accept(value):
                 evidence.append(value)
@@ -301,7 +387,7 @@ class KnowledgeChatService:
 
             # Prefer the complete immutable parent whenever the round's registry
             # has room. No arbitrary 1400-character cut may alter a number/unit.
-            if not previous and len(body)<=5200:
+            if not previous and len(body)<=registry_limit:
                 full=make(0,len(body))
                 if fits(full): return accept(full)
             if item.get('kind') in ('formula','equation'):
@@ -324,13 +410,66 @@ class KnowledgeChatService:
                     if fits(value): return accept(value)
             return None
 
-        async def search(query):
+        async def search(query, *, purpose='model'):
             nonlocal mode
+            prefetched = purpose != 'model'
+            query = query.strip()
+            key = ' '.join(query.casefold().split())
+            if key in searched_sources:
+                return tool_result([], searched_sources[key], 'This query was already searched.')
+            if len(retrieval_passes) >= selected.retrieval_rounds:
+                return tool_result([], [item['source_id'] for item in evidence],
+                                   'The full-text search budget is exhausted for this turn.')
+            semantic_query = message.strip()
+            if purpose != 'initial' and key != ' '.join(semantic_query.casefold().split()):
+                semantic_query = f'{semantic_query[:1000]}\n{query[:999]}'
+            searched_sources[key] = []
+            search_pass = {'purpose': purpose, 'keyword_query': query, 'semantic_query': semantic_query}
+            retrieval_passes.append(search_pass)
+            timings['retrieval_rounds'] = len(retrieval_passes)
+            timings['retrieval_passes'] = retrieval_passes
             await progress('retrieving','searching')
-            result=await self.retriever.search(snapshot,query,limit=8)
-            mode=result['mode']; queries.extend(result.get('queries',[query]))
-            candidates.extend(result.get('candidates',[])); timings.update(result.get('timings',{}))
-            ranked_items=list(result['items'])
+            search_with_queries = getattr(self.retriever, 'search_with_queries', None)
+            candidate_limit = 12 if comparison else 8
+            if search_with_queries is None:
+                result = await self.retriever.search(snapshot, query, limit=candidate_limit)
+            else:
+                result = await search_with_queries(snapshot, query, semantic_query, limit=candidate_limit)
+            if mode != 'hybrid':
+                mode = result['mode']
+            queries.extend(result.get('queries', [query]))
+            candidates.extend(result.get('candidates', []))
+            for name, elapsed in result.get('timings', {}).items():
+                timings[name] = round(timings.get(name, 0) + elapsed, 2)
+            semantic_coverage = result.get('semantic_coverage')
+            if semantic_coverage is not None:
+                search_pass['semantic_coverage'] = semantic_coverage
+                previous_coverage = timings.get('semantic_coverage', {})
+                if semantic_coverage['searched_count'] >= previous_coverage.get('searched_count', 0):
+                    timings['semantic_coverage'] = semantic_coverage
+
+            ranked_items = list(result['items'])
+            overview_chunks = getattr(self.repository, 'overview_snapshot_chunks', None)
+            if overview and overview_chunks is not None and len(retrieval_passes) == 1:
+                structural = await asyncio.to_thread(overview_chunks, snapshot)
+                priority_ids = {item['chunk_id'] for _, item in structural}
+                candidates.extend({'channel': 'structure', 'section_role': role, 'chunk_id': item['chunk_id'],
+                                   'document_id': item['document_id'], 'version_id': item['version_id']}
+                                  for role, item in structural)
+                ranked_items = [item for _, item in structural] + [
+                    item for item in ranked_items if item.get('chunk_id', item.get('id')) not in priority_ids]
+            if not back_matter_requested and (overview or snapshot.get('analysis_depth') is not None):
+                ranked_items = [item for item in ranked_items if paper_section_role(item.get('section')) != 'back_matter']
+            if comparison:
+                covered = {item['document_id'] for item in evidence}
+                priority, other = [], []
+                for item in ranked_items:
+                    if item['document_id'] in covered:
+                        other.append(item)
+                    else:
+                        priority.append(item)
+                        covered.add(item['document_id'])
+                ranked_items = priority + other
             if formula_run is not None and is_formula_question(message):
                 formula_parents,formula_candidates=await asyncio.to_thread(self._formula_region_context,snapshot,message)
                 candidates.extend(formula_candidates)
@@ -373,20 +512,41 @@ class KnowledgeChatService:
                 # Give the verified formula's parent an evidence slot before
                 # lower-ranked passages consume the round's text budget.
                 ranked_items.sort(key=lambda item: item.get('chunk_id',item.get('id')) not in formula_by_chunk)
+            # Keep room for evidence from later deep passes.
+            reserve = snapshot.get('analysis_depth') == 'deep' and len(retrieval_passes) < selected.retrieval_rounds
+            source_limit, registry_limit = 8, 5200
+            if reserve:
+                source_limit, registry_limit = (3, 3200) if prefetched else (6, 4400)
             items=[]; existing=[]; omitted=False
             for candidate in ranked_items:
                 ident=candidate.get('chunk_id',candidate.get('id'))
                 if ident in by_chunk:
                     existing.extend(value['source_id'] for value in by_chunk[ident])
                     continue
-                value=register(candidate)
+                if len(evidence) >= source_limit:
+                    omitted = True
+                    break
+                value = register(candidate, registry_limit=registry_limit)
                 if value is not None:
                     items.append(public(value))
+                    role = paper_section_role(candidate.get('section'))
+                    if role:
+                        overview_roles.add(role)
                     omitted=omitted or 'evidence_excerpt' in value['quality_flags']
                 else:
                     omitted=True
+            channel_ids = {channel: set() for channel in ('lexical', 'dense', 'structure')}
+            for candidate in candidates:
+                channel = candidate.get('channel')
+                ident = candidate.get('chunk_id') or candidate.get('parent_chunk_id') or candidate.get('page_id')
+                if channel and ident:
+                    channel_ids.setdefault(channel, set()).add(ident)
+            timings['channel_hit_counts'] = {channel: len(ids) for channel, ids in channel_ids.items()}
+            searched_sources[key] = existing + [item['source_id'] for item in items]
             await persist()
             await progress('generating','answering')
+            if prefetched:
+                return None
             warnings=[str(result['warning'])[:512]] if result.get('warning') else []
             if omitted:
                 warnings.append('Some source content was omitted or excerpted at complete boundaries to fit the evidence budget. Narrow the question for more context.')
@@ -396,18 +556,27 @@ class KnowledgeChatService:
             if not isinstance(source_ids,list) or not source_ids or len(source_ids)>8 or any(
                     not isinstance(s,str) or s not in {e['source_id'] for e in evidence} for s in source_ids):
                 raise KnowledgeChatValidationError('unknown evidence ID')
+            timings['evidence_reads'] = timings.get('evidence_reads', 0) + 1
             await asyncio.to_thread(self.repository.revalidate_snapshot,snapshot)
             await progress('generating','reading_evidence')
-            selected=[e for e in evidence if e['source_id'] in source_ids]
+            selected_evidence = [e for e in evidence if e['source_id'] in source_ids]
+            reserve = snapshot.get('analysis_depth') == 'deep' and len(retrieval_passes) < selected.retrieval_rounds
+            registry_limit = 4400 if reserve else 5200
             items=[]; existing=list(source_ids); seen=set(); omitted=False
-            for source in selected:
+            for source in selected_evidence:
+                if source.get('source_kind') == 'page':
+                    items.append(public(source))
+                    continue
+                if reserve and len(evidence) >= 6:
+                    omitted = True
+                    continue
                 ident=source['chunk_id']
                 if ident in seen: continue
                 seen.add(ident)
                 parent=await asyncio.to_thread(self.repository.read_snapshot_chunk,snapshot,ident)
                 gaps=uncovered(parent)
                 if gaps:
-                    value=register(parent,expand=True)
+                    value = register(parent, expand=True, registry_limit=registry_limit)
                     if value is not None: items.append(public(value))
                     else: omitted=True
                     continue
@@ -426,8 +595,11 @@ class KnowledgeChatService:
                     if neighbor_id in by_chunk:
                         existing.extend(value['source_id'] for value in by_chunk[neighbor_id])
                         continue
+                    if reserve and len(evidence) >= 6:
+                        omitted = True
+                        break
                     neighbor=await asyncio.to_thread(self.repository.read_snapshot_chunk,snapshot,neighbor_id)
-                    value=register(neighbor)
+                    value = register(neighbor, registry_limit=registry_limit)
                     if value is not None: items.append(public(value))
                     else: omitted=True
             await persist()
@@ -439,27 +611,162 @@ class KnowledgeChatService:
             nonlocal last_budget
             # Revalidate persisted prior history too: a scope may shrink mid-turn.
             await asyncio.to_thread(self.repository.revalidate_snapshot,snapshot)
-            current=await asyncio.to_thread(self.repository.safe_history,cid,snapshot)
+            current=await asyncio.to_thread(self.repository.safe_history,cid,snapshot,before_run_id=run.id)
             if current != history:
                 raise KnowledgeChatScopeChanged('knowledge history scope changed')
             last_budget=budget
+            for key in ('physical_model_requests', 'max_model_requests'):
+                if key in budget:
+                    timings[key] = budget[key]
             outbound.append({'messages':messages,'budget':budget})
             await persist()
 
+        async def emit_model_stream(payload):
+            current = await asyncio.to_thread(self.repository.safe_history, cid, snapshot, before_run_id=run.id)
+            if current != history:
+                raise KnowledgeChatScopeChanged('knowledge history scope changed')
+            await asyncio.to_thread(self.repository.model_stream, run.id,
+                {**payload, 'history_fingerprint': history_fingerprint})
+
         try:
+            tool_store=getattr(self,'tool_store',None)
+            from great_agent.tools.live_zotero import LiveZotero, directory_requested, metadata_requested
+            from great_agent.knowledge.access import principal
+            actor=principal.get() or 'local'
+            private_chat=snapshot.get('visibility')=='private' and snapshot.get('owner')==actor
+            live_zotero=LiveZotero(tool_store,actor) if tool_store and private_chat else None
+            if directory_requested(message):
+                # Publish the tool mode before the potentially slow directory read.
+                mode='zotero_tools'
+                await persist()
+                if live_zotero:
+                    await progress('retrieving','zotero_collections')
+                    try:
+                        result=await asyncio.wait_for(asyncio.to_thread(live_zotero.directory_report),
+                                                      timeout=min(30,self.timeout_seconds))
+                    except asyncio.TimeoutError:
+                        result={'text':'Zotero 目录查询超时。请确认本机 Zotero 与配对设备正在运行，或在“文档与解析 → Zotero”中选择单个连接重试。',
+                                'metrics':{'response_kind':'tool_result','zotero_tool_calls':[{'tool':'list_zotero_collections','status':'timeout'}],
+                                           'physical_model_requests':0,'model_requests':0}}
+                else:
+                    result={'text':'当前是团队共享历史对话。请点击“新建对话”，不选择文献，开启仅自己可见的对话后再查询个人 Zotero 目录。',
+                            'metrics':{'response_kind':'tool_result','zotero_tool_calls':[{'tool':'privacy_boundary'}], 'physical_model_requests':0}}
+                timings.update(result['metrics'])
+                await persist()
+                return await asyncio.to_thread(self.repository.complete_turn,run.id,answer=result['text'],source_ids=[],
+                    timings=timings,answerable=True,conversation_title='Zotero文献库目录' if snapshot.get('generate_title') else None)
             self.validate_profile(snapshot['model_profile_id'])
-            history=await asyncio.to_thread(self.repository.safe_history,cid,snapshot)
+            if not snapshot['document_versions']:mode='general'
+            history=await asyncio.to_thread(self.repository.safe_history,cid,snapshot,before_run_id=run.id)
+            history_fingerprint = self.repository.history_fingerprint(history)
+            if skill_status_requested(message):
+                previous = await asyncio.to_thread(self.repository.latest_visible_model_response, cid, snapshot)
+                mode = 'skill_status'
+                timings.update(question_kind='skill_status', physical_model_requests=0, tool_calls=0)
+                await persist()
+                return await asyncio.to_thread(self.repository.complete_turn, run.id,
+                    answer=skill_status_text(snapshot.get('skills', []), previous), source_ids=[],
+                    timings=timings, answerable=False)
+            if topic_turn:
+                from .zotero_chat import run_topic_turn
+                mode = 'zotero_research'
+                await persist()
+                await progress('retrieving', 'zotero_planning')
+                result = await run_topic_turn(self, live_zotero, cid, run, snapshot, message,
+                    on_request=on_request, persist=persist, progress=progress, timings=timings)
+                timings.update(total_ms=round((time.monotonic()-started)*1000, 2), retrieval_mode=mode)
+                await persist()
+                return await asyncio.to_thread(self.repository.complete_turn, run.id, answer=result['text'],
+                    source_ids=[], timings=timings, answerable=result['answerable'],
+                    conversation_title=result.get('conversation_title'))
+            document_context = None
+            initial_evidence = []
+            ready_to_answer = False
+            paper_scope = None
+            if not full_document:
+                previous = await asyncio.to_thread(self.repository.latest_visible_model_response, cid, snapshot)
+                full_document = continue_full_document(message, previous, snapshot)
+                if full_document:
+                    timeout_seconds = min(self.timeout_seconds, 90)
+            if full_document and snapshot['document_versions']:
+                await progress('retrieving', 'reading_document')
+                document_context = await asyncio.wait_for(
+                    asyncio.to_thread(build_full_document_context, self.repository, snapshot), timeout=remaining_time())
+                evidence.extend(document_context['evidence'])
+                for item in evidence:
+                    if item.get('chunk_id'):
+                        by_chunk.setdefault(item['chunk_id'], []).append(item)
+                mode = 'full_document'
+                timings['document_coverage'] = document_context['coverage']
+                await persist()
+            elif sources and snapshot.get('analysis_depth') in ('quick', 'deep') and not metadata_requested(message):
+                paper_scope = {'scope_mode': snapshot['scope_mode'], 'document_count': len(sources)}
+                if snapshot['scope_mode'] == 'selected' and len(sources) <= 8:
+                    paper_scope['selected_titles'] = [item['title'][:180] for item in sources]
+                initial_query = f'{OVERVIEW_KEYWORDS} {message}'[:2000] if overview else message
+                await asyncio.wait_for(search(initial_query, purpose='initial'), timeout=remaining_time())
+                quick = snapshot['analysis_depth'] == 'quick'
+                expected_overview = {'abstract', 'conclusion'}
+                if quick and (not evidence or (overview and not expected_overview.issubset(overview_roles))):
+                    if overview:
+                        retry_query = 'Summary Discussion Results 总结 讨论 结果'
+                    elif len(sources) == 1:
+                        retry_query = sources[0]['title'].strip()[:2000]
+                    else:
+                        retry_query = ' '.join(re.findall(r'[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|\d+', message))
+                    if retry_query and ' '.join(retry_query.casefold().split()) not in searched_sources:
+                        await asyncio.wait_for(search(retry_query, purpose='automatic_retry'), timeout=remaining_time())
+                initial_evidence = [public(item) for item in evidence]
+                notes_requested = bool(re.search(r'zotero|个人笔记|批注|个人标注|personal notes?|annotations?', message, re.I))
+                limit_reached = len(retrieval_passes) >= selected.retrieval_rounds
+                if quick and limit_reached and not initial_evidence and not notes_requested:
+                    timings.update(retrieval_stop_reason='insufficient_evidence', physical_model_requests=0,
+                                   model_requests=0, max_model_requests=selected.model_requests,
+                                   retrieval_mode=mode, total_ms=round((time.monotonic()-started)*1000, 2))
+                    await persist()
+                    return await asyncio.to_thread(self.repository.complete_turn,run.id,
+                        answer='已检索当前文献，但尚未找到足以支持回答的原文。可切换深入模式继续补查。',
+                        source_ids=[], timings=timings, answerable=False, conversation_title='文献证据不足')
+                if initial_evidence:
+                    tool_characters = wire_size({'items': initial_evidence})
+                    overview_ready = overview and expected_overview.issubset(overview_roles) and not is_formula_question(message)
+                    ready_to_answer = quick and not notes_requested and (limit_reached or overview_ready)
             await progress('generating','preparing')
-            generation=asyncio.create_task(self.engine.reply(message,history=history,
-                search_knowledge=search,read_evidence=read,on_request=on_request))
-            done,_=await asyncio.wait((generation,),timeout=self.timeout_seconds)
+            tool_store=getattr(self,'tool_store',None)
+            zotero_snapshots=await asyncio.to_thread(tool_store.shared_notes,
+                [item['document_id'] for item in snapshot['document_versions']]) if tool_store else []
+            # The bounded immutable snapshot is retained in the turn trace for audit.
+            if zotero_snapshots:
+                zotero_snapshots=zotero_snapshots[:3]
+                timings['zotero_note_snapshots']=zotero_snapshots
+            from great_agent.monitoring.usage import usage_scope
+            with usage_scope(run_id=run.id, skills=[{k:s[k] for k in ('id','name','version_id')} for s in snapshot.get('skills', [])]), model_preview(emit_model_stream, format='json'):
+                generation=asyncio.create_task(self.engine.reply(message,history=history,
+                    search_knowledge=search,read_evidence=read,on_request=on_request,
+                    analysis_depth=snapshot.get('analysis_depth'),generate_title=snapshot.get('generate_title',False),
+                    **({'full_document_context': document_context} if document_context else {}),
+                    **({'initial_evidence': initial_evidence, 'ready_to_answer': ready_to_answer} if initial_evidence else {}),
+                    **({'paper_scope': paper_scope} if paper_scope else {}),
+                    **({'zotero_snapshots':zotero_snapshots} if zotero_snapshots else {}),
+                    **({'allow_general':True} if not snapshot['document_versions'] else {}),
+                    **({'live_zotero':live_zotero} if live_zotero else {}),
+                    **turn_skills.engine_options()))
+            done,_=await asyncio.wait((generation,),timeout=remaining_time())
             if not done: raise ModelTimeout('knowledge model timeout')
             result=await generation
             await persist()
             timings.update(result.get('metrics',{}))
+            if sources and not full_document:
+                if not result['answerable']:
+                    timings['retrieval_stop_reason'] = 'insufficient_evidence'
+                elif len(retrieval_passes) >= selected.retrieval_rounds:
+                    timings['retrieval_stop_reason'] = 'round_limit_reached'
+                else:
+                    timings['retrieval_stop_reason'] = 'answered'
             timings.update(total_ms=round((time.monotonic()-started)*1000,2),retrieval_mode=mode)
             return await asyncio.to_thread(self.repository.complete_turn,run.id,answer=result['text'],
-                source_ids=result['source_ids'],timings=timings,answerable=result['answerable'])
+                source_ids=result['source_ids'],timings=timings,answerable=result['answerable'],
+                conversation_title=result.get('conversation_title'))
         except asyncio.CancelledError:
             await asyncio.to_thread(self.repository.fail_turn,run.id,'interrupted','interrupted')
             raise
@@ -469,11 +776,14 @@ class KnowledgeChatService:
             if not scope:
                 try: await asyncio.to_thread(self.repository.revalidate_snapshot,snapshot)
                 except KnowledgeChatScopeChanged: scope=True
-            category='scope_changed' if scope else 'timeout' if isinstance(error,(TimeoutError,ModelTimeout)) else 'provider'
+            category=('scope_changed' if scope else 'timeout' if isinstance(error,(TimeoutError,ModelTimeout))
+                      else 'answer_validation' if isinstance(error,ModelAnswerValidationError)
+                      else 'output_truncated' if isinstance(error,ModelOutputTruncatedError)
+                      else 'context_budget' if isinstance(error,ModelContextBudgetError) else 'provider')
             logger.warning('knowledge_turn_failed run_id=%s category=%s diagnostic=%s exception_type=%s',
                 run.id,category,_SAFE_FAILURE_CODES.get(str(error),'unclassified'),type(error).__name__)
             await asyncio.to_thread(self.repository.fail_turn,run.id,'interrupted' if scope else 'failed',category)
-            raise ModelProposalError(category='timeout' if category=='timeout' else 'provider',request_id=rid) from None
+            raise ModelProposalError(category=category,request_id=rid) from None
         finally:
             self._active.pop((cid,rid),None)
             if generation is not None and not generation.done():
@@ -497,7 +807,8 @@ class KnowledgeChatService:
 
     async def close(self):
         self._closed=True
-        tasks=list(({task for _,task in self._active.values()} | self._pending)-{asyncio.current_task()})
+        tasks=list(({task for _,task in self._active.values()} | self._pending |
+                    {entry[0] for entry in self._topic_tasks.values()})-{asyncio.current_task()})
         for task in tasks: task.cancel()
         if tasks: await asyncio.gather(*tasks,return_exceptions=True)
         await self.retriever.close()

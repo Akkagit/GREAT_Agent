@@ -15,11 +15,13 @@ from sqlalchemy import select
 
 from great_agent.api.dependencies import get_services
 from great_agent.api.knowledge import service as ingestion_service
+from great_agent.api.title_models import RenamedTitle, RenameTitleRequest
+from great_agent.db import knowledge_artifacts as artifacts
 from great_agent.db.knowledge_chat_repository import (
     KnowledgeChatNotFound,KnowledgeChatConflict,KnowledgeChatValidationError,
 )
 from great_agent.db.knowledge_repository import KnowledgeNotFound
-from great_agent.db.knowledge_models import KnowledgeDocumentModel,KnowledgeVersionModel,KnowledgePageModel
+from great_agent.db.knowledge_models import KnowledgeDocumentModel,KnowledgeVersionModel
 
 router=APIRouter(prefix='/api/v1/knowledge',tags=['knowledge-chat'])
 
@@ -35,7 +37,7 @@ class BindingInput(Input):
 
 
 class CreateInput(BindingInput):
-    base_id: UUID
+    base_id: UUID | None = None
 
 
 class UpdateInput(BindingInput):
@@ -43,8 +45,10 @@ class UpdateInput(BindingInput):
 
 
 class TurnInput(Input):
+    skill_ids: list[str] | None = Field(default=None, max_length=5)
     message: str=Field(min_length=1,max_length=2000)
     request_id: UUID
+    analysis_depth: Literal['quick','deep'] | None = None
 
 
 class CancelInput(Input):
@@ -84,20 +88,35 @@ async def test_model(profile_id:str,body:Input,s=Depends(chat_service)):
 
 
 @router.get('/conversations')
-async def conversations(base_id:UUID|None=None,s=Depends(chat_service)):
-    return {'items':await call(s.repository.list_conversations,str(base_id) if base_id else None)}
+async def conversations(base_id:UUID|None=None,unbound:bool=False,s=Depends(chat_service)):
+    return {'items':await call(s.repository.list_conversations,str(base_id) if base_id else None,unbound=unbound)}
 
 
 @router.post('/conversations',status_code=201)
 async def create(body:CreateInput,s=Depends(chat_service)):
     await call(s.validate_profile,body.model_profile_id)
-    return await call(s.repository.create_conversation,base_id=str(body.base_id),scope_mode=body.scope_mode,
+    return await call(s.repository.create_conversation,base_id=str(body.base_id) if body.base_id else None,scope_mode=body.scope_mode,
         document_ids=[str(i) for i in body.document_ids],model_profile_id=body.model_profile_id)
 
 
 @router.get('/conversations/{conversation_id}')
 async def detail(conversation_id:UUID,s=Depends(chat_service)):
     return await call(s.repository.get_conversation,str(conversation_id))
+
+
+@router.patch('/conversations/{conversation_id}/title', response_model=RenamedTitle)
+async def rename_conversation(conversation_id: UUID, body: RenameTitleRequest, s=Depends(chat_service)):
+    return await call(s.repository.rename_conversation, str(conversation_id), title=body.title)
+
+
+@router.patch('/conversations/{conversation_id}/messages/{message_id}/title', response_model=RenamedTitle)
+async def rename_result(conversation_id: UUID, message_id: UUID, body: RenameTitleRequest, s=Depends(chat_service)):
+    return await call(s.repository.rename_result, str(conversation_id), str(message_id), title=body.title)
+
+
+@router.get('/conversations/{conversation_id}/zotero-results')
+async def zotero_results(conversation_id:UUID,run_id:UUID|None=None,offset:int=0,limit:int=20,s=Depends(chat_service)):
+    return await s.zotero_results(str(conversation_id),run_id=str(run_id) if run_id else None,offset=offset,limit=limit)
 
 
 @router.patch('/conversations/{conversation_id}/binding')
@@ -113,7 +132,8 @@ async def send(conversation_id:UUID,body:TurnInput,request:Request,s=Depends(cha
         while True:
             event=await request.receive()
             if event['type']=='http.disconnect': return
-    generation=asyncio.create_task(s.send_message(str(conversation_id),body.message,str(body.request_id)))
+    generation=asyncio.create_task(s.send_message(str(conversation_id),body.message,str(body.request_id),
+        analysis_depth=body.analysis_depth, **({"skill_ids": body.skill_ids} if body.skill_ids is not None else {})))
     monitor=asyncio.create_task(disconnected())
     try:
         await asyncio.wait((generation,monitor),return_when=asyncio.FIRST_COMPLETED)
@@ -152,7 +172,8 @@ async def events(conversation_id:UUID,request:Request,last_event_id:str|None=Hea
                 after=row['id']
                 yield f"id: {after}\nevent: {row['kind']}\ndata: {json.dumps(row['data'],ensure_ascii=False)}\n\n"
             if not rows: yield ': keepalive\n\n'
-            await asyncio.sleep(.5)
+            if len(rows) < 500:
+                await asyncio.sleep(.5)
     return StreamingResponse(stream(),media_type='text/event-stream',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
 
 
@@ -178,16 +199,18 @@ async def citation(conversation_id:UUID,message_id:UUID,source_id:str,s=Depends(
 async def page(document_id:UUID,version_id:UUID,page_index:int=Path(ge=0),ingestion=Depends(ingestion_service)):
     def read():
         with ingestion.repository.sessions() as session:
+            from great_agent.knowledge.access import require_document
+            require_document(session,str(document_id))
             document=session.get(KnowledgeDocumentModel,str(document_id))
             version=session.get(KnowledgeVersionModel,str(version_id))
             if (not document or not document.enabled or not version or version.document_id!=document.id
                     or version.status not in ('ready','completed_with_warnings')):
                 raise KnowledgeChatNotFound()
-            row=session.scalar(select(KnowledgePageModel).where(KnowledgePageModel.version_id==version.id,
-                KnowledgePageModel.page_index==page_index))
+            row=session.execute(select(artifacts.PAGES).where(artifacts.PAGES.c.version_id==version.id,
+                artifacts.PAGES.c.page_index==page_index)).one_or_none()
             if row is None: raise KnowledgeChatNotFound()
             result={k:getattr(row,k) for k in ('page_index','page_label','width','height','role','raw_text')}
-            geometries=json.loads(version.metadata_json).get('page_geometry',{})
+            geometries=json.loads(artifacts.extraction_version(session, version).metadata_json).get('page_geometry',{})
             geometry=geometries.get(str(page_index),{}) if isinstance(geometries,dict) else {}
             transform=geometry.get('to_pdf_transform') if isinstance(geometry,dict) else None
             if (isinstance(transform,list) and len(transform)==6

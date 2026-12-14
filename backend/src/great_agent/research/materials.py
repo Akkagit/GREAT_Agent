@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from great_agent.db.models import (DailyTaskModel, ExperimentModel, PlanRevisionModel,
     ResultFileModel, TaskAttemptModel)
-from great_agent.db.knowledge_models import (KnowledgeBlobModel, KnowledgeChunkModel,
+from great_agent.db.knowledge_models import (KnowledgeBlobModel,
     KnowledgeDocumentModel, KnowledgeVersionModel)
 from great_agent.knowledge.retrieval import KnowledgeRetriever
 from great_agent.knowledge.embedding import EmbeddingUnavailable
@@ -230,11 +230,21 @@ class ResearchMaterials:
                 experiments.append({'id':experiment.id,'title':spec.get('title') or spec.get('name') or experiment.id,'tasks':tasks})
             documents=[]
             if getattr(self.settings.knowledge,'enabled',True):
+                from great_agent.db.knowledge_repository import KnowledgeRepository, display_metadata
+                aliases = KnowledgeRepository._display_titles(session)
                 for doc in session.scalars(select(KnowledgeDocumentModel).where(KnowledgeDocumentModel.enabled.is_(True))):
+                    from great_agent.knowledge.access import policy, is_published
+                    if not is_published(policy(session,doc.base_id)):continue
                     versions=[{'id':v.id,'status':v.status} for v in session.scalars(select(KnowledgeVersionModel).where(
                         KnowledgeVersionModel.document_id==doc.id)) if v.status in {'completed','completed_with_warnings','ready'}]
-                    documents.append({'id':doc.id,'title':doc.filename,'base_id':doc.base_id,
-                        'version_id':doc.active_version_id,'versions':versions})
+                    entry = {'id':doc.id,'title':doc.filename,'base_id':doc.base_id,
+                             'version_id':doc.active_version_id,'versions':versions}
+                    if doc.id in aliases:
+                        entry['custom_title'] = aliases[doc.id]
+                    zotero_title = display_metadata(session, doc.id).get('title')
+                    if isinstance(zotero_title, str) and zotero_title.strip():
+                        entry['zotero_title'] = zotero_title
+                    documents.append(entry)
         model=getattr(self.settings,'model',None)
         secret=getattr(model,'api_key','')
         configured=bool(secret.get_secret_value() if hasattr(secret,'get_secret_value') else secret)
@@ -280,6 +290,9 @@ class ResearchMaterials:
             version=session.get(KnowledgeVersionModel,selection.get('version_id'))
             if not doc or not doc.enabled or not version or version.document_id!=doc.id or version.status not in {'completed','completed_with_warnings','ready'}:
                 _fail('material_unavailable','selected literature document/version is unavailable')
+            from great_agent.knowledge.access import policy, is_published
+            if not is_published(policy(session,doc.base_id)):
+                _fail('material_forbidden','private literature cannot be published into shared research sessions')
             blob=session.get(KnowledgeBlobModel,doc.blob_id)
             path=self._knowledge_path(blob.original_relpath)
             if self._hash_original(path)!=blob.sha256:
@@ -287,7 +300,8 @@ class ResearchMaterials:
             locator={'base_id':doc.base_id,'document_id':doc.id,'version_id':version.id,
                 'original_sha256':blob.sha256,'version_fingerprint':version.fingerprint}
             chunks=[]
-            for chunk in session.scalars(select(KnowledgeChunkModel).where(KnowledgeChunkModel.version_id==version.id).order_by(KnowledgeChunkModel.ordinal)):
+            from great_agent.db.knowledge_artifacts import CHUNKS
+            for chunk in session.execute(select(CHUNKS).where(CHUNKS.c.version_id==version.id).order_by(CHUNKS.c.ordinal)):
                 chunks.append({'id':chunk.id,'document_id':doc.id,'version_id':version.id,'text':chunk.text,
                     'locations':json.loads(chunk.locations_json),'quality_flags':json.loads(chunk.quality_flags_json),
                     'kind':chunk.kind,'section':chunk.section,'element_ids':json.loads(chunk.element_ids_json),
@@ -401,6 +415,9 @@ class ResearchMaterials:
                 version=session.get(KnowledgeVersionModel,locator['version_id'])
                 if not doc or not doc.enabled or not version or version.document_id!=doc.id or version.fingerprint!=locator['version_fingerprint'] or version.status not in {'completed','completed_with_warnings','ready'}:
                     _fail('material_unavailable','literature document/version is unavailable or disabled')
+                from great_agent.knowledge.access import policy, is_published
+                if not is_published(policy(session,doc.base_id)):
+                    _fail('material_forbidden','literature is not published for shared research')
                 blob=session.get(KnowledgeBlobModel,doc.blob_id)
                 if not blob or blob.sha256!=locator['original_sha256']:
                     _fail('material_unavailable','literature original identity changed')

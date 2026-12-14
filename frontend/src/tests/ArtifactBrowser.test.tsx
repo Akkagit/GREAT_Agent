@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { ArtifactBrowser } from '../components/ArtifactBrowser'
@@ -6,8 +6,9 @@ import { selectOption } from './selectOption'
 import { legacyMonitorSnapshot, monitorCursor, monitorTask } from './monitorFixture'
 import { ExperimentMonitorProvider } from '../monitoring/ExperimentMonitor'
 import { RunDashboard } from '../pages/RunDashboard'
+import { renameTitle } from './renameTitle'
 
-const mock = vi.hoisted(() => ({ listTasks: vi.fn(), getTask: vi.fn(), getTaskResults: vi.fn(), getTaskXml: vi.fn(),getExperimentMonitor:vi.fn(),openExperimentEvents:vi.fn() }))
+const mock = vi.hoisted(() => ({ listTasks: vi.fn(), getTask: vi.fn(), getTaskResults: vi.fn(), getTaskXml: vi.fn(), renameResultFile: vi.fn(), renameArchivedXml: vi.fn(), renameAttempt: vi.fn(),getExperimentMonitor:vi.fn(),openExperimentEvents:vi.fn() }))
 vi.mock('../api/client', async original => ({ ...await original<typeof import('../api/client')>(), api: mock }))
 
 const task = { id: 't1', experiment_id: 'e1', year: 2024, doy: 350, status: 'succeeded' }
@@ -27,6 +28,26 @@ it('hands off the exact selected historical attempt as research material', async
   mock.getTaskResults.mockResolvedValue([])
   render(<ArtifactBrowser experimentId="e1" mode="images" onResearch={handoff} />)
   await selectOption(user, '结果 Attempt', '#1 · succeeded')
+  await user.click(screen.getByRole('button', { name: '带入科研分析' }))
+  expect(handoff).toHaveBeenCalledWith({ kind: 'experiment', experiment_id: 'e1', task_id: 't1', attempt_id: 'a1', role: 'baseline' })
+})
+
+it('renames the selected historical result and keeps its attempt selected', async () => {
+  const user = userEvent.setup()
+  const second = { ...attempt, id: 'a2', number: 2 }
+  const detail = { ...task, active_attempt_id: 'a2', attempts: [attempt, second] }
+  mock.getTask.mockResolvedValue(detail)
+  mock.getTaskResults.mockResolvedValue([])
+  mock.renameAttempt.mockImplementationOnce(async (_taskId, attemptId, title) => {
+    mock.getTask.mockResolvedValue({ ...detail, attempts: [{ ...attempt, custom_title: title }, second] })
+    return { id: attemptId, custom_title: title }
+  })
+  const handoff = vi.fn()
+  render(<ArtifactBrowser experimentId="e1" mode="images" onResearch={handoff} />)
+  await selectOption(user, '结果 Attempt', '#1 · succeeded')
+  await renameTitle(user, '重命名运行结果', '基准结果')
+  expect(await screen.findByText('基准结果 · #1 · succeeded')).toBeVisible()
+  expect(mock.renameAttempt).toHaveBeenCalledWith('t1', 'a1', '基准结果')
   await user.click(screen.getByRole('button', { name: '带入科研分析' }))
   expect(handoff).toHaveBeenCalledWith({ kind: 'experiment', experiment_id: 'e1', task_id: 't1', attempt_id: 'a1', role: 'baseline' })
 })
@@ -196,4 +217,20 @@ it.each(['images', 'xml'] as const)('hides loaded %s when selecting a pending ta
   expect(screen.queryByRole('img', { name: '全局 ENU' })).not.toBeInTheDocument()
   expect(screen.queryByText('/attempt-a/config.xml')).not.toBeInTheDocument()
   expect(screen.queryByText(/正在读取真实产物/)).not.toBeInTheDocument()
+})
+
+
+it('renames a result image from its filename and keeps the original file URL', async () => {
+  mock.getTaskResults.mockResolvedValue([
+    { id: 'image-1', station: null, kind: 'plot', filename: 'enu.png', size_bytes: 22, url: '/results/enu.png', plot_type: 'enu' },
+  ])
+  mock.renameResultFile.mockResolvedValue({ id: 'image-1', custom_title: '我的 ENU' })
+  render(<ArtifactBrowser experimentId="e1" mode="images" />)
+  fireEvent.contextMenu(await screen.findByRole('button', { name: '全局 ENU' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: '重命名' }))
+  expect(screen.getByText('enu.png')).toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('GREAT 显示标题'), { target: { value: '我的 ENU' } })
+  fireEvent.click(screen.getByLabelText('保存名称'))
+  expect(await screen.findByRole('img', { name: '我的 ENU' })).toHaveAttribute('src', '/results/enu.png')
+  expect(mock.renameResultFile).toHaveBeenCalledExactlyOnceWith('t1', 'a1', 'image-1', '我的 ENU')
 })

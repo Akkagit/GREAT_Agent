@@ -3,9 +3,9 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import App from '../App'
 import type { ResearchSession, ResearchRunInput, ResearchRun, ResearchReport } from '../api/research'
-import { selectOption } from './selectOption'
+import { renameTitle } from './renameTitle'
 
-vi.mock('../api/client', async original => ({ ...await original<typeof import('../api/client')>(), api: { listExperiments: async () => [], ensureConversation: async () => ({ id: 'global', messages: [] }) } }))
+vi.mock('../api/client', async original => ({ ...await original<typeof import('../api/client')>(), api: { listExperiments: async () => [], conversationModels: async () => ({items:[]}), listConversations: async () => [], ensureConversation: async () => ({ id: 'global', title:'新对话', messages: [] }) } }))
 const catalog = { experiments: [{ id: 'e1', title: '收敛对比', tasks: [{ id: 't1', year: 2024, doy: 350, attempts: [{ id: 'a1', number: 1, status: 'succeeded' }, { id: 'a2', number: 2, status: 'succeeded' }] }] }], sources: [{ id: 'project', name: '项目源码' }], documents: [{ id: 'd1', title: 'Reset 论文', base_id: 'base', version_id: 'v1' }], profiles: [{ id: 'default', name: '默认模型', configured: true }] }
 const initial = (): ResearchSession => ({ id: 's1', title: '收敛课题', goal: '解释收敛差异', version: 1, material_revision: 1, state_revision: 0, settings: { model_profile_id: 'default', mode: 'quick' }, materials: [], material_summary: [], active_run_id: null, messages: [], items: [], reports: [] })
 const answer = { id: 'm1', run_id: 'r0', role: 'assistant', status: 'completed', text: '窗口在缺测后重置。', blocks: [{ id: 'b1', type: 'observation', text: '窗口在缺测后重置。', evidence_ids: ['E1'] }], sequence: 1 }
@@ -20,11 +20,21 @@ beforeEach(() => {
   retries = []; retryTransportFails = false; staleRetry = false
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     const path = String(url).replace('/api/v1/research', ''), body = init?.body ? JSON.parse(String(init.body)) : undefined
+    if (path.startsWith('/api/v1/skills/selection/')) return response({ skill_ids: [] })
+    if (path === '/api/v1/skills') return response({ items: [{ id: 'methods', name: '检查方法', description: '', source: 'zip', version: '1', installed: true, enabled: true }] })
     if (path === '/catalog') return response(catalog)
     if (path === '/sessions' && init?.method === 'POST') { created.push(body); session = { ...initial(), ...body }; return response(session, 201) }
     if (path === '/sessions') return response({ items: [session] })
     if (path === '/sessions/s1') return response(session)
     if (path === '/sessions/s2') return response({ ...initial(), id: 's2', title: '另一课题' })
+    if (path === '/sessions/s1/title' && init?.method === 'PATCH') {
+      session = { ...session, custom_title: body.title }
+      return response({ id: session.id, custom_title: body.title })
+    }
+    if (path === '/sessions/s1/reports/report1/title' && init?.method === 'PATCH') {
+      reports = reports.map(report => report.id === 'report1' ? { ...report, custom_title: body.title } : report)
+      return response({ id: 'report1', custom_title: body.title })
+    }
     if (path === '/sessions/s1/materials') { patches.push(body); if (conflict) return response({ error: { code: 'version_conflict', message: '材料版本冲突' } }, 409); session = { ...session, version: session.version + 1, materials: body.materials }; return response(session) }
     if (path === '/sessions/s1/settings') { session = { ...session, version: session.version + 1, settings: { model_profile_id: body.model_profile_id, mode: body.mode } }; return response(session) }
     if (path === '/sessions/s1/runs') {
@@ -54,18 +64,183 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
-it('creates a research topic with exact material identities without sending a model question', async () => {
+it('renames a research conversation and one saved report while showing the original report body', async () => {
+  reports = [{ id: 'report1', session_id: 's1', title: '原报告', content: '# 原报告\n\n历史报告正文。', run_ids: ['r0'], version: 1 }]
+  const user = userEvent.setup()
+  render(<App />)
+  await renameTitle(user, '重命名科研对话', '复核课题')
+  expect(await screen.findByRole('heading', { name: '复核课题' })).toBeVisible()
+  const history = within(screen.getByRole('navigation', { name: '科研对话历史' }))
+  expect(history.getByRole('button', { name: '复核课题' })).toBeVisible()
+  await user.click(await screen.findByRole('tab', { name: '报告 (1)' }))
+  await renameTitle(user, '重命名科研报告', '固定解报告')
+  expect(await screen.findByRole('heading', { name: '固定解报告' })).toBeVisible()
+  expect(screen.getByText('历史报告正文。')).toBeVisible()
+  expect(screen.queryByRole('heading', { name: '原报告' })).not.toBeInTheDocument()
+  expect(reports[0]).toMatchObject({ title: '原报告', custom_title: '固定解报告', version: 1 })
+})
+
+it('recovers a failed first send in the created conversation without creating it twice', async () => {
+  window.history.replaceState({}, '', '/?workspace=research'); transportFails = true
+  const user = userEvent.setup(); render(<App />)
+  await user.click(await screen.findByRole('button', { name: '选择技能' }))
+  await user.click(await screen.findByRole('checkbox', { name: /检查方法/ }))
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '第一轮问题')
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await waitFor(() => expect(window.location.search).toContain('research_session=s1'))
+  const recover = await screen.findByRole('button', { name: '恢复提交' })
+  expect(screen.getByRole('textbox', { name: '科研问题' })).toHaveValue('第一轮问题')
+  transportFails = false; await user.click(recover)
+  await waitFor(() => expect(posts).toHaveLength(2))
+  expect(created).toHaveLength(1); expect(posts[1]).toEqual(posts[0]); expect(posts[0].skill_ids).toEqual(['methods'])
+})
+
+it('keeps the question and selected depth when saving configuration fails', async () => {
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => String(url).endsWith('/settings') ? response({ error: { message: '配置保存失败' } }, 503) : original(url, init))
+  const user = userEvent.setup(); render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '请深入分析')
+  await user.click(screen.getByRole('button', { name: '分析深度' }))
+  await user.click(await screen.findByRole('menuitem', { name: '深入' }))
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('配置保存失败')
+  expect(posts).toHaveLength(0)
+  expect(screen.getByRole('textbox', { name: '科研问题' })).toHaveValue('请深入分析')
+  expect(screen.getByRole('button', { name: '分析深度' })).toHaveTextContent('深入')
+})
+
+it('starts a fresh draft when new conversation is clicked even on an unsent draft', async () => {
   window.history.replaceState({}, '', '/?workspace=research')
   const user = userEvent.setup(); render(<App />)
-  await user.type(await screen.findByRole('textbox', { name: '课题标题' }), 'Reset 分析')
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '暂不发送的草稿')
+  await user.click(screen.getByRole('button', { name: '新建对话' }))
+  expect(screen.getByRole('textbox', { name: '科研问题' })).toHaveValue('')
+  expect(created).toHaveLength(0)
+})
+
+it('restores compact model and depth choices and uses them for the first question', async () => {
+  window.history.replaceState({}, '', '/?workspace=research')
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => String(url).endsWith('/catalog')
+    ? response({ ...catalog, profiles: [...catalog.profiles, { id: 'second', name: '第二模型', configured: true }, { id: 'missing', name: '未配置模型', configured: false }] }) : original(url, init))
+  const user = userEvent.setup(), page = render(<App />)
+  await user.click(await screen.findByRole('button', { name: '科研主模型' }))
+  expect(await screen.findByRole('menuitem', { name: '未配置模型（未配置）' })).toHaveAttribute('aria-disabled', 'true')
+  await user.click(screen.getByRole('menuitem', { name: '第二模型' }))
+  await user.click(screen.getByRole('button', { name: '分析深度' }))
+  await user.click(await screen.findByRole('menuitem', { name: '深入' }))
+  await user.type(screen.getByRole('textbox', { name: '科研问题' }), '按选择的模型分析')
+  page.unmount(); render(<App />)
+  expect(await screen.findByRole('button', { name: '分析深度' })).toHaveTextContent('深入')
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(created[0]).toMatchObject({ model_profile_id: 'second', mode: 'deep' })
+})
+
+it('finishes the submitted first question after navigation without replacing the selected conversation', async () => {
+  window.history.replaceState({}, '', '/?workspace=research')
+  let finishCreate: (() => void) | undefined
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => String(url).endsWith('/sessions') && init?.method === 'POST'
+    ? new Promise(resolve => { finishCreate = () => { void original(url, init).then(resolve) } }) : original(url, init))
+  const user = userEvent.setup(); render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '第一轮已提交的问题')
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await act(async () => { window.history.pushState({}, '', '/?workspace=research&research_session=s2'); fireEvent.popState(window) })
+  await screen.findByRole('heading', { name: '另一课题' })
+  await act(async () => finishCreate?.())
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0].message).toBe('第一轮已提交的问题')
+  expect(screen.getByRole('heading', { name: '另一课题' })).toBeInTheDocument()
+  expect(window.location.search).toContain('research_session=s2')
+})
+
+it('shows a rejected first submission after navigating to the created conversation', async () => {
+  window.history.replaceState({}, '', '/?workspace=research')
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => String(url).endsWith('/sessions/s1/runs')
+    ? response({ error: { code: 'model_unavailable', message: '模型暂不可用' } }, 409) : original(url, init))
+  const user = userEvent.setup(); render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '请分析原因')
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await waitFor(() => expect(window.location.search).toContain('research_session=s1'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('模型暂不可用')
+  expect(screen.getByRole('textbox', { name: '科研问题' })).toHaveValue('请分析原因')
+})
+
+it('submits after saving the selected depth even if another conversation was opened', async () => {
+  let finishSettings: (() => void) | undefined
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => String(url).endsWith('/settings')
+    ? new Promise(resolve => { finishSettings = () => { void original(url, init).then(resolve) } }) : original(url, init))
+  const user = userEvent.setup(); render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '已提交的深入分析')
+  await user.click(screen.getByRole('button', { name: '分析深度' }))
+  await user.click(await screen.findByRole('menuitem', { name: '深入' }))
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await act(async () => { window.history.pushState({}, '', '/?workspace=research&research_session=s2'); fireEvent.popState(window) })
+  await screen.findByRole('heading', { name: '另一课题' })
+  await act(async () => finishSettings?.())
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(posts[0]).toMatchObject({ message: '已提交的深入分析', expected_version: 2 })
+  expect(screen.getByRole('heading', { name: '另一课题' })).toBeInTheDocument()
+})
+
+it('keeps the next new draft isolated while an earlier first creation finishes', async () => {
+  window.history.replaceState({}, '', '/?workspace=research')
+  let finishCreate: (() => void) | undefined
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => String(url).endsWith('/sessions') && init?.method === 'POST'
+    ? new Promise(resolve => { finishCreate = () => { void original(url, init).then(resolve) } }) : original(url, init))
+  const user = userEvent.setup(); render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '对话A')
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await user.click(screen.getByRole('button', { name: '新建对话' }))
+  await user.type(screen.getByRole('textbox', { name: '科研问题' }), '对话B草稿')
+  await user.click(screen.getByRole('checkbox', { name: 'Reset 论文 · 版本 v1' }))
+  await act(async () => finishCreate?.())
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(screen.getByRole('textbox', { name: '科研问题' })).toHaveValue('对话B草稿')
+  expect(JSON.parse(sessionStorage.getItem('great-agent-research-draft-v1:new')!).text).toBe('对话B草稿')
+  expect(JSON.parse(sessionStorage.getItem('great-agent-research-materials-v1:new')!).materials).toHaveLength(1)
+  expect(JSON.parse(sessionStorage.getItem('great-agent-research-materials-v1:s1')!).materials).toHaveLength(0)
+})
+
+it('preserves material edits after reopening a conversation while its first send is pending', async () => {
+  window.history.replaceState({}, '', '/?workspace=research')
+  let finishSend: (() => void) | undefined
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => String(url).endsWith('/sessions/s1/runs')
+    ? new Promise(resolve => { finishSend = () => { void original(url, init).then(resolve) } }) : original(url, init))
+  const user = userEvent.setup(); render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '对话A问题')
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await waitFor(() => expect(finishSend).toBeDefined())
+  await user.click(within(screen.getByRole('navigation', { name: '科研对话历史' })).getByRole('button', { name: '收敛课题' }))
+  await screen.findByRole('button', { name: '更新材料' })
+  await user.click(screen.getByRole('checkbox', { name: 'Reset 论文 · 版本 v1' }))
+  await act(async () => finishSend?.())
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(JSON.parse(sessionStorage.getItem('great-agent-research-materials-v1:s1')!).materials).toHaveLength(1)
+  expect(screen.getByRole('checkbox', { name: 'Reset 论文 · 版本 v1' })).toBeChecked()
+})
+
+it('sends the first question directly with exact material identities and no title form', async () => {
+  window.history.replaceState({}, '', '/?workspace=research')
+  const user = userEvent.setup(); render(<App />)
+  await user.type(await screen.findByRole('textbox', { name: '科研问题' }), '请分析 Reset 后收敛变慢的原因')
+  expect(screen.queryByRole('textbox', { name: '课题标题' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('textbox', { name: '研究目标' })).not.toBeInTheDocument()
   await user.click(screen.getByRole('checkbox', { name: '收敛对比 · 2024/350 · #1' }))
   await user.click(screen.getByRole('checkbox', { name: 'Reset 论文 · 版本 v1' }))
   await user.type(screen.getByRole('textbox', { name: '代码路径' }), 'backend/reset.py')
   await user.click(screen.getByRole('button', { name: '添加代码范围' }))
-  await user.click(screen.getByRole('button', { name: '创建课题' }))
-  expect(await screen.findByRole('heading', { name: 'Reset 分析' })).toBeInTheDocument()
-  expect(created[0]).toMatchObject({ title: 'Reset 分析', materials: [{ kind: 'experiment', experiment_id: 'e1', task_id: 't1', attempt_id: 'a1', role: 'baseline' }, { kind: 'literature', document_id: 'd1', version_id: 'v1' }, { kind: 'code', source_id: 'project', paths: ['backend/reset.py'], provenance: 'unknown' }] })
-  expect(posts).toHaveLength(0)
+  await user.click(screen.getByRole('button', { name: '发送问题' }))
+  await waitFor(() => expect(posts).toHaveLength(1))
+  expect(created[0]).toMatchObject({ materials: [{ kind: 'experiment', experiment_id: 'e1', task_id: 't1', attempt_id: 'a1', role: 'baseline' }, { kind: 'literature', document_id: 'd1', version_id: 'v1' }, { kind: 'code', source_id: 'project', paths: ['backend/reset.py'], provenance: 'unknown' }] })
+  expect(created[0]).not.toHaveProperty('title')
+  expect(posts[0].message).toBe('请分析 Reset 后收敛变慢的原因')
+  await waitFor(() => expect(window.location.search).toContain('research_session=s1'))
   expect(window.location.search).toContain('research_session=s1')
 })
 
@@ -173,11 +348,11 @@ it('keeps pending questions only in tab storage and restores the original reques
 it('saves deep mode for the next run and stops only through the explicit stop action', async () => {
   const user = userEvent.setup(); render(<App />)
   await screen.findByRole('textbox', { name: '科研问题' })
-  await selectOption(user, '分析深度', '深入 · 8 分钟预算')
+  await user.click(screen.getByRole('button', { name: '分析深度' }))
+  await user.click(await screen.findByRole('menuitem', { name: '深入' }))
   await user.type(screen.getByRole('textbox', { name: '科研问题' }), '深入检查')
-  expect(screen.getByRole('button', { name: '发送问题' })).toBeDisabled()
-  await user.click(screen.getByRole('button', { name: '保存下轮配置' }))
-  await waitFor(() => expect(screen.getByRole('button', { name: '发送问题' })).toBeEnabled())
+  expect(screen.queryByRole('button', { name: '保存下轮配置' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: '发送问题' })).toBeEnabled()
   await user.click(screen.getByRole('button', { name: '发送问题' }))
   await user.click(await screen.findByRole('button', { name: '停止分析' }))
   await waitFor(() => expect(screen.queryByRole('button', { name: '停止分析' })).not.toBeInTheDocument())
@@ -428,4 +603,35 @@ it.each(['path order', 'historical identity'])('retains a material change when i
   await user.type(screen.getByRole('textbox', { name: '代码路径' }), difference === 'path order' ? 'helpers.py\nalgorithm.py' : 'algorithm.py\nhelpers.py')
   await user.click(screen.getByRole('button', { name: '添加代码范围' }))
   expect(screen.getByRole('button', { name: '发送问题' })).toBeDisabled()
+})
+
+
+it('renames a literature material without changing its selected version', async () => {
+  session.materials = [{ kind: 'literature', document_id: 'd1', version_id: 'v1' }]
+  const original = vi.mocked(fetch).getMockImplementation()!
+  vi.mocked(fetch).mockImplementation((url, init) => url === '/api/v1/knowledge/documents/d1/title'
+    ? response({ id: 'd1', custom_title: '个人研读标题' }) : original(url, init))
+  render(<App />)
+  await screen.findByRole('checkbox', { name: 'Reset 论文 · 版本 v1' })
+  const options = screen.getByRole('region', { name: '材料选择' })
+  fireEvent.contextMenu(within(options).getAllByRole('button', { name: 'Reset 论文' })[0])
+  fireEvent.click(await screen.findByRole('menuitem', { name: '重命名' }))
+  fireEvent.change(screen.getByLabelText('GREAT 显示标题'), { target: { value: '个人研读标题' } })
+  fireEvent.click(screen.getByLabelText('保存名称'))
+  expect(await screen.findByRole('checkbox', { name: '个人研读标题 · 版本 v1' })).toBeChecked()
+  expect(patches).toEqual([])
+})
+
+it('stores the research and experiment sidebar heights independently', async () => {
+  render(<App />)
+  const research = await screen.findByRole('separator', { name: '调整科研对话历史与材料范围高度' })
+  fireEvent.keyDown(research, { key: 'End' })
+  expect(research).toHaveAttribute('aria-valuenow', '85')
+  fireEvent.click(screen.getByRole('tab', { name: '实验工作台' }))
+  const experiment = await screen.findByRole('separator', { name: '调整实验记录与实验文件高度' })
+  expect(experiment).toHaveAttribute('aria-valuenow', '32')
+  fireEvent.keyDown(experiment, { key: 'Home' })
+  expect(experiment).toHaveAttribute('aria-valuenow', '15')
+  fireEvent.click(screen.getByRole('tab', { name: '科研分析' }))
+  expect(screen.getByRole('separator', { name: '调整科研对话历史与材料范围高度' })).toHaveAttribute('aria-valuenow', '85')
 })

@@ -113,7 +113,10 @@ function SourceTools({ citation, selection, available }: { citation: KnowledgeCi
   </section>
 }
 
-export function KnowledgeSourcePanel({ selection, documents }: { selection: KnowledgeSourceSelection | null; documents: KnowledgeDocument[] }) {
+export function KnowledgeSourcePanel({ selection, documents, onClose, documentTitles }: {
+  onClose?: () => void; selection: KnowledgeSourceSelection | null; documents: KnowledgeDocument[]
+  documentTitles?: ReadonlyMap<string, string>
+}) {
   const [citation, setCitation] = useState<KnowledgeCitation | null>(null)
   const [page, setPage] = useState<KnowledgePage | null>(null)
   const [locationIndex, setLocationIndex] = useState(0)
@@ -131,10 +134,10 @@ export function KnowledgeSourcePanel({ selection, documents }: { selection: Know
   useEffect(() => {
     // Reset the old source before starting an independent asynchronous identity lookup.
     // oxlint-disable-next-line react/set-state-in-effect
-    setCitation(null); setPage(null); setError(null); setRendered(null); setPdfError(null); setLocationIndex(0); setZoom(1)
+    setCitation(null); setPage(null); setError(null); setRendered(null); setPdfError(null); setLocationIndex(0); setZoom(1); setLoading(Boolean(selection))
     if (!selection) return
     if (disclosure.current) disclosure.current.open = true
-    const controller = new AbortController(); setLoading(true)
+    const controller = new AbortController()
     knowledgeChatApi.citation(selection.conversationId, selection.messageId, selection.citation.source_id, controller.signal).then(value => {
       if (controller.signal.aborted) return
       // Only refreshed citation locations authorize a target physical page.
@@ -191,16 +194,16 @@ export function KnowledgeSourcePanel({ selection, documents }: { selection: Know
   }, [citation, page, location, zoom, disabled, pageGeometryVerified])
   const available = citation && citation.available !== false && !disabled
   const reason = citation?.reason ?? (citation?.unavailable_reason === 'source_unavailable_or_scope_revoked' ? '来源不可用或文献范围已撤销。旧引用保留，不替换为新版本。' : citation?.unavailable_reason)
-  return <aside className="kw-source" aria-label="来源核对"><details ref={disclosure} open={!window.matchMedia('(max-width: 760px)').matches}><summary>来源核对{citation && <span>[{citation.source_id}]</span>}</summary><div className="kw-source-body">
-    {!selection && <div className="kw-source-empty"><h3>从回答回到原文</h3><p>点击回答下方的引用，核对证据片段、文献版本和原页位置。</p><p>表格、公式与图形数值需要结合原文检查。</p></div>}
+  return <aside className="kw-source" aria-label="来源核对">{onClose && <Button aria-label="关闭" className="kw-source-close" size="small" onClick={onClose}>关闭</Button>}<details ref={disclosure} open><summary>来源核对{citation && <span>[{citation.source_id}]</span>}</summary><div className="kw-source-body">
+    {!selection && <div className="kw-source-empty">暂无证据</div>}
     {loading && <p role="status">正在核验来源可用性…</p>}
     {error && <Alert type="error" title={error} role="alert" />}
-    {citation && <><h2>{citation.title || citation.filename}</h2><p className="kw-hint">{citation.filename}</p><p className="kw-version">版本 {citation.version_id}</p>
+    {citation && <><h2>{(available ? documentTitles?.get(citation.document_id) : undefined) ?? (citation.title || citation.filename)}</h2><p className="kw-hint">{citation.filename}</p><p className="kw-version">版本 {citation.version_id}</p>
       {selection && <SourceTools key={`${selection.conversationId}/${selection.messageId}/${citation.source_id}/${citation.version_id}/${citation.evidence_text}`} citation={citation} selection={selection} available={!!available} />}
       {!available ? <Alert type="warning" title={disabled ? '文献已停用' : reason || '来源不可用。旧引用保留，不替换为新版本。'} /> : <>
         {pages.length > 0 && <div className="kw-source-controls"><label>原文位置<Select aria-label="引用页码" virtual={false} value={locationIndex} onChange={setLocationIndex} options={pages.map((item, index) => ({ value: index, label: `第 ${item.page_label || item.page_index + 1} 页（物理页 ${item.page_index + 1}）` }))} /></label>{citation.filename.toLowerCase().endsWith('.pdf') && <label>缩放<Select aria-label="原页缩放" virtual={false} value={zoom} onChange={setZoom} options={[0.5, 0.75, 1, 1.5, 2].map(value => ({ value, label: `${value * 100}%` }))} /></label>}</div>}
         {pdfError && <Alert type="warning" title={pdfError} />}
-        {page && citation.filename.toLowerCase().endsWith('.pdf') && !pageGeometryVerified && <Alert type="warning" title="此版本尚未核验页面坐标，暂不框选引用区域；重新解析后可补充定位。" />}
+        {page && citation.source_kind !== 'page' && citation.filename.toLowerCase().endsWith('.pdf') && !pageGeometryVerified && <Alert type="warning" title="此版本尚未核验页面坐标，暂不框选引用区域；重新解析后可补充定位。" />}
         {location && citation.filename.toLowerCase().endsWith('.pdf') && <div className="kw-pdf-scroll"><div className="kw-pdf-page" style={rendered ? { width: rendered.width, height: rendered.height } : undefined}><canvas ref={canvas} aria-label={`PDF 原文第 ${location.page_index + 1} 页`} />{rendered?.boxes.map((box, index) => <div key={index} className="kw-pdf-highlight" style={box} aria-label="引用原文区域" />)}</div></div>}
         {page && !citation.filename.toLowerCase().endsWith('.pdf') && <details><summary>页面文字</summary><p className="kw-literal">{page.raw_text}</p></details>}
         {!!citation.quality_flags?.length && <Alert type="warning" title="解析内容需要核对" description={citation.quality_flags.map(flag => qualityLabels[flag] ?? '此片段含其他解析质量提示，请核对原文').join('；')} />}

@@ -42,7 +42,7 @@ async def test_native_tools_citations_and_actual_outbound_trace():
         body = json.loads(req.content); requests.append(body)
         assert {t["function"]["name"] for t in body["tools"]} == {"search_knowledge", "read_evidence"}
         assert body["stream"] is False and body["max_tokens"] == 2048
-        assert body["thinking"] == {"type": "disabled"}
+        assert body["thinking"] == {"type": "enabled", "clear_thinking": True}
         if len(requests) == 1:
             return httpx.Response(200, json=completion(calls=[call("search_knowledge", {"query": "收敛 PPP convergence"})]))
         if len(requests) == 2:
@@ -193,6 +193,81 @@ async def test_history_keeps_recent_whole_messages_within_budget():
         {"role": "assistant", "text": "RECENT"}], search_knowledge=evidence, read_evidence=read)
     assert "RECENT" in str(requests[0]["messages"]) and "OLDOLD" not in str(requests[0]["messages"])
     assert result["metrics"]["history_chars"] == 6
+
+
+@pytest.mark.parametrize("with_token_counter", [False, True])
+async def test_long_selected_skill_preserves_evidence_context_budget(with_token_counter):
+    """A full-size installed skill must leave room for the retrieved paper."""
+    from types import SimpleNamespace
+
+    # Similar size and Markdown/Chinese structure to PaperJoy 3.0.0's SKILL.md.
+    instructions = ("## 文献深度剖析\n依据原文解释方法与实验，核对证据和局限。\n" * 600)[:16003]
+    runtime = SimpleNamespace(prompt=instructions, usage={})
+    requests, traces = [], []
+
+    async def large_evidence(query):
+        return {"items": [{"source_id": "S1", "text": "P" * 8000}]}
+
+    async def trace(messages, budget):
+        traces.append(budget)
+
+    def respond(req):
+        requests.append(json.loads(req.content))
+        return httpx.Response(200, json=completion(
+            calls=[call("search_knowledge", {"query": "paper methods"})]) if len(requests) == 1
+            else completion(json.dumps({"answer": "有来源的分析[S1]", "source_ids": ["S1"], "answerable": True})))
+
+    # Deterministic tokenizer: both the full request and skill must be accounted.
+    counter = (lambda text: len(text) // 2) if with_token_counter else None
+    result = await engine(respond, token_counter=counter).reply(
+        "使用paper-joy阅读勾选文献", history=[{"role": "user", "text": "history" * 200}],
+        search_knowledge=large_evidence, read_evidence=read, skill_runtime=runtime, on_request=trace)
+    assert result["answerable"] and len(requests) == 2
+    assert any(instructions in message.get("content", "") for message in requests[0]["messages"])
+    assert "P" * 8000 in str(requests[1]["messages"])
+    assert traces[-1]["input_chars"] > 26000
+    assert traces[-1]["skill_prompt_chars"] > 16003
+    assert traces[-1]["max_input_chars"] == 26000 + traces[-1]["skill_prompt_chars"]
+    if with_token_counter:
+        assert traces[-1]["input_tokens"] > 12000
+        assert traces[-1]["max_input_tokens"] == 12000 + traces[-1]["skill_prompt_tokens"]
+
+
+async def test_oversized_selected_skill_stops_before_provider():
+    from types import SimpleNamespace
+
+    requests = []
+    def respond(req):
+        requests.append(req)
+        raise AssertionError("oversized skill must not reach provider")
+    with pytest.raises(ModelProviderError, match="skill.*budget"):
+        await engine(respond).reply("q", history=[], search_knowledge=evidence, read_evidence=read,
+            skill_runtime=SimpleNamespace(prompt="X" * 100000, usage={}))
+    assert not requests
+
+
+@pytest.mark.parametrize("exceeded", ["system", "context", "tokens", "skill_tokens"])
+async def test_skill_allowance_preserves_original_limits_and_has_its_own_bound(exceeded):
+    from great_agent.adapters.model_provider import ModelContextBudgetError
+    from great_agent.runtime.conversation_agent import _Budget
+    from great_agent.runtime.knowledge_chat_engine import _KnowledgeTransport
+
+    requests = []
+    def respond(req):
+        requests.append(req)
+        raise AssertionError("over-budget input must be rejected locally")
+
+    skill = "S" * 16003
+    counter = (lambda text: 20001) if exceeded == "skill_tokens" else len if exceeded == "tokens" else None
+    system = "X" * 6001 if exceeded == "system" else "base system"
+    extra = "X" * (26000 if exceeded == "context" else 12000 if exceeded == "tokens" else 1)
+    with pytest.raises(ModelContextBudgetError):
+        boundary = _KnowledgeTransport(httpx.MockTransport(respond), _Budget(4, 6, 90), None, [],
+            token_counter=counter, skill_prompt=skill)
+        request = httpx.Request("POST", "https://fixture.invalid/v1/chat/completions", json={"messages": [
+            {"role": "system", "content": system}, {"role": "user", "content": skill + extra}], "tools": []})
+        await boundary.handle_async_request(request)
+    assert requests == []
 
 
 _ANSWER_JSON = json.dumps({"answer": "Only this answer[S1]", "source_ids": ["S1"], "answerable": True})

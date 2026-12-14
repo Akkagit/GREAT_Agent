@@ -81,3 +81,54 @@ async def test_research_feature_is_wired_without_auto_starting_worker_or_model(r
     assert not hasattr(service, '_active')
     assert research_app.state.services.worker is not None
     assert getattr(research_app.state, 'research_worker', None) is not None
+
+
+async def test_rename_research_session_and_saved_report(research_app):
+    async with client(research_app) as api:
+        root = '/api/v1/research/sessions'
+        session = (await api.post(root, json={'title': '原课题'})).json()
+        other = (await api.post(root, json={})).json()['id']
+        url = f"{root}/{session['id']}"
+        saved = await api.post(url + '/reports', json={'title': '原报告', 'content': '# 原报告\n\n固定正文', 'run_ids': []})
+        assert saved.status_code == 201, saved.text
+        report = saved.json()
+        report_path = f"/reports/{report['id']}/title"
+        assert (await api.patch(f'{root}/{other}' + report_path, json={'title': '错误归属'})).status_code == 404
+        assert (await api.patch(url + '/title', json={'title': '课题复核'})).json()['custom_title'] == '课题复核'
+        for name in ('讨论稿', '已复核报告'):
+            assert (await api.patch(url + report_path, json={'title': name})).json()['custom_title'] == name
+        detail = (await api.get(url)).json()
+        assert detail['custom_title'] == '课题复核' and detail['version'] == session['version']
+        named = {**report, 'custom_title': '已复核报告'}
+        assert detail['reports'] == [named]
+        assert (await api.get(url + '/reports')).json()['items'] == [named]
+
+
+async def test_code_evidence_can_have_a_display_name_without_changing_its_snapshot(research_app):
+    async with client(research_app) as api:
+        service = research_app.state.services.research_service
+        repository = service.repository
+        created = (await api.post('/api/v1/research/sessions', json={
+            'title': '诊断', 'materials': [{'kind': 'code', 'source_id': 'project', 'paths': ['algorithm.py']}],
+        })).json()
+        accepted = await api.post(f'/api/v1/research/sessions/{created["id"]}/runs', json={
+            'request_id': str(uuid4()), 'expected_version': created['version'], 'message': '查看已选文件',
+        })
+        assert accepted.status_code == 202
+        run = repository.claim_next('file-title-test')
+        assert run and run['id'] == accepted.json()['id']
+        material = next(service.materials.iter_materials(repository.get_run_snapshot(run['id'])))
+        evidence = {
+            'id': 'test-code-evidence', 'alias': 'C1', 'kind': 'code', 'title': material['title'],
+            'text': 'def reset(gap):', 'locator': material['locator'], 'sha256': material['sha256'],
+            'quality_flags': [], 'available': True,
+        }
+        repository.add_evidence(run['id'], run['owner_id'], run['fencing_token'], evidence=[evidence])
+        url = f'/api/v1/research/runs/{run["id"]}/evidence/C1'
+        renamed = await api.patch(url + '/title', json={'title': '复位算法'})
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json() == {'custom_title': '复位算法'}
+        shown = (await api.get(url)).json()
+        assert shown['custom_title'] == '复位算法' and shown['can_rename_file']
+        assert shown['title'] == evidence['title'] and shown['text'] == evidence['text']
+        assert repository.get_evidence(run['id'], 'C1') == evidence

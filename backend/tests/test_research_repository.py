@@ -37,6 +37,60 @@ def claim(repo):
     return run, (run['id'], run['owner_id'], run['fencing_token'])
 
 
+def test_first_turn_title_is_saved_with_answer_and_not_replaced_by_followup(repo):
+    session = repo.create_session()
+    assert session['title'] == '新对话'
+    queued(repo, session, message='请帮我解释两种定位方案的收敛差异')
+    run, args = claim(repo)
+    assert run['context']['generate_title'] is True
+    repo.finish(*args, result={'answer': '分析结果', 'conversation_title': '定位方案收敛差异'})
+    named = repo.get_session(session['id'])
+    assert named['title'] == '定位方案收敛差异'
+    assert named['state_revision'] > session['state_revision']
+    assert named['version'] > session['version']
+    assert repo.list_sessions()[0]['title'] == named['title']
+    queued(repo, named, request_id='next', message='接着讨论代码')
+    next_run, next_args = claim(repo)
+    assert next_run['context']['generate_title'] is False
+    repo.finish(*next_args, result={'answer': '后续回答', 'conversation_title': '不应覆盖的标题'})
+    assert repo.get_session(session['id'])['title'] == named['title']
+
+
+@pytest.mark.parametrize('title', ['用户已有标题', '新研究课题'])
+def test_existing_session_titles_are_preserved(repo, title):
+    session = repo.create_session(title=title)
+    queued(repo, session)
+    run, args = claim(repo)
+    assert run['context']['generate_title'] is False
+    repo.finish(*args, result={'answer': '回答', 'conversation_title': '模型建议标题'})
+    assert repo.get_session(session['id'])['title'] == title
+
+
+def test_failed_first_turn_retry_can_name_session(repo):
+    session = repo.create_session()
+    queued(repo, session)
+    run, args = claim(repo)
+    repo.fail(*args, error_code='model_failed', message='模拟请求失败')
+    assert repo.get_session(session['id'])['title'] == '新对话'
+    repo.retry_run(run['id'], request_id='retry')
+    retry, retry_args = claim(repo)
+    assert retry['context']['generate_title'] is True
+    repo.finish(*retry_args, result={'answer': '恢复成功', 'conversation_title': '首轮问题总结'})
+    assert repo.get_session(session['id'])['title'] == '首轮问题总结'
+
+
+def test_new_question_after_failed_first_turn_cannot_name_from_second_question(repo):
+    session = repo.create_session()
+    queued(repo, session)
+    _, args = claim(repo)
+    repo.fail(*args, error_code='model_failed', message='模拟请求失败')
+    queued(repo, repo.get_session(session['id']), request_id='second', message='与首轮无关的内容')
+    run, args = claim(repo)
+    assert run['context']['generate_title'] is False
+    repo.finish(*args, result={'answer': '后续回答', 'conversation_title': '无关内容标题'})
+    assert repo.get_session(session['id'])['title'] == '新对话'
+
+
 def test_sessions_restore_revisions_and_do_not_expose_captured_code(repo):
     session = repo.create_session(title='TF study', goal='Why?', snapshot=snapshot())
     assert session['settings'] == {'model_profile_id': 'default', 'mode': 'deep'}

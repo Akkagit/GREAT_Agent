@@ -13,17 +13,21 @@ from typing import Literal
 from uuid import uuid4
 
 import httpx
+from great_agent.runtime.turn_skills import skill_reference_reader
 from agentscope.agent import Agent, ContextConfig, InjectionConfig, ModelConfig, ReActConfig
 from agentscope.credential import OpenAICredential
+from agentscope.formatter import DeepSeekChatFormatter
 from agentscope.message import Msg, TextBlock
 from agentscope.model import OpenAIChatModel
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from great_agent.adapters.agentscope_model import _ClientTransport
 from great_agent.adapters.model_provider import ModelProviderError, ModelTimeout
+from great_agent.research.errors import ResearchContextBudgetError
+from great_agent.research.titles import normalize_title
 from great_agent.runtime.conversation_agent import _Budget
 from great_agent.runtime.knowledge_chat_engine import _answer_object
 
@@ -34,6 +38,10 @@ MODES = {
     'deep': {'max_model_requests': 8, 'max_tool_calls': 20, 'timeout_seconds': 480,
              'input_tokens': 32000, 'output_tokens': 8192},
 }
+# A selected skill pays only for its actual serialized prompt. This allowance
+# is finite and never increases evidence/tool quotas or the ordinary context.
+MAX_SKILL_PROMPT_CHARS = 40000
+MAX_SKILL_PROMPT_ESTIMATED_TOKENS = 80000
 READ_TOOLS = frozenset({
     'list_research_materials', 'read_experiment_summary', 'compare_existing_metrics',
     'read_artifact_excerpt', 'read_log_excerpt', 'search_code', 'read_code_excerpt',
@@ -67,6 +75,8 @@ SYSTEM = """你是 GREAT Agent 的只读科研研究助手。围绕同一研究�
 pointer 指向该证据原始 JSON 中的数值，单位沿用源字段；不为源码常量或论文式号伪造实验数值。
 观察必须有本轮证据。source_ids 精确列出正文、块和结构化项使用的本轮别名，不能引用未知别名。
 既有事项只能用上下文给出的 ID 更新；不要删除旧的反例或用户约束。需要更多材料时 answer_status=needs_input。
+若本轮要求为新对话命名，在同一 JSON 对象中增加 conversation_title：概括首轮咨询主题，不超过15字，
+不要直接截取问题开头，不加引号、Markdown 或证据编号。此字段只用于对话标题，不替代回答。
 """
 
 
@@ -111,6 +121,7 @@ class NumericClaim(BaseModel):
 class ResearchAnswer(BaseModel):
     model_config = ConfigDict(extra='forbid')
     answer: str = Field(min_length=1, max_length=48000)
+    conversation_title: str = Field(default='', max_length=15)
     source_ids: list[str] = Field(default_factory=list, max_length=80)
     answer_status: Literal['answered', 'partial', 'needs_input'] = 'partial'
     answer_blocks: list[AnswerBlock] = Field(default_factory=list, max_length=60)
@@ -122,6 +133,11 @@ class ResearchAnswer(BaseModel):
     proposed_state_changes: list[ResearchItemOutput] = Field(default_factory=list, max_length=40)
     user_statements: list[UserStatement] = Field(default_factory=list, max_length=20)
     numeric_claims: list[NumericClaim] = Field(default_factory=list, max_length=100)
+
+    @field_validator('conversation_title', mode='before')
+    @classmethod
+    def clean_title(cls, value):
+        return normalize_title(value)
 
 
 def model_fingerprint(settings) -> str:
@@ -189,16 +205,35 @@ def _navigation_evidence(item):
 
 
 class _ResearchTransport(httpx.AsyncBaseTransport):
-    def __init__(self, upstream, budget, limits, allowed, on_request, on_response, replay_calls=None):
+    def __init__(self, upstream, budget, limits, allowed, on_request, on_response, replay_calls=None,
+                 *, skill_prompt=''):
         self.upstream, self.budget, self.limits = upstream, budget, limits
         self.allowed, self.on_request, self.on_response = allowed, on_request, on_response
         self.usage = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
         self.usage_available = False
         self.replay_calls = replay_calls or []
         self.replayed = 0
+        # Match the JSON escaping used when estimating the outgoing messages.
+        # Strip only the surrounding quotes: the skill is inside an existing
+        # user message, and its terminating newline also travels on the wire.
+        encoded_skill = json.dumps(skill_prompt, ensure_ascii=False)[1:-1] if skill_prompt else ''
+        skill_tokens = _estimated_tokens(encoded_skill)
+        if len(encoded_skill) > MAX_SKILL_PROMPT_CHARS or skill_tokens > MAX_SKILL_PROMPT_ESTIMATED_TOKENS:
+            self.reject_context()
+        self.context_budget = {
+            'input_tokens_base_limit': limits['input_tokens'],
+            'input_tokens_skill_allowance': skill_tokens,
+            'input_tokens_effective_limit': limits['input_tokens'] + skill_tokens,
+            'skill_prompt_chars': len(encoded_skill),
+        }
+        self.peak_input_tokens = 0
 
     def reject(self, message):
         self.budget.error = ModelProviderError(message)
+        raise self.budget.error
+
+    def reject_context(self):
+        self.budget.error = ResearchContextBudgetError()
         raise self.budget.error
 
     async def handle_async_request(self, request):
@@ -213,8 +248,9 @@ class _ResearchTransport(httpx.AsyncBaseTransport):
         context_text = json.dumps({'messages': payload.get('messages', []), 'tools': payload.get('tools', [])}, ensure_ascii=False)
         # Include framing allowance after all injected messages and native schemas.
         estimated_input = _estimated_tokens(context_text) + 128 + 8 * len(payload.get('messages', []))
-        if estimated_input > self.limits['input_tokens']:
-            self.reject('research context budget exceeded; narrow the question')
+        if estimated_input > self.context_budget['input_tokens_effective_limit']:
+            self.reject_context()
+        self.peak_input_tokens = max(self.peak_input_tokens, estimated_input)
         payload['max_tokens'] = min(payload.get('max_tokens') or self.limits['output_tokens'], self.limits['output_tokens'])
         request = httpx.Request(request.method, request.url, headers={k: v for k, v in request.headers.items() if k.lower() != 'content-length'},
                                 content=json.dumps(payload).encode(), extensions=request.extensions)
@@ -225,6 +261,7 @@ class _ResearchTransport(httpx.AsyncBaseTransport):
         if self.on_request and replay is None:
             try:
                 call_id = await self.on_request(deepcopy(payload['messages']), {
+                    **self.context_budget,
                     'physical_model_requests': b.requests + 1, 'tool_calls': b.tools,
                     'input_tokens_estimated': estimated_input, 'token_count_mode': 'estimated_conservative',
                     'token_estimator': 'research-mixed-v1'})
@@ -280,7 +317,7 @@ class ResearchEngine:
         self.settings, self.transport = model_settings, transport
 
     async def reply(self, question, *, context, toolset, mode='deep', budget=None,
-                    on_request=None, on_response=None, on_progress=None, replay_calls=None, on_tool_result=None):
+                    on_request=None, on_response=None, on_progress=None, replay_calls=None, on_tool_result=None, skill_runtime=None):
         if not isinstance(question, str) or not question.strip() or len(question) > 8000:
             raise ValueError('research question must contain 1–8000 characters')
         if not self.settings.api_key.get_secret_value().strip():
@@ -313,8 +350,11 @@ class ResearchEngine:
                             result = await on_tool_result(tool_name, arguments, result, bounded.tools)
                         encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(',', ':'))
                         if _estimated_tokens(encoded) > limits['input_tokens']:
-                            raise ValueError('evidence exceeds context budget')
+                            raise ResearchContextBudgetError()
                     except asyncio.CancelledError:
+                        raise
+                    except ResearchContextBudgetError as error:
+                        bounded.error = error
                         raise
                     except Exception:
                         bounded.error = ModelProviderError('research evidence could not be read')
@@ -326,6 +366,19 @@ class ResearchEngine:
 
             functions.append(FunctionTool(wrap(name), name=name, description=schema.get('description', name),
                 input_schema=schema['parameters'], is_read_only=True, is_concurrency_safe=False, permission=allowed))
+
+        if skill_runtime:
+            async def checkpoint_reference(arguments, result):
+                try:
+                    return await on_tool_result('read_skill_reference', arguments, result, bounded.tools)
+                except Exception as error:
+                    # FunctionTool can convert callback failures into tool output.
+                    # A failed recovery checkpoint must also stop the next model call.
+                    bounded.error = error
+                    raise
+            reader = skill_reference_reader(skill_runtime, checkpoint=checkpoint_reference if on_tool_result else None)
+            functions.append(FunctionTool(reader, is_read_only=True, is_concurrency_safe=False, permission=allowed))
+            names.add('read_skill_reference')
 
         state = AgentState()
         history_chars = 0
@@ -354,7 +407,11 @@ class ResearchEngine:
             followup['items'] = [_navigation_item(item) for item in followup.get('items', []) if item['id'] not in selected_ids]
             research_context['followup'] = followup
         context_text = ALIAS.sub('[历史引用：本轮需重新读取原始证据]', json.dumps(research_context, ensure_ascii=False, separators=(',', ':')))
-        prompt_text = '本课题研究状态（历史判断不是事实证明）：\n' + context_text + '\n本轮问题：\n' + question
+        title_instruction = ('\n本轮是新对话的首次咨询，请同时生成 conversation_title，语义概括下方问题，不超过15字。'
+                             if context.get('generate_title') else '')
+        prompt_text = '本课题研究状态（历史判断不是事实证明）：\n' + context_text + title_instruction + '\n本轮问题：\n' + question
+        skill_prompt = (skill_runtime.prompt + '\n') if skill_runtime and skill_runtime.prompt else ''
+        prompt_text = skill_prompt + prompt_text
         boundary = None
         try:
             async with asyncio.timeout(limits['timeout_seconds']):
@@ -363,12 +420,14 @@ class ResearchEngine:
                     write=min(self.settings.read_timeout_seconds, limits['timeout_seconds']), pool=self.settings.connect_timeout_seconds)
                 async with AsyncExitStack() as resources:
                     upstream = await resources.enter_async_context(httpx.AsyncClient(transport=self.transport, timeout=timeout, follow_redirects=False))
-                    boundary = _ResearchTransport(_ClientTransport(upstream), bounded, limits, names, on_request, on_response, replay_calls)
+                    boundary = _ResearchTransport(_ClientTransport(upstream), bounded, limits, names, on_request, on_response,
+                                                  replay_calls, skill_prompt=skill_prompt)
                     client = await resources.enter_async_context(httpx.AsyncClient(transport=boundary, timeout=timeout, follow_redirects=False))
                     extra = {'max_tokens': min(self.settings.max_tokens, limits['output_tokens'])}
-                    if self.settings.name.lower().startswith('glm') and self.settings.thinking is not None:
-                        extra['thinking'] = {'type': self.settings.thinking}
+                    if self.settings.name.lower().startswith('glm'):
+                        extra['thinking'] = {'type': self.settings.thinking or 'enabled', 'clear_thinking': True}
                     model = OpenAIChatModel(credential=OpenAICredential(api_key=self.settings.api_key, base_url=str(self.settings.base_url)),
+                        formatter=DeepSeekChatFormatter() if self.settings.name.lower().startswith('glm') else None,
                         model=self.settings.name, parameters=OpenAIChatModel.Parameters(max_tokens=None), stream=False,
                         max_retries=0, client_kwargs={'http_client': client, 'max_retries': 0, 'timeout': timeout}, extra_body=extra)
                     agent = Agent('Research', SYSTEM, model, toolkit=Toolkit(tools=functions), state=state, middlewares=[bounded],
@@ -381,7 +440,9 @@ class ResearchEngine:
                     await stage('validating')
                     raw = ''.join(block.text for block in answer.content if isinstance(block, TextBlock)).strip()
                     result = self.validate(raw, toolset.evidence, {**context, 'current_question': question})
-                    result['metrics'] = {'physical_model_requests': bounded.requests, 'tool_calls': bounded.tools,
+                    result['metrics'] = {**({'skill_usage': skill_runtime.usage} if skill_runtime else {}),
+                        **boundary.context_budget, 'input_tokens_estimated_peak': boundary.peak_input_tokens,
+                        'physical_model_requests': bounded.requests, 'tool_calls': bounded.tools,
                         'replayed_model_requests': boundary.replayed,
                         'elapsed_ms': round((time.monotonic() - started) * 1000, 2), 'history_chars': history_chars,
                         'token_count_mode': 'provider_usage' if boundary.usage_available else 'estimated_conservative',
@@ -403,7 +464,7 @@ class ResearchEngine:
             answer = ResearchAnswer.model_validate(parsed)
             result = answer.model_dump(mode='json')
             known = {item['alias'] for item in evidence if item.get('available', True)}
-            references = set(ALIAS.findall(json.dumps({k: v for k, v in result.items() if k not in ('source_ids', 'user_statements')}, ensure_ascii=False)))
+            references = set(ALIAS.findall(json.dumps({k: v for k, v in result.items() if k not in ('source_ids', 'user_statements', 'conversation_title')}, ensure_ascii=False)))
             real_messages = (context or {}).get('messages', []) + ((context or {}).get('followup') or {}).get('messages', [])
             user_messages = {message['id']: message.get('text', '') for message in real_messages
                              if message.get('id') and message.get('role') == 'user'}

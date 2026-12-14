@@ -22,7 +22,7 @@ class Retriever:
 
 class Engine:
     calls = 0
-    async def reply(self, question, history, search_knowledge, read_evidence, on_request):
+    async def reply(self, question, history, search_knowledge, read_evidence, on_request, **kwargs):
         self.calls += 1
         await on_request([{'role':'user','content':question}], {'physical_model_requests':1})
         evidence = await search_knowledge('ambiguity')
@@ -58,7 +58,7 @@ async def test_service_persists_actual_outbound_and_replays_without_model(env):
 @pytest.mark.asyncio
 async def test_scope_disabled_before_second_request_never_completes(env):
     class Revoker(Engine):
-        async def reply(self, question, history, search_knowledge, read_evidence, on_request):
+        async def reply(self, question, history, search_knowledge, read_evidence, on_request, **kwargs):
             await search_knowledge('ambiguity')
             env[1].set_enabled(env[3]['id'],False)
             await on_request([], {})
@@ -95,7 +95,7 @@ async def test_model_timeout_is_bounded_and_safe(env):
 @pytest.mark.asyncio
 async def test_evidence_unknown_source_is_not_readable(env):
     class Bad(Engine):
-        async def reply(self,question,history,search_knowledge,read_evidence,on_request):
+        async def reply(self,question,history,search_knowledge,read_evidence,on_request,**kwargs):
             await read_evidence(['S999'])
     with pytest.raises(ModelProposalError):
         await service(env,Bad()).send_message(env[5]['id'],'question',str(uuid4()))

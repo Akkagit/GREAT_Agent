@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import hashlib
 import json
 import logging
 import re
@@ -11,20 +12,45 @@ from uuid import uuid4
 from sqlalchemy.exc import DBAPIError
 
 from great_agent.adapters.model_provider import ModelProviderError, ModelTimeout
+from great_agent.adapters.model_streaming import model_preview
+from great_agent.db.file_display_titles import read_titles, write_title
 from great_agent.research.engine import MODES, ResearchEngine, model_fingerprint
 from great_agent.research.errors import ResearchError
+from great_agent.research.titles import DEFAULT_TITLE
 from great_agent.research.tools import ResearchToolset
+from great_agent.runtime.turn_skills import TurnSkills, runtime_options
 
 logger = logging.getLogger(__name__)
 
 
+def _history_fingerprint(context):
+    return hashlib.sha256(json.dumps(context, ensure_ascii=False, sort_keys=True,
+        separators=(',', ':')).encode()).hexdigest()
+
+
+def _evidence_file_target(evidence):
+    """Use source identity for file labels, never the evidence text or position."""
+    locator = evidence.get('locator') or {}
+    if evidence['kind'] in {'artifact', 'log'} and locator.get('artifact_id'):
+        return 'attempt_result', locator['artifact_id']
+    if evidence['kind'] == 'log' and locator.get('attempt_log') and locator.get('attempt_id'):
+        return 'attempt_log', locator['attempt_id']
+    if evidence['kind'] == 'code' and locator.get('source_id') and locator.get('path'):
+        key = json.dumps([locator.get('source_id'), locator.get('source_root_sha256'), locator['path']],
+                         ensure_ascii=False, separators=(',', ':'))
+        return 'research_code', hashlib.sha256(key.encode()).hexdigest()
+    return None
+
+
 class ResearchService:
-    def __init__(self, repository, materials, settings, *, engine=None):
+    def __init__(self, repository, materials, settings, *, engine=None, skill_library=None):
+        self.skill_library = skill_library
         self.repository, self.materials, self.settings = repository, materials, settings
         override = settings.research.model
         self.model_settings = override or settings.model.model_copy(update={
             'max_tokens': max(settings.model.max_tokens, 8192),
-            'thinking': 'enabled' if settings.model.name.lower().startswith('glm') else settings.model.thinking})
+            'thinking': ('enabled' if settings.model.name.lower().startswith('glm')
+                         and settings.model.thinking is None else settings.model.thinking)})
         self.engine = engine or ResearchEngine(self.model_settings)
 
     def model_profiles(self):
@@ -45,7 +71,7 @@ class ResearchService:
     def create_session(self, *, title='', goal='', materials=None, model_profile_id='default', mode='deep'):
         self._profile(model_profile_id)
         snapshot = self.materials.capture(materials or [])
-        return self.repository.create_session(title=title.strip() or goal.strip()[:40] or '新研究课题',
+        return self.repository.create_session(title=title.strip() or goal.strip()[:40] or DEFAULT_TITLE,
             goal=goal, materials=snapshot.get('selection', materials or []), snapshot=snapshot,
             model_profile_id=model_profile_id, mode=mode)
 
@@ -70,6 +96,27 @@ class ResearchService:
         if self._unavailable_runs([run_id]):
             run.update(result=None, unavailable_reason='材料当前不可访问')
         return run
+
+    def stream_events(self, session_id, *, after=0):
+        rows = self.repository.list_events(session_id, after=after)
+        access = {}
+        for row in rows:
+            if row['type'] != 'model_stream':
+                continue
+            payload = row['payload']
+            run_id = row['run_id']
+            key = (run_id, payload.get('history_fingerprint'))
+            if key not in access:
+                available = not self._unavailable_runs([run_id])
+                expected = payload.get('history_fingerprint')
+                if available and expected is not None:
+                    context = self.repository.get_run_context(run_id)
+                    available = _history_fingerprint(self._authorized_context(context)) == expected
+                access[key] = available
+            if not access[key]:
+                row['payload'] = {'run_id': run_id, 'request_id': payload.get('request_id'),
+                                  'redacted': True}
+        return rows
 
     @staticmethod
     def _item_runs(item):
@@ -102,7 +149,7 @@ class ResearchService:
             model_profile_id=model_profile_id, mode=mode)
         return self.get_session(session_id)
 
-    def submit(self, session_id, *, request_id, expected_version, message, followup_target=None):
+    def submit(self, session_id, *, request_id, expected_version, message, followup_target=None, skill_ids=None):
         if not message.strip() or len(message) > 8000:
             raise ResearchError('invalid_request', '请输入 1–8000 字的研究问题。', 422)
         # Server-generated budgets must not change the identity of an already
@@ -115,10 +162,12 @@ class ResearchService:
             self._profile(current['settings']['model_profile_id'])
             if not self.model_profiles()[0]['configured']:
                 raise ResearchError('model_not_configured', '服务端尚未配置科研分析模型密钥。', 503)
-            budget = {**MODES[current['settings']['mode']], 'model_fingerprint': model_fingerprint(self.model_settings),
+            from great_agent.monitoring.usage import context as usage_context
+            budget = {**MODES[current['settings']['mode']], 'usage_account': (usage_context.get() or {}).get('account'), 'model_fingerprint': model_fingerprint(self.model_settings),
                       'model_config': self.model_settings.model_dump(mode='json', exclude={'api_key'})}
         return self.repository.create_run(session_id, request_id=request_id, expected_version=expected_version,
-            message=message, followup_target=followup_target, budget=budget)
+            message=message, followup_target=followup_target, budget=budget,
+            turn_skills=TurnSkills(self.skill_library, f'research:{session_id}', skill_ids))
 
     def cancel(self, run_id):
         return self.repository.cancel(run_id)
@@ -126,7 +175,7 @@ class ResearchService:
     def retry(self, run_id, *, request_id):
         return self.repository.retry_run(run_id, request_id=request_id)
 
-    def evidence(self, run_id, alias):
+    def _checked_evidence(self, run_id, alias):
         evidence = self.repository.get_evidence(run_id, alias)
         try:
             self.materials.validate(self.repository.get_run_snapshot(run_id))
@@ -134,6 +183,29 @@ class ResearchService:
             return {key: evidence[key] for key in ('id', 'alias', 'kind', 'title') if key in evidence} | {
                 'available': False, 'text': '', 'unavailable_reason': '材料已不可访问，不能显示缓存内容。'}
         return evidence
+
+    def evidence(self, run_id, alias):
+        evidence = self._checked_evidence(run_id, alias)
+        if not evidence.get('available'):
+            return evidence
+        target = _evidence_file_target(evidence)
+        if target:
+            kind, identity = target
+            with self.repository.sessions() as session:
+                title = read_titles(session, kind, [identity]).get(str(identity))
+            evidence = {**evidence, 'can_rename_file': True}
+            if title is not None:
+                evidence['custom_title'] = title
+        return evidence
+
+    def rename_evidence_file(self, run_id, alias, title):
+        evidence = self._checked_evidence(run_id, alias)
+        target = _evidence_file_target(evidence) if evidence.get('available') else None
+        if not target:
+            raise ResearchError('material_unavailable', '该文件当前不可重命名。', 404)
+        with self.repository._write() as session:
+            write_title(session, *target, title)
+        return {'custom_title': title}
 
     def create_report(self, session_id, *, title='', content='', run_ids=None):
         # Report contents are completed response/evidence snapshots, never a new
@@ -326,6 +398,7 @@ class ResearchService:
                 raise ResearchError('model_profile_changed', '模型配置已变化；请基于当前配置发起新一轮。')
             context = await asyncio.to_thread(self._authorized_context, run['context'])
             authorized_base = deepcopy(context)
+            history_fingerprint = _history_fingerprint(authorized_base)
             prior = await asyncio.to_thread(self._prior_evidence, context)
             toolset = ResearchToolset(self.materials, snapshot, prior_evidence=prior)
             context = self._context_for_question(context, run['message'], self.materials.summary(snapshot), prior)
@@ -351,6 +424,14 @@ class ResearchService:
                     model_fingerprint=model_fingerprint(self.model_settings), call_id=str(uuid4()))
                 return call['id']
 
+            async def emit_model_stream(payload):
+                await asyncio.to_thread(self.materials.validate, snapshot)
+                current = await asyncio.to_thread(self._authorized_context, run['context'])
+                if current != authorized_base:
+                    raise ResearchError('history_access_changed', '历史材料权限已变化，已停止输出。', 403)
+                await self._persist(self.repository.model_stream, *args,
+                    {**payload, 'history_fingerprint': history_fingerprint})
+
             async def after(call_id, response, usage):
                 await self._persist(self.repository.record_model_response, *args,
                     call_id=call_id, response=response, usage=usage)
@@ -372,9 +453,13 @@ class ResearchService:
                 saved = checkpoint['payload']
                 result, changes = saved['result'], saved['items']
             else:
-                result = await self.engine.reply(run['message'], context=context, toolset=toolset,
-                    mode=run['mode'], budget=budget, on_request=before, on_response=after, on_progress=progress,
-                    replay_calls=previous_calls, on_tool_result=tool_result)
+                from great_agent.monitoring.usage import UsageStore, usage_scope
+                usage_store = UsageStore(self.repository.sessions.kw['bind'].url.database)
+                with usage_scope(store=usage_store, module='research', account=budget.get('usage_account'), run_id=run['id'], conversation_id=run['session_id'], skills=[{k:s[k] for k in ('id','name','version_id')} for s in run['context'].get('skills', [])]), model_preview(emit_model_stream, format='json'):
+                    result = await self.engine.reply(run['message'], context=context, toolset=toolset,
+                        mode=run['mode'], budget=budget, on_request=before, on_response=after, on_progress=progress,
+                        replay_calls=previous_calls, on_tool_result=tool_result,
+                        **runtime_options(self.skill_library, run['context'].get('skills', [])))
                 await store_evidence()
                 # The model engine already validates; injected engines must honor
                 # exactly the same final-result validation boundary.

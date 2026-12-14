@@ -5,11 +5,16 @@ import { ReadableStream as NodeReadableStream } from 'node:stream/web'
 import { MarkdownContent } from '../components/MarkdownContent'
 import { KnowledgeChat } from '../components/KnowledgeChat'
 
+vi.mock('../api/skills', async original => {
+  const module = await original<typeof import('../api/skills')>()
+  return { ...module, skillsApi: { ...module.skillsApi, selection: async () => ({ skill_ids: [] }) } }
+})
+
 // jsdom omits Web Streams. Node implements the browser interface, while its
 // type declarations include additional BYOB overloads absent from lib.dom.
 const ReadableStream = NodeReadableStream as unknown as typeof globalThis.ReadableStream
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 it('renders inline and display mathematics with equation labels while preserving every code delimiter', () => {
   const source = String.raw`结论 $x_i^2$，兼容 \(a_1\)。
@@ -65,6 +70,33 @@ function json(value: unknown) { return new Response(JSON.stringify(value), { hea
 
 const formula = { latex: String.raw`N_{ij}=\frac{a_i-a_j}{\lambda}`, equation_number: '10', page_index: 3, bbox: [20, 40, 200, 90], source_sha256: 'a'.repeat(64), image_sha256: 'b'.repeat(64), model: 'local-review', status: 'locally_reviewed' }
 const formulaCitation = { type: 'citation', source_id: 'S1', document_id: 'doc-a', version_id: 'version-a', chunk_id: 'chunk-a', title: 'Tao study', filename: 'tao.pdf', evidence_text: 'Authoritative literal evidence', source_sha256: 'a'.repeat(64), locations: [{ page_index: 3, page_label: '4' }], quality_flags: [], available: true }
+
+it('continues a partial Zotero inventory without replacing the user draft or showing the old base title', async () => {
+  const messages: string[] = []
+  const topic = { purpose: 'inventory', scan_complete: true, exact_count: false, raw_records_seen: 25,
+    unique_papers: 20, screened_papers: 12, direct_count: 3, related_count: 2, uncertain_count: 15,
+    excluded_count: 0, unresolved_duplicate_groups: 0, can_resume: true, semantic: false, fulltext: false,
+    scope_names: ['本机 Zotero'], warnings: [] }
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith('/messages')) {
+      const body = JSON.parse(String(init?.body)); messages.push(body.message)
+      return json({ conversation_id: 'chat-a', request_id: body.request_id, run_id: 'new-run', status: 'completed',
+        user_message: { id: 'new-user', role: 'user', status: 'completed', request_id: body.request_id, blocks: [{ type: 'text', text: body.message }] },
+        assistant_message: { id: 'new-answer', role: 'assistant', status: 'completed', blocks: [{ type: 'text', text: '已继续核对摘要' }] },
+        retrieval_summary: { ...retrieval, request_id: body.request_id, mode: 'zotero_research', zotero_research: { ...topic, can_resume: false } } })
+    }
+    if (String(input).endsWith('/events')) return new Response(new ReadableStream({ start() {} }), { headers: { 'Content-Type': 'text/event-stream' } })
+    return json({ ...chat, retrieval_summary: { ...retrieval, run_id: 'old-run', base_name: 'Tao旧知识库', mode: 'zotero_research', zotero_research: topic } })
+  }))
+  render(<KnowledgeChat {...props} />)
+  const resume = await screen.findByRole('button', { name: '继续文献检索' })
+  fireEvent.change(screen.getByRole('textbox', { name: '文献问题' }), { target: { value: '我还没写完的下一个问题' } })
+  fireEvent.click(resume)
+  expect(await screen.findByText('已继续核对摘要')).toBeInTheDocument()
+  expect(messages).toEqual(['继续文献检索'])
+  expect(screen.getByRole('textbox', { name: '文献问题' })).toHaveValue('我还没写完的下一个问题')
+  expect(screen.queryByText(/Tao旧知识库/)).not.toBeInTheDocument()
+})
 
 it('marks a plain explicitly labeled core conclusion lead without rewriting answer or citation text', async () => {
   const text = '核心结论：先验改正保证兼容。\n\n兼容关系说明：详见原文[S1]。'
@@ -148,7 +180,7 @@ it('shows the submitted question immediately, hides the empty state, and lets th
     return json({ ...chat, messages: [] })
   }))
   render(<KnowledgeChat {...props} />)
-  await screen.findByText('从文献证据开始提问')
+  await waitFor(() => expect(screen.getByRole('button', { name: '回答模型' })).toBeEnabled())
   const input = screen.getByRole('textbox', { name: '文献问题' })
   fireEvent.change(input, { target: { value: '立刻可见的问题' } })
   fireEvent.click(screen.getByRole('button', { name: '发送' }))
@@ -181,7 +213,7 @@ it('keeps the first pending question when a newly created conversation receives 
   expect(screen.queryByText('从文献证据开始提问')).toBeNull()
 })
 
-it('restores a rejected question to its draft and removes its pending bubble without claiming success', async () => {
+it('keeps a failed question beside its turn error without adopting an older retrieval summary', async () => {
   let finish!: (value: Response) => void
   const pending = new Promise<Response>(resolve => { finish = resolve })
   vi.stubGlobal('fetch', vi.fn(async (input: string) => {
@@ -190,7 +222,7 @@ it('restores a rejected question to its draft and removes its pending bubble wit
     return json({ ...chat, messages: [] })
   }))
   render(<KnowledgeChat {...props} />)
-  await screen.findByText('从文献证据开始提问')
+  await waitFor(() => expect(screen.getByRole('button', { name: '回答模型' })).toBeEnabled())
   const input = screen.getByRole('textbox', { name: '文献问题' })
   fireEvent.change(input, { target: { value: '失败后保留的问题' } })
   fireEvent.click(screen.getByRole('button', { name: '发送' }))
@@ -198,7 +230,127 @@ it('restores a rejected question to its draft and removes its pending bubble wit
   await act(async () => finish(new Response(JSON.stringify({ error: { message: '暂时无法发送' } }), { status: 503, headers: { 'Content-Type': 'application/json' } })))
   expect(screen.getByRole('alert')).toHaveTextContent('暂时无法发送')
   expect(input).toHaveValue('失败后保留的问题')
-  expect(screen.queryByRole('article', { name: '你的问题' })).toBeNull()
+  expect(screen.getByRole('article', { name: '你的问题' })).toHaveTextContent('失败后保留的问题')
+  expect(screen.getByRole('alert')).toHaveTextContent('本轮回答未完成')
+  expect(screen.queryByText('等待回答')).toBeNull()
+  expect(screen.queryByText(/命中 7/)).toBeNull()
+})
+
+it('refreshes a failed request and displays its persisted messages without replacing the earlier answer', async () => {
+  let requestId = ''
+  const priorAnswer = { id: 'old-answer', request_id: 'old-request', role: 'assistant', status: 'completed', blocks: [{ type: 'text', text: '上一轮完整回答' }] }
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+    if (input.endsWith('/messages')) {
+      requestId = JSON.parse(String(init.body)).request_id
+      return new Response(JSON.stringify({ error: { code: 'model_proposal_error', category: 'answer_validation', request_id: requestId, message: '模型回答未通过格式或引用校验，请重试。' } }), { status: 502, headers: { 'Content-Type': 'application/json' } })
+    }
+    return json({ ...chat, stage: requestId ? 'failed' : 'completed', messages: [priorAnswer, ...(requestId ? [
+      { id: 'saved-user', request_id: requestId, role: 'user', status: 'completed', blocks: [{ type: 'text', text: '有没有使用技能？' }] },
+      { id: 'saved-failure', request_id: requestId, role: 'assistant', status: 'failed', blocks: [{ type: 'text', text: '本轮回答生成失败，已保存问题。' }] },
+    ] : [])], retrieval_summary: { ...retrieval, request_id: requestId || 'old-request', hit_count: requestId ? 2 : 7 } })
+  }))
+  const view = render(<KnowledgeChat {...props} />)
+  await screen.findByText('上一轮完整回答')
+  const input = screen.getByRole('textbox', { name: '文献问题' })
+  fireEvent.change(input, { target: { value: '有没有使用技能？' } })
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByText('本轮回答生成失败，已保存问题。')).toBeInTheDocument()
+  expect(screen.getByText('上一轮完整回答')).toBeInTheDocument()
+  expect(screen.getAllByRole('article', { name: '你的问题' })).toHaveLength(1)
+  expect(input).toHaveValue('有没有使用技能？')
+  expect(within(view.container.querySelector('.kw-messages') as HTMLElement).getByRole('alert')).toHaveTextContent('本轮回答未完成：模型回答未通过格式或引用校验，请重试。')
+  expect(screen.getByText(/命中 2/)).toBeInTheDocument()
+  expect(screen.queryByText(/命中 7/)).toBeNull()
+})
+
+it('keeps current retrieval events when terminal refresh returns a summary belonging to an older request', async () => {
+  let requestId = ''
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream({ start(controller) { streams.push(controller) } }), { headers: { 'Content-Type': 'text/event-stream' } })
+    if (input.endsWith('/messages')) { requestId = JSON.parse(String(init.body)).request_id; return new Promise<Response>(() => {}) }
+    return json({ ...chat, messages: [...chat.messages, ...(requestId ? [{ id: 'new-user', request_id: requestId, role: 'user', status: 'completed', blocks: [{ type: 'text', text: '当前轮问题' }] }] : [])], retrieval_summary: { ...retrieval, request_id: 'old-request' } })
+  }))
+  render(<KnowledgeChat {...props} />)
+  await screen.findByText('短问题')
+  fireEvent.change(screen.getByRole('textbox', { name: '文献问题' }), { target: { value: '当前轮问题' } })
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(streams).toHaveLength(2))
+  await act(async () => streams.forEach(stream => stream.enqueue(new TextEncoder().encode(`id: 2\nevent: failed\ndata: ${JSON.stringify({ request_id: requestId, retrieval: { ...retrieval, hit_count: 2, evidence_count: 1 } })}\n\n`))))
+  expect(await screen.findByText(/命中 2.*证据 1/)).toBeInTheDocument()
+  expect(screen.queryByText(/命中 7/)).toBeNull()
+})
+
+it('recovers the matching completed answer after an uncertain HTTP failure without showing a false failure', async () => {
+  let requestId = ''
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+    if (input.endsWith('/messages')) { requestId = JSON.parse(String(init.body)).request_id; throw new TypeError('HTTP response lost') }
+    return json({ ...chat, messages: requestId ? [
+      { id: 'saved-user', request_id: requestId, role: 'user', status: 'completed', blocks: [{ type: 'text', text: '已完成的问题' }] },
+      { id: 'saved-answer', request_id: requestId, role: 'assistant', status: 'completed', blocks: [{ type: 'text', text: '服务端已完成的回答' }] },
+    ] : [], retrieval_summary: { ...retrieval, request_id: requestId || 'old-request' } })
+  }))
+  render(<KnowledgeChat {...props} />)
+  await waitFor(() => expect(screen.getByRole('button', { name: '回答模型' })).toBeEnabled())
+  const input = screen.getByRole('textbox', { name: '文献问题' })
+  fireEvent.change(input, { target: { value: '已完成的问题' } })
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByText('服务端已完成的回答')).toBeInTheDocument()
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(input).toHaveValue('')
+  expect(screen.getAllByRole('article', { name: '你的问题' })).toHaveLength(1)
+})
+
+it('ignores a failed turn refresh that arrives after the next turn has completed', async () => {
+  const requestIds: string[] = []
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = []
+  let finishFirst!: (value: Response) => void, finishOldRefresh!: (value: Response) => void
+  const first = new Promise<Response>(resolve => { finishFirst = resolve })
+  const oldRefresh = new Promise<Response>(resolve => { finishOldRefresh = resolve })
+  let refreshes = 0
+  const failedDetail = () => ({ ...chat, stage: 'failed', messages: [{ id: 'failed-user', role: 'user', request_id: requestIds[0], status: 'completed', blocks: [{ type: 'text', text: '失败的第一轮' }] }], retrieval_summary: { ...retrieval, request_id: requestIds[0], hit_count: 2 } })
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream({ start(controller) { streams.push(controller) } }), { headers: { 'Content-Type': 'text/event-stream' } })
+    if (input.endsWith('/messages')) {
+      const requestId = JSON.parse(String(init.body)).request_id
+      requestIds.push(requestId)
+      return requestIds.length === 1 ? first : json({ conversation_id: 'chat-a', request_id: requestId, status: 'completed', user_message: { id: 'next-user', role: 'user', request_id: requestId, status: 'completed', blocks: [{ type: 'text', text: '接下来的问题' }] }, assistant_message: { id: 'next-answer', role: 'assistant', request_id: requestId, status: 'completed', blocks: [{ type: 'text', text: '下一轮成功回答' }] }, retrieval_summary: { ...retrieval, request_id: requestId, hit_count: 6 } })
+    }
+    if (!requestIds.length) return json(chat)
+    return ++refreshes === 1 ? oldRefresh : json(failedDetail())
+  }))
+  render(<KnowledgeChat {...props} />)
+  await screen.findByText('短问题')
+  const input = screen.getByRole('textbox', { name: '文献问题' })
+  fireEvent.change(input, { target: { value: '失败的第一轮' } })
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(streams).toHaveLength(2))
+  await act(async () => streams.forEach(stream => stream.enqueue(new TextEncoder().encode(`id: 2\nevent: failed\ndata: ${JSON.stringify({ request_id: requestIds[0], retrieval: { ...retrieval, hit_count: 2 } })}\n\n`))))
+  await act(async () => finishFirst(new Response(JSON.stringify({ error: { code: 'model_proposal_error', category: 'provider', request_id: requestIds[0], message: '第一轮失败' } }), { status: 502, headers: { 'Content-Type': 'application/json' } })))
+  await screen.findByRole('alert')
+  fireEvent.change(input, { target: { value: '接下来的问题' } })
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  await screen.findByText('下一轮成功回答')
+  await act(async () => finishOldRefresh(json(failedDetail())))
+  expect(screen.getByText('下一轮成功回答')).toBeInTheDocument()
+  expect(screen.getByText(/命中 6/)).toBeInTheDocument()
+  expect(screen.queryByText(/命中 2/)).toBeNull()
+})
+
+it('omits zero retrieval counts for a skill status response', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...chat, retrieval_mode: 'skill_status', retrieval_summary: { ...retrieval, mode: 'skill_status', hit_count: 0, evidence_count: 0 } })))
+  render(<KnowledgeChat {...props} />)
+  await screen.findByText('短问题')
+  expect(screen.queryByText(/命中 0|证据 0/)).toBeNull()
+})
+
+it.each([true, false])('describes full document text coverage without zero retrieval counts (complete=%s)', async complete => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...chat, retrieval_mode: 'full_document', retrieval_summary: { ...retrieval, mode: 'full_document', hit_count: 0, evidence_count: 0, document_coverage: { page_count: 16, document_count: 1, complete } } })))
+  render(<KnowledgeChat {...props} />)
+  expect(await screen.findByText(complete ? '全文阅读 · 1篇 · 已读取16页文本' : '全文阅读 · 1篇 · 已读取16页文本 · 存在文本缺口')).toBeInTheDocument()
+  expect(screen.queryByText(/命中 0|证据 0/)).toBeNull()
 })
 
 it('clears the pending bubble on cancel and on conversation changes and ignores the old completed turn', async () => {
@@ -211,7 +363,7 @@ it('clears the pending bubble on cancel and on conversation changes and ignores 
     return json({ ...chat, id: input.endsWith('chat-b') ? 'chat-b' : 'chat-a', messages: [] })
   }))
   const view = render(<KnowledgeChat {...props} />)
-  await screen.findByText('从文献证据开始提问')
+  await waitFor(() => expect(screen.getByRole('button', { name: '回答模型' })).toBeEnabled())
   fireEvent.change(screen.getByRole('textbox', { name: '文献问题' }), { target: { value: '取消的问题' } })
   fireEvent.click(screen.getByRole('button', { name: '发送' }))
   expect(screen.getByRole('article', { name: '你的问题' })).toHaveTextContent('取消的问题')
@@ -221,7 +373,7 @@ it('clears the pending bubble on cancel and on conversation changes and ignores 
   fireEvent.click(screen.getByRole('button', { name: '发送' }))
   expect(screen.getByRole('article', { name: '你的问题' })).toBeInTheDocument()
   view.rerender(<KnowledgeChat {...props} chatId="chat-b" />)
-  await screen.findByText('从文献证据开始提问')
+  await waitFor(() => expect(screen.getByRole('button', { name: '回答模型' })).toBeEnabled())
   expect(screen.queryByRole('article', { name: '你的问题' })).toBeNull()
   expect(screen.getByRole('textbox', { name: '文献问题' })).toHaveValue('')
   await act(async () => finish(json({ status: 'completed', conversation_id: 'chat-a', request_id: 'old', user_message: { id: 'old-user', role: 'user', blocks: [{ type: 'text', text: '旧问题' }] }, assistant_message: null })))
@@ -255,9 +407,61 @@ it('captures a fast real retrieval event, stops the stream on completion and ign
   expect(screen.queryByText(/命中 9/)).toBeNull()
 })
 
+it.each([
+  { mode: 'zotero_tools' },
+  { mode: 'lexical', action: 'zotero_collections' },
+])('describes an active Zotero directory query without paper scope or model output: %j', async progress => {
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+    return json({ ...chat, messages: [], active_run_id: 'directory-run', stage: 'retrieving',
+      retrieval_summary: { ...retrieval, ...progress, base_name: 'Tao 文献阅读完善验收', document_count: 0, hit_count: 0, evidence_count: 0 } })
+  }))
+  const view = render(<KnowledgeChat {...props} baseName="Tao 文献阅读完善验收" />)
+  await waitFor(() => expect(screen.getByRole('button', { name: '回答模型' })).toBeEnabled())
+  expect(screen.getByRole('status')).toHaveTextContent('正在读取 Zotero 目录结构')
+  expect(screen.queryByText(/Tao 文献阅读完善验收|所选 0 篇|命中 0 条|证据 0 条/)).toBeNull()
+  expect(view.container.querySelector('.model-stream')).toBeNull()
+})
+
+it('uses neutral progress before the server identifies a new request', async () => {
+  let submitted = false
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+    if (input.endsWith('/messages')) { submitted = true; return new Promise<Response>(() => {}) }
+    return json({ ...chat, messages: [], retrieval_summary: undefined })
+  }))
+  render(<KnowledgeChat {...props} baseName="Tao 文献阅读完善验收" />)
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeDisabled())
+  fireEvent.change(screen.getByRole('textbox', { name: '文献问题' }), { target: { value: '查看已连接 Zotero 文献库的目录结构。' } })
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled())
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(submitted).toBe(true))
+  expect(screen.getByRole('status')).toHaveTextContent('正在处理请求')
+  expect(screen.queryByText(/Tao 文献阅读完善验收|正在准备检索/)).toBeNull()
+})
+
+it('keeps the Zotero action when an older server polls a generic snapshot during the same turn', async () => {
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = []
+  let details = 0
+  const summary = { ...retrieval, request_id: 'directory-request', run_id: 'directory-run', mode: 'lexical', document_count: 0 }
+  vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream({ start(controller) { streams.push(controller) } }), { headers: { 'Content-Type': 'text/event-stream' } })
+    details++
+    return json({ ...chat, active_run_id: 'directory-run', stage: 'retrieving', retrieval_summary: summary,
+      messages: [{ ...chat.messages[0], request_id: 'directory-request' }] })
+  }))
+  render(<KnowledgeChat {...props} />)
+  await waitFor(() => expect(streams).toHaveLength(2))
+  await act(async () => streams.forEach(stream => stream.enqueue(new TextEncoder().encode(`id: 1\nevent: retrieving\ndata: ${JSON.stringify({ request_id: 'directory-request', run_id: 'directory-run', retrieval: { ...summary, action: 'zotero_collections' } })}\n\n`))))
+  expect(screen.getByRole('status')).toHaveTextContent('正在读取 Zotero 目录结构')
+  await waitFor(() => expect(details).toBeGreaterThan(1), { timeout: 3000 })
+  expect(screen.getByRole('status')).toHaveTextContent('正在读取 Zotero 目录结构')
+  expect(screen.queryByText(/GNSS 文献.*所选/)).toBeNull()
+})
+
 it('disconnects a restored active conversation at its terminal event and never reconnects', async () => {
-  let stream: ReadableStreamDefaultController<Uint8Array> | undefined
-  let aborted = false
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = []
+  let aborted = 0
   let streamRequests = 0
   let details = 0
   let finish!: (value: Response) => void
@@ -265,8 +469,8 @@ it('disconnects a restored active conversation at its terminal event and never r
   vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
     if (input.endsWith('/events')) {
       streamRequests++
-      init.signal?.addEventListener('abort', () => { aborted = true })
-      return new Response(new ReadableStream({ start(controller) { stream = controller } }), { headers: { 'Content-Type': 'text/event-stream' } })
+      init.signal?.addEventListener('abort', () => { aborted++ })
+      return new Response(new ReadableStream({ start(controller) { streams.push(controller) } }), { headers: { 'Content-Type': 'text/event-stream' } })
     }
     if (++details === 1) return json({ ...chat, active_run_id: 'run-a', stage: 'retrieving' })
     return new Promise<Response>((resolve, reject) => {
@@ -275,11 +479,55 @@ it('disconnects a restored active conversation at its terminal event and never r
     })
   }))
   render(<KnowledgeChat {...props} />)
-  await waitFor(() => expect(stream).toBeDefined())
-  await act(async () => stream!.enqueue(new TextEncoder().encode(`id: 2\nevent: completed\ndata: ${JSON.stringify({ run_id: 'run-a', retrieval })}\n\n`)))
-  await waitFor(() => expect(aborted).toBe(true))
+  // Retrieval progress and model text have independent subscribers to the same log.
+  await waitFor(() => expect(streams).toHaveLength(2))
+  await act(async () => streams.forEach(stream => stream.enqueue(new TextEncoder().encode(`id: 2\nevent: completed\ndata: ${JSON.stringify({ run_id: 'run-a', retrieval })}\n\n`))))
+  await waitFor(() => expect(aborted).toBe(streams.length))
   expect(screen.queryByRole('button', { name: '停止生成' })).toBeNull()
-  expect(streamRequests).toBe(1)
+  const completedConnections = streamRequests
   await act(async () => finish(json({ ...chat, messages: [...chat.messages, { id: 'a', role: 'assistant', status: 'completed', blocks: [{ type: 'text', text: '完成后的回答' }] }] })))
   expect(await screen.findByText('完成后的回答')).toBeInTheDocument()
+  vi.useFakeTimers()
+  await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+  expect(streamRequests).toBe(completedConnections)
+})
+
+it('resubscribes model text when an uncertain submission is retried with the same request ID', async () => {
+  const streams: { controller: ReadableStreamDefaultController<Uint8Array>; closed: boolean }[] = []
+  const requestIds: string[] = []
+  let rejectFirst!: (error: Error) => void
+  const first = new Promise<Response>((_resolve, reject) => { rejectFirst = reject })
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
+    if (input.endsWith('/events')) {
+      const entry = { controller: undefined as unknown as ReadableStreamDefaultController<Uint8Array>, closed: false }
+      streams.push(entry)
+      return new Response(new ReadableStream({ start(controller) { entry.controller = controller }, cancel() { entry.closed = true } }), { headers: { 'Content-Type': 'text/event-stream' } })
+    }
+    if (input.endsWith('/messages')) {
+      requestIds.push(JSON.parse(String(init.body)).request_id)
+      return requestIds.length === 1 ? first : new Promise<Response>(() => {})
+    }
+    return json(chat)
+  }))
+  render(<KnowledgeChat {...props} />)
+  const input = await screen.findByRole('textbox', { name: '文献问题' })
+  await waitFor(() => expect(input).not.toBeDisabled())
+  fireEvent.change(input, { target: { value: '恢复同一问题' } })
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled())
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(streams).toHaveLength(2))
+  vi.useFakeTimers()
+  await act(async () => { rejectFirst(new TypeError('network uncertain')) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+  expect(streams.every(stream => stream.closed)).toBe(true)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })); await vi.advanceTimersByTimeAsync(0) })
+  expect(requestIds).toEqual([requestIds[0], requestIds[0]])
+  await act(async () => {
+    for (const stream of streams.filter(stream => !stream.closed)) {
+      stream.controller.enqueue(new TextEncoder().encode(`id: 3\nevent: model_stream\ndata: ${JSON.stringify({ request_id: requestIds[0], run_id: 'run-a', call_id: 'call-a', format: 'json', content: '{"answer":"恢复后的实时回答', reasoning: '继续核对材料' })}\n\n`))
+    }
+    await vi.advanceTimersByTimeAsync(0)
+  })
+  expect(screen.getByText('恢复后的实时回答')).toBeInTheDocument()
+  expect(screen.getByText('继续核对材料')).toBeInTheDocument()
 })

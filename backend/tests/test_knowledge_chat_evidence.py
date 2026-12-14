@@ -23,7 +23,7 @@ class CallbackEngine:
     def __init__(self, callback):
         self.callback = callback
 
-    async def reply(self, question, history, search_knowledge, read_evidence, on_request):
+    async def reply(self, question, history, search_knowledge, read_evidence, on_request, **kwargs):
         result = await self.callback(search_knowledge, read_evidence)
         return result or {'text': 'Evidence insufficient.', 'source_ids': [], 'answerable': False,
                           'metrics': {}, 'outbound_messages': []}

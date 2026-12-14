@@ -36,6 +36,7 @@ class ExperimentRecord:
     id: UUID
     status: str
     current_revision_id: UUID
+    custom_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,8 @@ class PlanService:
                 statuses = session.scalars(select(DailyTaskModel.status).where(DailyTaskModel.experiment_id == experiment.id)).all()
                 state = next((s for s in ("running", "pending", "failed", "interrupted", "cancelled") if s in statuses), "succeeded" if statuses else "not_started")
                 records.append({"id": experiment.id, "status": experiment.status, "current_revision": revision.number,
-                    "spec": json.loads(revision.spec_json), "task_count": len(statuses), "succeeded_count": statuses.count("succeeded"), "run_status": state})
+                    "spec": json.loads(revision.spec_json), "custom_title": experiment.custom_title,
+                    "task_count": len(statuses), "succeeded_count": statuses.count("succeeded"), "run_status": state})
         return records
 
     def create_experiment(self, spec: ExperimentSpec, *, session: Session | None = None) -> ExperimentRecord:
@@ -336,7 +338,15 @@ class PlanService:
                 id=UUID(experiment.id),
                 status=experiment.status,
                 current_revision_id=UUID(experiment.current_revision_id),
+                custom_title=experiment.custom_title,
             )
+
+    def rename_experiment(self, experiment_id: UUID, *, title: str) -> dict:
+        with self._session_factory.begin() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            experiment = PlanRepository(session).require_experiment(str(experiment_id))
+            experiment.custom_title = title
+            return {"id": experiment.id, "custom_title": experiment.custom_title}
 
     def get_current_revision(self, experiment_id: UUID) -> RevisionRecord:
         with self._session_factory() as session:

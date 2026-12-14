@@ -8,11 +8,12 @@ import { legacyMonitorSnapshot, monitorCursor } from './monitorFixture'
 
 const apiMock=vi.hoisted(()=>({
   getExperiment:vi.fn(),listTasks:vi.fn(),listProposals:vi.fn(),
-  ensureConversation:vi.fn(),sendConversationMessage:vi.fn(),
+  conversationModels: vi.fn(), listConversations: vi.fn(), ensureConversation:vi.fn(),sendConversationMessage:vi.fn(),
   getExecutionPreview:vi.fn(),confirmExecution:vi.fn(),openTaskEvents:vi.fn(),
   validateExperiment:vi.fn(),prepareExecution:vi.fn(),
   getExperimentMonitor:vi.fn(),openExperimentEvents:vi.fn(),
 }))
+vi.mock('../api/skills', async original => ({ ...await original<typeof import('../api/skills')>(), skillsApi: { selection: async () => ({ skill_ids: [] }) } }))
 vi.mock('../api/client',async importOriginal=>({...await importOriginal<typeof import('../api/client')>(),api:apiMock}))
 
 const experiment={id:'exp-1',status:'ready',current_revision:3,current_revision_id:'revision-3',spec:executionPreview.spec}
@@ -50,6 +51,8 @@ describe('experiment chat execution',()=>{
     apiMock.getExperimentMonitor.mockImplementation(id => legacyMonitorSnapshot(id,apiMock.listTasks))
     apiMock.openExperimentEvents.mockReturnValue(()=>{})
     apiMock.listProposals.mockResolvedValue([])
+    apiMock.conversationModels.mockResolvedValue({items:[{id:'default',name:'默认模型',configured:true}]})
+    apiMock.listConversations.mockResolvedValue([])
     apiMock.ensureConversation.mockResolvedValue({id:'conversation-1',experiment_id:'exp-1',title:'对话',messages:[]})
     apiMock.getExecutionPreview.mockResolvedValue(executionPreview)
     apiMock.openTaskEvents.mockReturnValue(()=>{})
@@ -61,7 +64,7 @@ describe('experiment chat execution',()=>{
     await openReview({onRun})
     send('解释这个 XML')
     await screen.findByText('请继续核对 XML。')
-    expect(apiMock.sendConversationMessage).toHaveBeenCalledWith('conversation-1','解释这个 XML',expect.any(String),expect.any(AbortSignal),'preview-1')
+    expect(apiMock.sendConversationMessage).toHaveBeenCalledWith('conversation-1','解释这个 XML',expect.any(String),expect.any(AbortSignal),'preview-1',{model_profile_id:'default',analysis_depth:'quick',skill_ids:[]})
     expect(screen.getByRole('tab',{name:'XML 预览'})).toHaveAttribute('aria-selected','true')
     expect(apiMock.confirmExecution).not.toHaveBeenCalled()
     expect(onRun).not.toHaveBeenCalled()
@@ -92,6 +95,7 @@ describe('experiment chat execution',()=>{
     render(<ExperimentWorkspace experimentId="exp-1" previewId="preview-1" />)
     await screen.findByText('Revision 3')
     fireEvent.click(screen.getByRole('tab',{name:tab}))
+    await waitFor(() => expect(screen.getByRole('button', { name: '选择技能' })).toBeEnabled())
     send()
     await screen.findByText('请继续核对 XML。')
     expect(apiMock.sendConversationMessage.mock.calls[0][4]).toBeUndefined()
@@ -100,6 +104,7 @@ describe('experiment chat execution',()=>{
   it('omits preview execution context when review has no preview',async()=>{
     render(<ExperimentWorkspace experimentId="exp-1" view="review" />)
     await screen.findByText('尚未生成执行 XML')
+    await waitFor(() => expect(screen.getByRole('button', { name: '选择技能' })).toBeEnabled())
     send()
     await screen.findByText('请继续核对 XML。')
     expect(apiMock.sendConversationMessage.mock.calls[0][4]).toBeUndefined()

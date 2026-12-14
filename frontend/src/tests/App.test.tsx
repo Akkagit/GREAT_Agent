@@ -10,11 +10,12 @@ import type { ExecutionPreview } from '../api/types'
 const workspaceMock = vi.hoisted(() => ({ callbacks: [] as Array<{id:string;onPrepared:(value:ExecutionPreview)=>void;onRun:()=>void}> }))
 
 const apiMock = vi.hoisted(() => ({
-  ensureConversation: vi.fn(), sendConversationMessage: vi.fn(),
+  conversationModels: vi.fn(), listConversations: vi.fn(), ensureConversation: vi.fn(), sendConversationMessage: vi.fn(),
   createExperiment: vi.fn(),
   listExperiments: vi.fn(),
 }))
 
+vi.mock('../api/skills', async original => ({ ...await original<typeof import('../api/skills')>(), skillsApi: { selection: async () => ({ skill_ids: [] }) } }))
 vi.mock('../api/client', async (importOriginal) => {
   const original = await importOriginal<typeof import('../api/client')>()
   return { ...original, api: { ...original.api, ...apiMock } }
@@ -37,6 +38,8 @@ vi.mock('../pages/KnowledgeWorkspace', () => ({
   KnowledgeWorkspace: ({ baseId, chatId, onLocationChange }: { baseId?: string; chatId?: string; onLocationChange: (baseId?: string, chatId?: string) => void }) => <section aria-label="知识页面测试"><p>知识页 {baseId} {chatId}</p><input aria-label="知识页草稿" defaultValue="" /><button onClick={() => onLocationChange('base-selected', 'chat-selected')}>选择知识会话</button></section>,
 }))
 
+vi.mock('../components/ConnectorCenter', () => ({ ConnectorCenter: () => <section aria-label="连接中心页面测试">设备与服务</section> }))
+
 describe('App entry', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -48,7 +51,31 @@ describe('App entry', () => {
       current_revision: 1,
     })
     apiMock.listExperiments.mockResolvedValue([])
+    apiMock.conversationModels.mockResolvedValue({items:[{id:'default',name:'默认模型',configured:true}]})
+    apiMock.listConversations.mockResolvedValue([])
     apiMock.ensureConversation.mockResolvedValue({id:'global-conversation',experiment_id:null,title:'GNSS',messages:[]})
+  })
+
+  it('provides account settings and a POST logout form in the shared header', () => {
+    render(<App />)
+    expect(screen.getByRole('link', { name: '账号设置' })).toHaveAttribute('href', '/account')
+    const logout = screen.getByRole('button', { name: '退出登录' })
+    expect(logout).toHaveAttribute('type', 'submit')
+    expect(logout.closest('form')).toHaveAttribute('method', 'post')
+    expect(logout.closest('form')).toHaveAttribute('action', '/api/v1/auth/logout')
+  })
+
+  it('shows account management after the server confirms administrator identity', async () => {
+    const identityFetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
+      JSON.stringify({ id: 1, username: 'owner', role: 'admin' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ))
+    try {
+      render(<App />)
+      expect(await screen.findByRole('link', { name: '账号管理' })).toHaveAttribute('href', '/admin/accounts')
+    } finally {
+      identityFetch.mockRestore()
+    }
   })
 
   it('supports durable global GNSS consultation without creating an experiment',async()=>{
@@ -67,14 +94,34 @@ describe('App entry', () => {
     render(<App />)
     expect(screen.getByRole('tab', { name: '科研分析' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tabpanel', { name: '科研分析' })).toBeInTheDocument()
-    expect(screen.queryByRole('heading', { name: '建立首个 PPP-FLT 实验' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '新建实验' })).not.toBeInTheDocument()
+  })
+
+  it.each(['/?workspace=connectors', '/#connector_code=ABCD-EFGH', '/?connector_authorization=22222222-2222-4222-8222-222222222222'])('opens connector links directly as a full workspace: %s', location => {
+    window.history.replaceState({}, '', location)
+    render(<App />)
+    expect(screen.getByRole('tab', { name: '连接中心' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('region', { name: '连接中心页面测试' })).toBeVisible()
+    expect(screen.queryByRole('heading', { name: '新建实验' })).not.toBeInTheDocument()
+  })
+
+  it('keeps the experiment route intact while visiting the top-level connection center', async () => {
+    window.history.replaceState({}, '', '/?experiment=exp-A&view=review&preview=preview-A')
+    const user = userEvent.setup(); render(<App />)
+    await user.click(screen.getByRole('tab', { name: '连接中心' }))
+    expect(screen.getByRole('region', { name: '连接中心页面测试' })).toBeVisible()
+    expect(new URLSearchParams(window.location.search).get('experiment')).toBe('exp-A')
+    await user.click(screen.getByRole('tab', { name: '实验工作台' }))
+    expect(window.location.search).toBe('?experiment=exp-A&view=review&preview=preview-A')
+    expect(screen.getByText('实验工作区 exp-A')).toBeVisible()
+    expect(screen.queryByRole('region', { name: '连接中心页面测试' })).not.toBeInTheDocument()
   })
 
   it('creates the first experiment instead of opening a fake local id', async () => {
     const user = userEvent.setup()
     render(<App />)
 
-    expect(screen.getByRole('heading', { name: '建立首个 PPP-FLT 实验' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '新建实验' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '创建实验并进入规划台' }))
 
     expect(await screen.findByText('实验工作区 exp-created')).toBeInTheDocument()

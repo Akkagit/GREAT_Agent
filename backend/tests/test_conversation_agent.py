@@ -30,11 +30,34 @@ async def forbidden(*args):
     raise AssertionError("proposal callback forbidden")
 
 
+async def test_first_question_title_shares_answer_call_and_is_not_rendered_as_json():
+    requests = []
+    def respond(request):
+        body = json.loads(request.content); requests.append(body)
+        assert 'conversation_title' in str(body['messages'])
+        return httpx.Response(200, json=completion(json.dumps({'answer':'解释正文', 'conversation_title':'PPP收敛差异分析'}, ensure_ascii=False)))
+    result = await engine(respond).reply('我想请你分析PPP的收敛差异', history=[], context=None, state=None, propose=forbidden, generate_title=True)
+    assert result.text == '解释正文' and result.conversation_title == 'PPP收敛差异分析'
+    assert len(requests) == 1
+
+
+async def test_quick_depth_limits_model_loop_without_changing_configured_engine():
+    requests = []
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json=completion(calls=[call('get_capabilities', id=str(len(requests)))]))
+    runtime = engine(respond)
+    with pytest.raises(ModelProviderError):
+        await runtime.reply('分析', history=[], context=None, state=None, propose=forbidden, analysis_depth='quick')
+    assert len(requests) == 3
+    assert runtime.max_model_requests == 4
+
+
 async def test_theory_text_native_state_and_wire_flags():
     requests = []
     def respond(req):
         body = json.loads(req.content); requests.append(body)
-        assert body["thinking"] == {"type": "disabled"}
+        assert body["thinking"] == {"type": "enabled", "clear_thinking": True}
         assert "response_format" not in body
         assert "propose_plan_change" not in str(body.get("tools"))
         return httpx.Response(200, json=completion("PPP uses precise products."))

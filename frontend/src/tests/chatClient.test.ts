@@ -35,7 +35,7 @@ it('binds input validation HTTP requests to the expected revision identity',asyn
   expect(transport).toHaveBeenLastCalledWith(`${browserConfig.apiBaseUrl}/experiments/experiment/validate`,expect.objectContaining({method:'POST',body:JSON.stringify({expected_revision_id:'r',expected_revision:2})}))
 })
 
-it.each(['schema','invalid_json','timeout','provider'])('retains validated proposal error category %s and a UUID request ID',async category=>{
+it.each(['schema','invalid_json','timeout','provider','context_budget','answer_validation','output_truncated'])('retains validated proposal error category %s and a UUID request ID',async category=>{
   const requestId='5326ab8e-ded0-4051-8fb5-80a3f13ad0dc'
   vi.stubGlobal('fetch',vi.fn().mockResolvedValue({ok:false,status:502,json:async()=>({error:{code:'model_proposal_error',message:'固定公开提示',category,request_id:requestId}})}))
   await expect(api.proposeChat('experiment','去掉第一个测站')).rejects.toMatchObject({name:'ApiError',code:'model_proposal_error',status:502,category,requestId})

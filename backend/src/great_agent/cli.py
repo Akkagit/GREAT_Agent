@@ -32,6 +32,7 @@ from great_agent.services.plan_service import PlanService
 from great_agent.services.plan_validation_service import PlanValidationService
 from great_agent.services.task_service import TaskService
 from great_agent.services.result_analysis_service import analyze_task
+from great_agent.skills.library import SkillLibrary
 
 
 def build_app(
@@ -44,6 +45,8 @@ def build_app(
     if not inspect(engine).get_table_names():
         Base.metadata.create_all(engine)
     require_runtime_schema(engine)
+    # A shared catalog independent of the experiment database migration chain.
+    skill_library = SkillLibrary(settings.database_path.parent / 'skills')
     adapter = GreatPppfltAdapter(settings.pppflt)
     plan_service = PlanService(session_factory, validation_service=PlanValidationService(
         max_concurrency=settings.max_concurrency, profiles=adapter.profiles,
@@ -86,6 +89,7 @@ def build_app(
                 max_tool_calls=conversation_settings.max_tool_calls,
                 timeout_seconds=conversation_settings.timeout_seconds,
             ), timeout_seconds=conversation_settings.timeout_seconds,
+            skill_library=skill_library,
         )
     knowledge_service = None
     knowledge_chat = None
@@ -94,11 +98,14 @@ def build_app(
         from great_agent.db.knowledge_repository import KnowledgeRepository
         from great_agent.knowledge.storage import KnowledgeStorage
         from great_agent.services.knowledge_service import KnowledgeService
+        from great_agent.skills.parser_registry import SkillParserRegistry
+        parser_registry = SkillParserRegistry(skill_library, artifacts_path=settings.knowledge.docling_artifacts)
         knowledge_service = KnowledgeService(
             KnowledgeRepository(session_factory), KnowledgeStorage(settings.knowledge.root, settings.knowledge.max_upload_bytes),
             parser_timeout_seconds=settings.knowledge.parser_timeout_seconds,
             max_pages=settings.knowledge.max_pages, docling_artifacts=settings.knowledge.docling_artifacts,
             poll_interval_seconds=settings.knowledge.poll_interval_seconds,
+            parser_resolver=parser_registry.resolve, parser_validator=parser_registry.validate_selection,
         )
         if settings.knowledge.chat_enabled:
             from great_agent.db.knowledge_chat_repository import KnowledgeChatRepository
@@ -114,6 +121,7 @@ def build_app(
                 KnowledgeRetriever(knowledge_repository, settings.knowledge, settings.knowledge.root),
                 KnowledgeChatEngine(settings.model),
                 settings.model,
+                skill_library=skill_library,
                 formula_service=FormulaRecognitionService(
                     knowledge_repository, knowledge_service.storage, formula_model, allow_remote=False),
             )
@@ -131,7 +139,8 @@ def build_app(
         from great_agent.research.service import ResearchService
         research_service = ResearchService(ResearchRepository(session_factory),
             ResearchMaterials(session_factory, settings, knowledge_service=knowledge_service,
-                              retriever=knowledge_chat.retriever if knowledge_chat is not None else None), settings)
+                              retriever=knowledge_chat.retriever if knowledge_chat is not None else None), settings,
+            skill_library=skill_library)
     services = AppServices(
         plan_service=plan_service,
         task_service=task_service,
@@ -144,6 +153,7 @@ def build_app(
         knowledge_chat_service=knowledge_chat,
         knowledge_translation_service=knowledge_translation,
         research_service=research_service,
+        skill_library=skill_library,
     )
     app = create_app(settings, services=services)
     app.state.worker = worker

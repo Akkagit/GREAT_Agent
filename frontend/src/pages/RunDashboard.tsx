@@ -137,7 +137,10 @@ function MonitoredRunDashboard({ experimentId, onPrepared, onPlan, onResearch }:
     <section className="progress-strip" aria-label="任务进度">{order.map((status) => <div key={status}><strong>{counts[status]}</strong><span>{shortLabels[status]}</span></div>)}</section>
     {selected && <RecoveryNotice key={`${selected.id}:${selected.active_attempt_id}:${selected.recovery.version}`} task={selected} />}
     {selected && attemptId && <AnalysisRetry key={JSON.stringify([experimentId, selected.id, attemptId])} taskId={selected.id} attemptId={attemptId} eligible={attemptStatus === 'succeeded' && analysisStatus === 'failed'} onQueued={monitor.refresh} />}
-    <div className="run-grid"><TaskBoard tasks={tasks} selectedId={selected?.id ?? null} onSelect={selectTask} onRetry={retry} /><TaskLog detail={selected} attemptId={attemptId} log={log} results={results} onAttempt={loadAttempt} /></div>
+    <div className="run-grid"><TaskBoard tasks={tasks} selectedId={selected?.id ?? null} onSelect={selectTask} onRetry={retry} />
+      <TaskLog detail={selected} attemptId={attemptId} log={log} results={results} onAttempt={loadAttempt}
+        onRenameAttempt={async (taskId, attemptId, title) => { await api.renameAttempt(taskId, attemptId, title); monitor.refresh() }} />
+    </div>
     <Modal title="确认停止实验" open={confirmStop} onCancel={() => setConfirmStop(false)} onOk={() => void stop()} okText="确认停止" cancelText="继续运行" okButtonProps={{ danger: true }}><p>运行中的 GREAT_PVT 进程将收到终止信号，已完成结果会保留。</p></Modal>
   </main>
 }

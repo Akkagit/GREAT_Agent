@@ -2,7 +2,7 @@ import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { citationBoxStyle } from '../api/knowledgeChat'
-import type { KnowledgeSourceSelection } from '../api/knowledgeChat'
+import type { KnowledgeCitation, KnowledgeSourceSelection } from '../api/knowledgeChat'
 import { KnowledgeSourcePanel } from '../components/KnowledgeSourcePanel'
 import { selectOption } from './selectOption'
 
@@ -10,6 +10,36 @@ const pdf = vi.hoisted(() => ({ getDocument: vi.fn(), render: vi.fn(), getPage: 
 vi.mock('pdfjs-dist', () => ({ getDocument: pdf.getDocument, GlobalWorkerOptions: pdf.worker }))
 vi.mock('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({ default: '/assets/self-hosted-pdf-worker.mjs' }))
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); pdf.getDocument.mockReset(); pdf.render.mockReset(); pdf.getPage.mockReset() })
+
+it('opens a canonical page citation directly on its PDF page without chunk requests or a false geometry warning', async () => {
+  const citation: KnowledgeCitation = {
+    type: 'citation', source_kind: 'page', source_id: 'S4', document_id: 'doc-a', version_id: 'v1', chunk_id: null,
+    page_id: 'c05641e9-8a6a-40fb-9f1a-ef7eab9ef57e',
+    source_spans: [{ page_id: 'c05641e9-8a6a-40fb-9f1a-ef7eab9ef57e', start: 0, end: 5, offset_unit: 'unicode_codepoint' }],
+    title: '整页证据', filename: 'study.pdf', evidence_text: '原文 A😀', source_sha256: 'hash', available: true, quality_flags: [],
+    locations: [{ page_index: 3, page_label: 'iv' }],
+  }
+  const requests: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input); requests.push(url)
+    if (url.endsWith('/citations/S4')) return new Response(JSON.stringify(citation), { status: 200 })
+    if (url.endsWith('/documents/doc-a/versions/v1/pages/3')) return new Response(JSON.stringify({ page_index: 3, page_label: 'iv', width: 200, height: 100, raw_text: citation.evidence_text, role: 'page' }), { status: 200 })
+    throw new Error(`Unexpected source request: ${url}`)
+  }))
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D)
+  pdf.render.mockReturnValue({ promise: Promise.resolve(), cancel: vi.fn() })
+  pdf.getPage.mockResolvedValue({ getViewport: () => ({ width: 200, height: 100 }), render: pdf.render })
+  pdf.getDocument.mockReturnValue({ promise: Promise.resolve({ getPage: pdf.getPage }), destroy: vi.fn() })
+  render(<KnowledgeSourcePanel selection={{ conversationId: 'chat', messageId: 'message', citation }} documents={[]} />)
+  await waitFor(() => expect(pdf.render).toHaveBeenCalled())
+  expect(screen.getByText(citation.evidence_text)).toBeInTheDocument()
+  expect(requests).toEqual(['/api/v1/knowledge/conversations/chat/messages/message/citations/S4', '/api/v1/knowledge/documents/doc-a/versions/v1/pages/3'])
+  expect(pdf.getPage).toHaveBeenCalledWith(4)
+  expect(pdf.getDocument).toHaveBeenCalledWith({ url: '/api/v1/knowledge/documents/doc-a/original' })
+  expect(screen.getByRole('link', { name: '打开完整原文' })).toHaveAttribute('href', '/api/v1/knowledge/documents/doc-a/original#page=4')
+  expect(screen.queryByLabelText('引用原文区域')).not.toBeInTheDocument()
+  expect(screen.queryByText(/此版本尚未核验页面坐标/)).not.toBeInTheDocument()
+})
 
 it.each([3, undefined, -1, 99, 1.5])('chooses requested page %s only from refreshed authoritative citation pages', async pageIndex => {
   const citation = { type: 'citation' as const, source_id: 'S1', document_id: 'doc-a', version_id: 'v1', chunk_id: 'chunk', title: 'Original', filename: 'study.txt', evidence_text: 'evidence', source_sha256: 'hash', quality_flags: [], locations: [{ page_index: 0, page_label: '1' }, { page_index: 3, page_label: '4' }] }

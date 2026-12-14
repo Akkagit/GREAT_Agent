@@ -15,6 +15,7 @@ from great_agent.services.knowledge_chat_service import KnowledgeChatService
 from test_knowledge_formula_recognition import env  # noqa: F401
 from test_knowledge_chat_service import Retriever
 from test_knowledge_chat_engine import completion, call
+from model_stream_fixtures import streaming_response
 
 
 LATEX = r'x_{\mathrm{LOCALREVIEW}}=\frac{a}{b}'
@@ -40,11 +41,11 @@ async def integrated(env):
         requests.append(payload)
         assert LATEX not in json.dumps(payload, ensure_ascii=False)
         if len(requests) == 1:
-            return httpx.Response(200, json=completion(calls=[call('search_knowledge', {'query':'equation (10)'})]))
+            return streaming_response(completion(calls=[call('search_knowledge', {'query':'equation (10)'})]))
         tool_content = next(m['content'] for m in payload['messages'] if m['role'] == 'tool')
         public = json.loads(tool_content)['items'][0]
         assert public['formula_transcriptions'] == [{'equation_number':'10','page_index':0,'status':'locally_reviewed'}]
-        return httpx.Response(200, json=completion(json.dumps({'answer':'See the locally verified source formula [S1].',
+        return streaming_response(completion(json.dumps({'answer':'See the locally verified source formula [S1].',
             'source_ids':['S1'], 'answerable':True})))
     from great_agent.runtime.knowledge_chat_engine import KnowledgeChatEngine
     engine = KnowledgeChatEngine(model, transport=httpx.MockTransport(handler))

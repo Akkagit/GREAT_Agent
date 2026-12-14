@@ -1,0 +1,49 @@
+.library-create { flex: 1; min-height: 0; overflow: auto; padding: 40px clamp(18px,4vw,48px); }
+.library-create-inner { max-width: 820px; margin: 0 auto; color: #17243b; }
+.library-create header { display: flex; align-items: center; gap: 12px; margin-bottom: 30px; }
+.library-create header h2 { font-size: 24px; line-height: 1.4; margin: 0; }
+.library-create header .ant-tag { color: #617ba5; background: #f7faff; border-color: #dbe4f5; }
+.library-field, .library-sources legend { font-size: 13px; font-weight: 600; }
+.library-field { display: grid; gap: 10px; margin-bottom: 26px; }
+.library-field .ant-input { height: 42px; }
+.library-sources { border: 0; min-width: 0; padding: 0; margin: 0 0 28px; display: flex; gap: 12px; }
+.library-sources legend { margin-bottom: 10px; }
+.library-sources label { box-sizing: border-box; flex: 1; border: 1px solid #d7dee9; border-radius: 5px; display: flex; justify-content: space-between; align-items: center; padding: 16px 18px; font-size: 14px; font-weight: 600; cursor: pointer; }
+.library-sources .chosen { color: #1d4ed8; background: #f6f9ff; border-color: #1d4ed8; }
+.library-create input { accent-color: #1d4ed8; }
+.library-drop { text-align: center; background: #fafcff; border: 1px dashed #a9bee5; border-radius: 5px; padding: 25px 16px; }
+.library-drop span[aria-hidden] { color: #1d4ed8; font-size: 32px; line-height: 1; }
+.library-drop p { margin: 12px 0 16px; }
+.library-drop button { color: #1d4ed8; }
+.library-stage-list { list-style: none; margin: 12px 0 0; padding: 0; }
+.library-stage-list li { display: flex; align-items: center; gap: 8px; padding: 12px 2px; border-bottom: 1px solid #e2e8f0; font-size: 13px; }
+.library-stage-list li div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.library-stage-list small { display: block; color: #647188; }
+.library-create footer { display: flex; justify-content: center; gap: 12px; margin-top: 27px; }
+.library-create footer button { min-width: min(100px,35%); height: 40px; }
+.library-create footer .ant-btn-primary { min-width: min(156px,52%); }
+.library-picker { border: 1px solid #d7dee9; border-radius: 5px; padding: 16px; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.library-picker label { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; max-width: 100%; }
+.library-picker select { min-width: 0; max-width: 100%; padding: 7px; border: 1px solid #cbd5e1; border-radius: 4px; background: #fff; color: #17243b; }
+.library-browse, .library-attachments { display: grid; gap: 8px; width: 100%; min-width: 0; font-size: 13px; }
+.library-browse > button { padding: 10px; text-align: left; background: #fafcff; color: #17243b; border: 1px solid #d7dee9; border-radius: 4px; white-space: normal; overflow-wrap: anywhere; cursor: pointer; }
+.library-browse > button[aria-pressed=true] { background: #eff5ff; border-color: #b7c7e2; }
+.library-attachments button { height: auto; padding: 8px; white-space: normal; overflow-wrap: anywhere; }
+.library-search-result {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #d7dee9;
+  border-radius: 5px;
+  background: #fafcff;
+  overflow-wrap: anywhere;
+}
+.library-search-result small { color: #647188; }
+.library-search-pdfs { display: grid; gap: 6px; }
+.library-search-pdfs label { align-items: flex-start; }
+@media (max-width: 600px) {
+  .library-create { padding: 24px 16px; }
+  .library-create header h2 { font-size: 21px; }
+  .library-sources label { padding: 12px 9px; font-size: 13px; }
+}

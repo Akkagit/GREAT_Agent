@@ -26,6 +26,7 @@ class AppServices:
     knowledge_chat_service: object | None = None
     knowledge_translation_service: object | None = None
     research_service: object | None = None
+    skill_library: object | None = None
 
     def __post_init__(self) -> None:
         self.worker.execution_service = self.task_service.execution_service

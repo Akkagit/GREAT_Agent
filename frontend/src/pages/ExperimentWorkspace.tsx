@@ -1,9 +1,16 @@
+import { SkillSelector } from '../components/SkillSelector'
+import { useSkillSelection } from '../components/useSkillSelection'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { ApiError, api } from '../api/client'
-import type { ConversationMessage, ExecutionPreview, ExperimentSpec, ExperimentView, Proposal, RevisionIdentity, ValidationResult } from '../api/types'
+import { ApiError, api, browserConfig } from '../api/client'
+import type { ConversationMessage, ConversationSummary, ExecutionPreview, ExperimentSpec, ExperimentView, Proposal, RenamedTitle, RevisionIdentity, ValidationResult } from '../api/types'
+import { useConversationControls } from '../components/useConversationControls'
+import { ConversationActions } from '../components/ConversationActions'
+import { RenameTitleButton } from '../components/RenameTitleButton'
+import { useTitleEdits } from '../components/useTitleEdits'
 import type { ResearchMaterial } from '../api/research'
 import { reconcileMessages } from '../components/conversationMessages'
 import { ChatPanel, type ChatMessage, type ChatProgress } from '../components/ChatPanel'
+import { ModelStream } from '../components/ModelStream'
 import { PlanSummary } from '../components/PlanSummary'
 import { ProposalCard, type ProposalCardState } from '../components/ProposalCard'
 import { ResizableWorkbench, type WorkbenchPane } from '../components/ResizableWorkbench'
@@ -17,26 +24,36 @@ import './WorkbenchWorkspace.css'
 import { Alert, Button, Tabs, Tag } from 'antd'
 
 export type WorkbenchView = 'plan' | 'review' | 'plots' | 'run'
-export interface WorkbenchSession { messages: ChatMessage[]; cards: Record<string,ProposalCardState>; pendingId: string | null; revision: number }
+export interface WorkbenchSession { messages: ChatMessage[]; cards: Record<string,ProposalCardState>; pendingId: string | null; revision: number; conversationId?:string }
 interface Props {
   experimentId: string; history?: ReactNode; view?: WorkbenchView; previewId?: string | null
   onViewChange?: (view: WorkbenchView) => void; onPrepared?: (preview: ExecutionPreview) => void; onRun?: () => void; onChanged?: () => void
   session?: WorkbenchSession; onSessionChange?: (session: WorkbenchSession) => void
   onResearch?: (material: Extract<ResearchMaterial, { kind: 'experiment' }>) => void
+  customTitle?: string
+  onExperimentRenamed?: (result: RenamedTitle) => void
 }
 const proposalFailureMessages={
   schema:'模型提案失败：模型返回的计划未通过字段校验，请重试或更具体地描述修改。当前计划未改变。',
   invalid_json:'模型提案失败：模型返回的内容无法解析为计划，请重试。当前计划未改变。',
   timeout:'模型提案失败：模型响应超时，请稍后重试。当前计划未改变。',
   provider:'模型提案失败：模型服务暂时不可用，请稍后重试。当前计划未改变。',
+  context_budget:'本轮输入超过模型的上下文预算，请缩小材料或技能范围，或新建对话后重试。当前计划未改变。',
+  answer_validation:'模型回答未通过格式或引用校验，请重试。当前计划未改变。',
+  output_truncated:'回答过长被截断，请缩小范围或分段提问。当前计划未改变。',
 }
 const proposalFailureFallback='模型提案失败：请检查本地服务或网络连接后重试。当前计划未改变。'
 function errorCode(error: unknown) { return typeof error==='object' && error!==null && 'code' in error ? String(error.code) : undefined }
 
-export function ExperimentWorkspace({ experimentId,history,view,previewId,onViewChange,onPrepared,onRun,onChanged,session,onSessionChange,onResearch }: Props) {
-  return <ExperimentMonitorProvider experimentId={experimentId}><MonitoredExperimentWorkspace key={experimentId} experimentId={experimentId} history={history} view={view} previewId={previewId} onViewChange={onViewChange} onPrepared={onPrepared} onRun={onRun} onChanged={onChanged} session={session} onSessionChange={onSessionChange} onResearch={onResearch} /></ExperimentMonitorProvider>
+export function ExperimentWorkspace(props: Props) {
+  return <ExperimentMonitorProvider experimentId={props.experimentId}><MonitoredExperimentWorkspace key={props.experimentId} {...props} /></ExperimentMonitorProvider>
 }
-function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onViewChange,onPrepared,onRun,onChanged,session,onSessionChange,onResearch }: Props) {
+function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onViewChange,onPrepared,onRun,onChanged,session,onSessionChange,onResearch,customTitle,onExperimentRenamed }: Props) {
+  const controls=useConversationControls(),restoreSettings=controls.restore
+  const { titles, rememberTitle } = useTitleEdits()
+  const [chatTitle,setChatTitle]=useState('新对话'),[chatItems,setChatItems]=useState<ConversationSummary[]>([]),[chatLoading,setChatLoading]=useState(true)
+  const [draftKey,setDraftKey]=useState('loading')
+  const skills = useSkillSelection('conversation', draftKey === 'loading' ? undefined : draftKey)
   const monitor = useExperimentMonitor()
   const [initialSession]=useState(()=>session)
   const initialExperiment=useRef(experimentId)
@@ -52,6 +69,7 @@ function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onVi
   const [mobilePane,setMobilePane]=useState<WorkbenchPane>('center')
   const [localView,setLocalView]=useState<WorkbenchView>('plan'),[localPreviewId,setLocalPreviewId]=useState<string|null>(null)
   const [chatProgress,setChatProgress]=useState<ChatProgress|null>(null)
+  const [stream,setStream]=useState<{conversationId:string;requestId:string}|null>(null)
   const request=useRef<AbortController|null>(null),executionRequest=useRef<AbortController|null>(null),started=useRef(0),action=useRef(false),sequence=useRef(0)
   const conversation=useRef<string|null>(null),historyVersion=useRef(0)
   const owner=useRef<object|null>(null),navigationVersion=useRef(0)
@@ -68,6 +86,7 @@ function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onVi
       ownerExperiment.current=experimentId;currentRevision.current=null;conversation.current=null;historyVersion.current++
       checkGeneration.current++;setValidation(null);setCheckPhase('idle');setExperiment(null)
       setMessages([]);setCards({});setPendingId(null);setBusy(true);setError(null);setLocalView('plan');setLocalPreviewId(null);setChatProgress(null)
+      setStream(null)
       recoveryController.current.localPendingId=null;recoveryController.current.generation++;setProposalAuthority('unknown')
     }
     return()=>{owner.current=null;request.current?.abort();request.current=null}
@@ -81,7 +100,7 @@ function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onVi
     const timer=window.setInterval(()=>setChatProgress(current=>current?.status==='generating'?{...current,elapsedMs:performance.now()-started.current}:current),250)
     return()=>window.clearInterval(timer)
   },[chatProgress?.status])
-  useEffect(()=>{if(experiment)onSessionChange?.({messages,cards,pendingId,revision:experiment.current_revision})},[messages,cards,pendingId,experiment,onSessionChange])
+  useEffect(()=>{if(experiment)onSessionChange?.({messages,cards,pendingId,revision:experiment.current_revision,conversationId:conversation.current ?? undefined})},[messages,cards,pendingId,experiment,onSessionChange,draftKey])
 
   const loadExperiment=useCallback(async(preservePreview=false)=>{
     const token=owner.current
@@ -134,15 +153,37 @@ function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onVi
         setCards(current=>Object.fromEntries(Object.entries(current).map(([id,card])=>[id,card.status==='pending'?{...card,status:'stale' as const}:card])));setPendingId(null)
       }
       const token=owner.current,version=historyVersion.current
-      void api.ensureConversation(experimentId).then(detail=>{
+      const restoredConversation=restored?.conversationId
+      void (restoredConversation?api.getConversation(restoredConversation).catch(()=>api.ensureConversation(experimentId)):api.ensureConversation(experimentId)).then(detail=>{
         if(disposed || owner.current!==token)return
         conversation.current=detail.id
+        setDraftKey(detail.id)
+        if(historyVersion.current===version){setChatTitle(detail.title);restoreSettings(detail.settings)}
+        setChatItems(current=>[detail,...current.filter(item=>item.id!==detail.id)])
+        if(restoredConversation && restoredConversation!==detail.id)setMessages(current=>current.filter(row=>!!row.cardId && row.cardId===recoveryController.current.localPendingId))
         appendServerMessages(detail.messages,true,historyVersion.current===version)
-      }).catch(()=>{if(!disposed && owner.current===token)setError('对话记录读取失败；发送时将重试连接。')}).finally(()=>{if(!disposed && owner.current===token && (!restored?.pendingId || stale))void recoverProposals()})
+      }).catch(()=>{if(!disposed && owner.current===token)setError('对话记录读取失败；发送时将重试连接。')}).finally(()=>{if(!disposed && owner.current===token){setChatLoading(false);if(!restored?.pendingId || stale)void recoverProposals()}})
+      void api.listConversations(experimentId).then(items=>{if(!disposed && owner.current===token)setChatItems(current=>[...current,...(Array.isArray(items)?items:[]).filter(item=>!current.some(existing=>existing.id===item.id))])}).catch(()=>{})
     })
       .catch(()=>{if(!disposed)setError('无法读取计划。确认本地服务正在运行。')}).finally(()=>{if(!disposed)setBusy(false)})
     return()=>{disposed=true}
-  },[loadExperiment,initialSession,recoverProposals,experimentId])
+  },[loadExperiment,initialSession,recoverProposals,experimentId,restoreSettings])
+
+  async function openChat(id?:string){
+    if(busy || chatLoading || request.current || pendingId)return
+    const token=owner.current
+    setChatLoading(true);setBusy(true)
+    try{
+      const detail=id?await api.getConversation(id):await api.ensureConversation(experimentId,true)
+      if(owner.current!==token)return
+      conversation.current=detail.id;setDraftKey(detail.id);setChatTitle(detail.title);restoreSettings(detail.settings)
+      setChatItems(current=>[detail,...current.filter(item=>item.id!==detail.id)])
+      setMessages([]);setStream(null);setChatProgress(null)
+      appendServerMessages(detail.messages,true)
+      await recoverProposals()
+    }catch{if(owner.current===token)setError('无法打开对话，请重试。')}
+    finally{if(owner.current===token){setChatLoading(false);setBusy(false)}}
+  }
 
   function changeView(next: WorkbenchView){navigationVersion.current++;setLocalView(next);onViewChange?.(next)}
   function changeMobilePane(pane:WorkbenchPane){navigationVersion.current++;setMobilePane(pane)}
@@ -164,22 +205,25 @@ function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onVi
     setMessages(current=>reconcileMessages(current,rows,restoring))
   }
   async function sendMessage(message: string){
-    if(request.current || busy)return
+    if(request.current || busy || chatLoading)return
     historyVersion.current++
     const token=owner.current,version=navigationVersion.current
     const executionPreviewId=chosenView==='review' && chosenPreviewId ? chosenPreviewId : undefined
     const controller=new AbortController();request.current=controller;started.current=performance.now()
     executionRequest.current=executionPreviewId?controller:null
     const requestId=crypto.randomUUID()
+    setStream(null)
     setBusy(true);setError(null);setChatProgress({status:'generating',elapsedMs:0});setMessages(current=>[...current,{id:requestId,requestId,role:'user',text:message}])
     try{
       const detail=conversation.current ? null : await api.ensureConversation(experimentId)
       if(request.current!==controller || controller.signal.aborted || owner.current!==token)return
-      if(detail){conversation.current=detail.id;appendServerMessages(detail.messages,true,false)}
-      const next=executionPreviewId
-        ? await api.sendConversationMessage(conversation.current!,message,requestId,controller.signal,executionPreviewId)
-        : await api.sendConversationMessage(conversation.current!,message,requestId,controller.signal)
+      if(detail) await skills.bindCreated(detail.id)
       if(request.current!==controller || controller.signal.aborted || owner.current!==token)return
+      if(detail){conversation.current=detail.id;setDraftKey(detail.id);setChatTitle(detail.title);setChatItems(current=>[detail,...current.filter(item=>item.id!==detail.id)]);appendServerMessages(detail.messages,true,false)}
+      setStream({conversationId:conversation.current!,requestId})
+      const next=await api.sendConversationMessage(conversation.current!,message,requestId,controller.signal,executionPreviewId,{ ...controls.settings, skill_ids: skills.ids })
+      if(request.current!==controller || controller.signal.aborted || owner.current!==token)return
+      if(next.conversation_title){setChatTitle(next.conversation_title);setChatItems(current=>current.map(item=>item.id===next.conversation_id?{...item,title:next.conversation_title!}:item))}
       const proposal=next.assistant_message.blocks.find(block=>block.type==='proposal')?.proposal
       if(proposal && proposal.status==='pending'){
         // Only an actual proposal changes plan gates. Text-only turns preserve pending and validation.
@@ -200,6 +244,7 @@ function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onVi
       setChatProgress({status:'failed',elapsedMs:performance.now()-started.current,errorMessage,requestId:diagnostics?.requestId});setError(errorMessage)
       request.current=null;void recoverProposals()
       if(executionPreviewId)refreshExecutionStatus(true)
+      return false as const
     }finally{if(owner.current===token && (request.current===controller || request.current===null)){if(request.current===controller)request.current=null;setBusy(false)}}
   }
   function cancelChat(){const controller=request.current;if(!controller)return;request.current=null;controller.abort();setChatProgress({status:'cancelled',elapsedMs:performance.now()-started.current});setBusy(false);void recoverProposals();if(executionRequest.current===controller)refreshExecutionStatus(true)}
@@ -328,11 +373,25 @@ function MonitoredExperimentWorkspace({ experimentId,history,view,previewId,onVi
   else content=<><PlanSummary spec={experiment.spec} disabled={busy||readOnly} onEdit={()=>offer(experiment.spec,null,'可以直接在卡片中调整参数，预览或接受后才会更新计划。',{base_revision_id:experiment.current_revision_id,base_revision_number:experiment.current_revision})} />
     {pendingId&&<Alert className="pending-proposal-note" type="info" role="note" title="右侧对话有待确认的修改，请先接受或放弃。" />}
     <footer className="preflight-bar"><div><strong>执行门禁</strong><span>{tasks.length?'已有执行记录，只读查看；失败任务从监控页复核重试':pendingId?'存在未接受的修改，请先审核提案':recovering?'正在恢复待确认提案':checkPhase==='checking'?'正在检查本地输入':checkPhase==='failed'?'输入检查未完成，请重试':checkPhase==='stale'?'输入检查已失效':validated?'全部输入已就绪':validation?`缺少 ${validation.missing.length} 项：${validation.missing[0]?.station ?? validation.missing[0]?.kind}`:frozen?'计划已冻结，可重新检查并生成预览':'尚未检查本地输入'}</span></div><div className="gate-actions"><Button disabled={busy||recovering||!!pendingId||tasks.length>0} onClick={()=>void validate()}>检查输入</Button><Button type="primary" disabled={busy||recovering||!!pendingId||tasks.length>0||!validated} onClick={()=>void prepareExecution()}>生成 XML 并预览</Button></div></footer></>
-  return <ResizableWorkbench mobilePane={mobilePane} onMobilePaneChange={changeMobilePane} history={history ?? <div className="workspace-history-placeholder">当前实验 {experimentId}</div>}
-    center={<div className="unified-workspace"><header className="unified-workspace-header"><p>实验工作台 / {experiment?.spec.date_segments.map(s=>`${s.year} / DOY ${s.start_doy}${s.start_doy===s.end_doy?'':`–${s.end_doy}`}`).join('、') ?? experimentId}</p><div><h1>实验内容工作区</h1>{experiment&&<Tag>Revision {experiment.current_revision}</Tag>}</div></header>
+  const dates = experiment?.spec.date_segments.map(s=>`${s.year} / DOY ${s.start_doy}${s.start_doy===s.end_doy?'':`–${s.end_doy}`}`).join('、') ?? experimentId
+  const experimentTitle = titles.get(experimentId) ?? customTitle ?? experiment?.custom_title
+  const conversationTitle = titles.get(draftKey) ?? chatItems.find(item => item.id === draftKey)?.custom_title ?? chatTitle
+  const renameConversation = draftKey !== 'loading' && <RenameTitleButton key={draftKey} label="对话" title={conversationTitle}
+    onSave={async value => rememberTitle(await api.renameConversation(draftKey, value))} />
+  return <ResizableWorkbench hideLayoutTools mobilePane={mobilePane} onMobilePaneChange={changeMobilePane} history={history ?? <div className="workspace-history-placeholder">当前实验 {experimentTitle ?? experimentId}</div>}
+    center={<div className="unified-workspace"><header className="unified-workspace-header"><p>实验工作台 / {dates}</p><div className="rename-title-row">
+      <h1>{experimentTitle ?? '实验内容工作区'}</h1>
+      {experiment && <Tag>Revision {experiment.current_revision}</Tag>}
+      {experiment && <RenameTitleButton key={experimentId} label="实验" title={experimentTitle ?? dates}
+        onSave={async value => {
+          const result = await api.renameExperiment(experimentId, value)
+          rememberTitle(result)
+          onExperimentRenamed?.(result)
+        }} />}
+    </div></header>
       {error&&experiment&&<Alert className="error-banner" type="error" role="alert" title={error} />}
       {monitor.error && chosenView==='plan' && <Alert type="warning" role="alert" title={monitor.error} />}
       <Tabs className="workspace-tabs" aria-label="实验内容视图" activeKey={chosenView} destroyOnHidden styles={{body:{flex:1,minHeight:0,overflow:'hidden'},content:{height:'100%'}}} onChange={key=>changeView(key as WorkbenchView)} items={([['plan','参数解析'],['review','XML 预览'],['plots','图片预览'],['run','实验进度']] as const).map(([key,label])=>({key,label,style:{height:'100%',overflowX:'hidden',overflowY:'auto'},children:key===chosenView?<div className="workspace-canvas">{content}</div>:undefined}))} />
-      <footer className="workspace-safety">接受提案、检查输入与生成 XML 都不会启动 GREAT；真实执行需要你明确确认。</footer></div>}
-    chat={<ChatPanel messages={messages} busy={busy} readOnly={readOnly} executionReady={chosenView==='review' && !!chosenPreviewId} onSend={sendMessage} progress={chatProgress} onCancel={cancelChat} renderCard={renderCard} />} />
+      </div>}
+    chat={<ChatPanel title={conversationTitle} draftKey={draftKey} controls={controls} skillBlocked={skills.busy || !!skills.error} skillControls={<SkillSelector selection={skills} disabled={busy || chatLoading} />} actions={<ConversationActions items={chatItems} titles={titles} renameAction={renameConversation} busy={busy||chatLoading||!!pendingId} onNew={()=>void openChat()} onSelect={id=>void openChat(id)}/>} messages={messages} busy={busy||chatLoading} readOnly={readOnly} executionReady={chosenView==='review' && !!chosenPreviewId} onSend={sendMessage} progress={chatProgress} onCancel={cancelChat} renderCard={renderCard} stream={stream&&<ModelStream url={`${browserConfig.apiBaseUrl}/conversations/${encodeURIComponent(stream.conversationId)}/events`} requestId={stream.requestId} active={chatProgress?.status==='generating'}/>} />} />
 }

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { KnowledgeWorkspace } from '../pages/KnowledgeWorkspace'
-import { selectOption } from './selectOption'
+import { renameTitle } from './renameTitle'
 
 const document = { id: 'doc-a', base_id: 'base-a', filename: 'study.md', title: 'PPP 研究', enabled: true, active_version_id: 'version-a', status: 'completed' }
 const binding = { base_id: 'base-a', scope_mode: 'selected', document_ids: ['doc-a'], model_profile_id: 'default', binding_revision: 1 }
@@ -20,6 +20,7 @@ beforeEach(() => {
     const url = new URL(String(input), 'http://localhost'); const path = (url.pathname + url.search).replace('/api/v1/knowledge', ''); const method = init.method ?? 'GET'
     calls.push({ path, method, body: init.body && typeof init.body === 'string' ? JSON.parse(init.body) : {} })
     const result = override(path, method, init); if (result) return await result
+    if (path.startsWith('/api/v1/skills/selection/')) return json({ skill_ids: [] })
     if (path === '/bases') return json({ items: [{ id: 'base-a', name: 'GNSS 文献' }, { id: 'base-b', name: '其他库' }] })
     if (path === '/bases/base-a/documents') return json({ items: [document] })
     if (path === '/bases/base-b/documents') return json({ items: [] })
@@ -34,12 +35,124 @@ beforeEach(() => {
 })
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
-it('requires explicit selected documents, sends a bound real turn and opens its persisted citation', async () => {
+it('renames a literature conversation and its completed answer independently, including after reopening', async () => {
+  let chatTitle: string | null = null
+  let resultTitle: string | null = null
+  override = (path, method, init) => {
+    const chat = { ...emptyChat, custom_title: chatTitle, messages: [{ ...answer, custom_title: resultTitle }] }
+    if (path === '/conversations/chat-a' && method === 'GET') return json(chat)
+    if (path.startsWith('/conversations?')) return json({ items: [chat] })
+    if (path === '/conversations/chat-a/title' && method === 'PATCH') {
+      chatTitle = JSON.parse(String(init.body)).title
+      return json({ id: 'chat-a', custom_title: chatTitle })
+    }
+    if (path === '/conversations/chat-a/messages/answer-a/title' && method === 'PATCH') {
+      resultTitle = JSON.parse(String(init.body)).title
+      return json({ id: 'answer-a', custom_title: resultTitle })
+    }
+  }
+  const user = userEvent.setup()
+  const open = () => render(<KnowledgeWorkspace baseId="base-a" chatId="chat-a" onLocationChange={vi.fn()} />)
+  const view = open()
+  await renameTitle(user, '重命名文献对话', '双频文献讨论')
+  const history = within(screen.getByRole('navigation', { name: '历史文献对话' }))
+  expect(await history.findByRole('button', { name: '双频文献讨论' })).toBeVisible()
+  await renameTitle(user, '重命名文献成果', '文献对照结论')
+  expect(await screen.findByRole('heading', { name: '文献对照结论' })).toBeVisible()
+  view.unmount()
+  open()
+  expect(await screen.findByRole('heading', { name: '文献对照结论' })).toBeVisible()
+  expect(screen.getByRole('heading', { name: '双频文献讨论' })).toBeVisible()
+})
+
+it('sends an unselected conversation and displays its private visibility', async () => {
+  override = (path, method, init) => {
+    if (path === '/conversations' && method === 'POST') return json({ ...emptyChat, visibility: 'private', binding: { ...binding, document_ids: [] } })
+    if (path.endsWith('/messages') && method === 'POST') return json({ conversation_id: 'chat-a', run_id: 'run-a', request_id: JSON.parse(String(init.body)).request_id,
+      status: 'completed', retrieval_mode: 'zotero_tools', retrieval_summary: { base_id: 'base-a', base_name: 'GNSS 文献', scope_mode: 'selected', document_count: 0, mode: 'zotero_tools', queries: [], hit_count: 0, evidence_count: 0 }, user_message: { id: 'u', role: 'user', status: 'completed', blocks: [{ type: 'text', text: '如何使用 Zotero？' }] }, assistant_message: { id: 'a', role: 'assistant', status: 'completed', blocks: [{ type: 'text', text: '可以直接查询已连接 Zotero。' }] } })
+    return undefined
+  }
+  const user = userEvent.setup()
+  render(<KnowledgeWorkspace baseId="base-a" onLocationChange={() => {}} />)
+  await user.type(await screen.findByRole('textbox', { name: '文献问题' }), '如何使用 Zotero？')
+  expect(screen.queryByText('请勾选至少一篇可检索文献。')).not.toBeInTheDocument()
+  await waitFor(() => expect(screen.getByRole('button', { name: '发送' })).toBeEnabled())
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByText('可以直接查询已连接 Zotero。')).toBeInTheDocument()
+  expect(screen.queryByText(/本轮检索/)).not.toBeInTheDocument()
+  expect(calls.find(call => call.path === '/conversations' && call.method === 'POST')?.body).toMatchObject({ scope_mode: 'selected', document_ids: [] })
+  expect(within(screen.getByRole('region', { name: '文献对话' })).getByText('仅自己可见')).toBeInTheDocument()
+})
+
+it('fills a Zotero directory query without sending it or selecting a document', async () => {
+  configured = false
+  const user = userEvent.setup()
+  render(<KnowledgeWorkspace baseId="base-a" onLocationChange={() => {}} />)
+  await user.click(await screen.findByRole('button', { name: 'Zotero 快捷查询' }))
+  expect(screen.getByRole('textbox', { name: '文献问题' })).toHaveValue('查看已连接 Zotero 文献库的目录结构')
+  expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+  expect(calls.some(call => call.path === '/conversations' && call.method === 'POST')).toBe(false)
+})
+
+it('sends the selected analysis depth from the compact composer and updates the automatic title', async () => {
+  override = (path, method, init) => path === '/api/v1/skills' ? json({ items: [{ id: 'methods', name: '检查方法', description: '', source: 'zip', version: '1', installed: true, enabled: true }] }) : path.endsWith('/messages') && method === 'POST' ? json({
+    conversation_id: 'chat-a', conversation_title: 'PPP收敛时间分析', run_id: 'run-a', request_id: JSON.parse(String(init.body)).request_id,
+    status: 'completed', user_message: { id: 'u', role: 'user', status: 'completed', blocks: [{ type: 'text', text: '请分析收敛时间' }] }, assistant_message: answer,
+  }) : undefined
+  const user = userEvent.setup(), navigate = vi.fn()
+  render(<KnowledgeWorkspace baseId="base-a" onLocationChange={navigate} />)
+  await user.click(await screen.findByRole('checkbox', { name: '选择 PPP 研究' }))
+  await user.click(screen.getByRole('button', { name: '分析深度' }))
+  await user.click(await screen.findByRole('menuitem', { name: '深入' }))
+  await user.click(screen.getByRole('button', { name: '选择技能' }))
+  await user.click(await screen.findByRole('checkbox', { name: /检查方法/ }))
+  await user.type(screen.getByRole('textbox', { name: '文献问题' }), '请分析收敛时间')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByRole('heading', { name: 'PPP收敛时间分析' })).toBeInTheDocument()
+  expect(within(screen.getByRole('navigation', { name: '历史文献对话' })).getByRole('button', { name: 'PPP收敛时间分析' })).toBeInTheDocument()
+  expect(calls.find(call => call.path.endsWith('/messages'))?.body).toMatchObject({ analysis_depth: 'deep', skill_ids: ['methods'] })
+  expect(calls.find(call => call.path.endsWith('/selection/knowledge/chat-a') && call.method === 'PUT')?.body).toEqual({ skill_ids: ['methods'] })
+  expect(navigate).toHaveBeenCalledTimes(1)
+})
+
+it('starts a fresh editable draft from new conversation without creating a server record', async () => {
+  const user = userEvent.setup()
+  render(<KnowledgeWorkspace baseId="base-a" onLocationChange={() => {}} />)
+  await user.type(await screen.findByRole('textbox', { name: '文献问题' }), '尚未发送的草稿')
+  const chat = screen.getByRole('region', { name: '文献对话' })
+  expect(screen.getAllByRole('button', { name: '新建对话' })).toHaveLength(1)
+  await user.click(within(chat).getByRole('button', { name: '新建对话' }))
+  expect(screen.getByRole('textbox', { name: '文献问题' })).toHaveValue('')
+  expect(screen.getByRole('textbox', { name: '文献问题' })).toHaveFocus()
+  expect(calls.some(call => call.path === '/conversations' && call.method === 'POST')).toBe(false)
+})
+
+it('selects a model from the composer menu and keeps its connection check available there', async () => {
+  override = path => path === '/model-profiles' ? json({ items: [
+    { id: 'default', name: 'GLM', configured: true, location: 'cloud', provider: 'glm' },
+    { id: 'alternate', name: '另一模型', configured: true, location: 'cloud', provider: 'glm' },
+  ] }) : path === '/model-profiles/alternate/test' ? json({ ok: true }) : undefined
+  const user = userEvent.setup()
+  render(<KnowledgeWorkspace baseId="base-a" onLocationChange={() => {}} />)
+  await user.click(await screen.findByRole('checkbox', { name: '选择 PPP 研究' }))
+  expect(screen.queryByRole('button', { name: '测试连接' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '回答模型' }))
+  await user.click(await screen.findByRole('menuitem', { name: '另一模型' }))
+  expect(screen.getByRole('button', { name: '回答模型' })).toHaveTextContent('另一模型')
+  await user.click(screen.getByRole('button', { name: '回答模型' }))
+  await user.click(await screen.findByRole('menuitem', { name: '测试连接' }))
+  expect(await screen.findByText('模型连接测试通过。')).toBeInTheDocument()
+  fireEvent.change(screen.getByRole('textbox', { name: '文献问题' }), { target: { value: '模型切换后的问题' } })
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await waitFor(() => expect(calls.find(call => call.path === '/conversations' && call.method === 'POST')?.body.model_profile_id).toBe('alternate'))
+})
+
+it('uses explicitly selected documents for a bound turn and opens its persisted citation', async () => {
   const user = userEvent.setup(); const navigate = vi.fn()
   render(<KnowledgeWorkspace baseId="base-a" onLocationChange={navigate} />)
   await screen.findByRole('checkbox', { name: '选择 PPP 研究' })
   expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
-  expect(screen.getByText('请勾选至少一篇可检索文献。')).toBeInTheDocument()
+  expect(screen.queryByText('请勾选至少一篇可检索文献。')).not.toBeInTheDocument()
   await user.click(screen.getByRole('checkbox', { name: '选择 PPP 研究' }))
   await user.type(screen.getByRole('textbox', { name: '文献问题' }), '收敛时间？')
   await user.click(screen.getByRole('button', { name: '发送' }))
@@ -50,7 +163,7 @@ it('requires explicit selected documents, sends a bound real turn and opens its 
   const source = screen.getByRole('complementary', { name: '来源核对' })
   expect(await within(source).findByText('原始证据 3.4 min')).toBeInTheDocument()
   expect(within(source).getByText('版本 version-a')).toBeInTheDocument()
-  expect(screen.getByText(/问题和所选证据会发送至云端模型/)).toBeInTheDocument()
+  expect(screen.queryByText(/问题和所选证据会发送至云端模型/)).not.toBeInTheDocument()
 })
 
 it('shows real active-version page and chunk counts in the library and parsing view', async () => {
@@ -89,7 +202,10 @@ it('keeps drafts across parsing tabs and library changes and ignores late chat d
   const input = await screen.findByRole('textbox', { name: '文献问题' })
   fireEvent.change(input, { target: { value: '未发送草稿' } })
   fireEvent.click(screen.getByRole('tab', { name: '文档与解析' }))
+  expect(getComputedStyle(input.closest('[role="tabpanel"]')!).display).toBe('none')
+  expect(getComputedStyle(screen.getByRole('region', { name: '文献管理' }).closest('[role="tabpanel"]')!).display).not.toBe('none')
   fireEvent.click(screen.getByRole('tab', { name: '文献对话' }))
+  expect(getComputedStyle(input.closest('[role="tabpanel"]')!).display).toBe('flex')
   expect(screen.getByRole('textbox', { name: '文献问题' })).toHaveValue('未发送草稿')
   view.rerender(<KnowledgeWorkspace baseId="base-b" onLocationChange={() => {}} />)
   await screen.findByText('此知识库还没有文献')
@@ -145,7 +261,7 @@ it('reuses the same request identity after a failed send instead of generating a
 
 it('uses a fresh request identity when retrying a terminal 502 provider failure with the same question', async () => {
   let attempts = 0
-  override = (path, method, init) => path.endsWith('/messages') && method === 'POST' && ++attempts === 1 ? json({ error: { code: 'model_proposal_error', category: 'provider', request_id: JSON.parse(String(init.body)).request_id, message: '模型本轮生成失败，请重试' } }, 502) : undefined
+  override = (path, method, init) => path === '/api/v1/skills' ? json({ items: [{ id: 'methods', name: '检查方法', description: '', source: 'zip', version: '1', installed: true, enabled: true }] }) : path.endsWith('/messages') && method === 'POST' && ++attempts === 1 ? json({ error: { code: 'model_proposal_error', category: 'provider', request_id: JSON.parse(String(init.body)).request_id, message: '模型本轮生成失败，请重试' } }, 502) : undefined
   const user = userEvent.setup()
   render(<KnowledgeWorkspace baseId="base-a" chatId="chat-a" onLocationChange={() => {}} />)
   await waitFor(() => expect(screen.getByRole('checkbox', { name: '选择 PPP 研究' })).toBeChecked())
@@ -196,12 +312,11 @@ it('commits scope changes with the expected revision for the next turn and reche
   await user.click(await screen.findByRole('button', { name: /S1.*PPP 研究/ }))
   const source = screen.getByRole('complementary', { name: '来源核对' })
   await within(source).findByText('原始证据 3.4 min')
-  await selectOption(user, '检索范围', '整个库中已启用文献')
+  await user.click(screen.getByRole('button', { name: '全库' }))
   fireEvent.change(screen.getByRole('textbox', { name: '文献问题' }), { target: { value: '使用更新后的范围' } })
   await user.click(screen.getByRole('button', { name: '发送' }))
   await waitFor(() => expect(calls.find(call => call.path.endsWith('/binding'))?.body).toEqual({ expected_revision: 1, scope_mode: 'all_enabled', document_ids: [], model_profile_id: 'default' }))
-  await within(source).findByText('从回答回到原文')
-  expect(within(source).queryByRole('link', { name: /原文/ })).not.toBeInTheDocument()
+  await waitFor(() => expect(screen.queryByRole('complementary', { name: '来源核对' })).not.toBeInTheDocument())
 })
 
 it('aborts a pending turn when changing conversations and never applies its late completed answer', async () => {
@@ -220,4 +335,34 @@ it('aborts a pending turn when changing conversations and never applies its late
   await act(async () => pending.resolve(json({ conversation_id: 'chat-a', request_id: sentRequestId, status: 'completed', user_message: { id: 'old-user', role: 'user', status: 'completed', blocks: [] }, assistant_message: answer })))
   expect(screen.queryByText('3.4 min', { selector: 'strong' })).not.toBeInTheDocument()
   expect(screen.getByRole('textbox', { name: '文献问题' })).toHaveValue('')
+})
+
+it('starts private unbound model chat with no libraries and reads only unbound history', async () => {
+  override = path => path === '/bases' ? json({ items:[], can_create_shared:false }) : undefined
+  const user = userEvent.setup()
+  render(<KnowledgeWorkspace onLocationChange={() => {}} />)
+  fireEvent.change(await screen.findByRole('textbox', { name:'文献问题' }), { target:{value:'请介绍精密定位'} })
+  await waitFor(() => expect(screen.getByRole('button', { name:'发送' })).toBeEnabled())
+  await user.click(screen.getByRole('button', { name:'发送' }))
+  await waitFor(() => expect(calls.find(call => call.path === '/conversations' && call.method === 'POST')?.body).toMatchObject({ base_id:null, document_ids:[],scope_mode:'selected' }))
+  expect(calls.some(call => call.path === '/conversations?unbound=true')).toBe(true)
+  expect(calls.some(call => call.path === '/bases' && call.method === 'POST')).toBe(false)
+})
+
+it('preserves the historic selection through roster failure and waits for confirmation when the retried roster omits it', async () => {
+  let retry = false
+  override = path => {
+    if (path === '/bases/base-a/documents') return retry ? json({items:[]}) : json({detail:'读取失败'},503)
+  }
+  const user = userEvent.setup()
+  render(<KnowledgeWorkspace baseId="base-a" chatId="chat-a" onLocationChange={() => {}} />)
+  await user.type(await screen.findByRole('textbox',{ name:'文献问题' }), '继续回答')
+  expect(screen.getByRole('button',{ name:'发送' })).toBeDisabled()
+  retry = true
+  await user.click(screen.getByRole('button',{ name:'重新读取文献' }))
+  expect(await screen.findByText('所选文献中有 1 篇目前不可用。')).toBeVisible()
+  expect(screen.getByRole('button',{ name:'发送' })).toBeDisabled()
+  expect(calls.some(call => call.path.endsWith('/binding'))).toBe(false)
+  await user.click(screen.getByRole('button',{ name:'转为普通对话' }))
+  await waitFor(() => expect(screen.getByRole('button',{name:'发送'})).toBeEnabled())
 })

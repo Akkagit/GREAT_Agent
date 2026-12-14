@@ -35,7 +35,9 @@ uv run great-agent research-worker --config config/local.toml
 
 ## 准备环境
 
-需要 Windows 10/11、PowerShell 7、Python 3.11、[uv](https://docs.astral.sh/uv/) 和 Node.js。仓库不包含 GREAT 可执行文件、模板、GNSS 观测数据或精密产品；使用者须按相应许可证自行准备。
+新增多程序 XML 配置入口：实验工作台 →「选择程序与算例」。可为 GREAT-PVT 的 PPP/RTK 及两种 GREAT-UPD XML 结构导入算例、修改参数、上传绑定输入、检查并下载配置包。此入口完成配置与导出，原有 PPPFLT 执行入口继续保留。支持范围、保存位置和后续执行适配见[多程序配置工作区](docs/features/solver-configuration.md)。
+
+需要 Windows 10/11、PowerShell 7、Python 3.11、[uv](https://docs.astral.sh/uv/) 和 Node.js。仓库提供配置结构示例，不包含 GREAT 可执行文件、GNSS 观测数据或精密产品；使用者须按相应许可证自行准备匹配的程序与数据。
 
 ```powershell
 uv sync
@@ -229,18 +231,18 @@ uv run great-agent monitor-reset --config config/local.toml
 
 ## 文献知识库与带引用对话
 
-顶栏“文献知识库”是独立工作区，包含“文献对话 / 文档与解析”。可建库、上传PDF/Markdown/TXT、查看入库状态与切片、停用和重解析；在所选文献范围与服务器配置的模型对话，点击回答引用核对固定版本、实际摘录及PDF原页高亮。工作区切换保留实验状态与对话草稿。文件接收后返回持久化任务；成功或带质量提示的版本发布后才进入检索。重解析失败保留此前版本。
+顶栏“文献知识库”默认进入模型对话，包含“文献对话 / 文档与解析”。左侧切换个人库、本地 Zotero 库和管理员发布的共享库，显示当前库文献、检索范围与历史对话。新建库在主区域选择本机 PDF 或 Zotero 附件，成功接收后提交；个人库与新对话默认私有。原有 PDF/Markdown/TXT 上传、切片、停用、重解析和原文引用继续保留，MCP 服务统一在工具管理中配置。文件内容及处理配置相同时复用持久解析与索引，旧引用保持固定版本。重解析失败保留此前版本。使用与升级说明见[文献库管理](docs/library-management.md)。
 
-数据库沿用配置中的`database_path`，新增八张`knowledge_*`关系表和SQLite FTS5；默认原件目录为`<project_root>/data/knowledge`，按SHA256保存不可覆盖的原件。同库同内容去重，同名不同内容分别登记。知识执行器由API生命周期持有，独立于GREAT Worker。
+数据库沿用配置中的`database_path`，文献关系表与 SQLite FTS5 随 Alembic 迁移管理；默认原件目录为`<project_root>/data/knowledge`，按 SHA256 保存不可覆盖的原件。同库同内容去重，同名不同内容分别登记。不同库共享物理内容时保留各自的权限和引用身份。知识执行器由 API 生命周期持有，独立于 GREAT Worker。
 
-正式切换时先停止API/Worker，备份数据库与runs，再执行：
+正式切换时先停止使用同一数据库的 API 与相关 Worker，备份数据库、runs 和实际配置的 knowledge 原件目录，再执行：
 
 ```powershell
 uv sync
 uv run great-agent migrate --config config/local.toml
 ```
 
-前端仍按项目原有构建/启动流程更新。本批开发验收构建位于`tmp/knowledge-chat-dist`，不会自动替换正式入口。新迁移`0007`新增会话范围、检索轨迹、引用与索引版本五表；升级到head后重启API。不要手工创建空SQLite或执行零散DDL。
+前端仍按项目原有构建/启动流程更新。本轮文献库开发验收构建位于`outputs/library-management-20261207/product-dist`，不会自动替换正式入口。迁移 `0012` 增加持久内容复用，`0013` 支持尚未建库时的普通对话；升级到 head 并构建成功后恢复此前停用的 API 与相关 Worker。不要手工创建空 SQLite 或执行零散 DDL。
 
 `config/app.example.toml`的`[knowledge]`可配置存储目录、50MiB上传上限、300页上限和解析超时。默认解析采用本地文字提取，不需要云模型；复杂双栏、表格、公式和图形数值会明确提示回原页核对。Docling适配器只接受显式本地模型目录，依赖/模型未准备时任务明确失败，不自动下载或静默回退。
 
@@ -260,7 +262,9 @@ P0 的依赖与 SDK 探针位于 `scripts/compatibility`，保留为独立兼容
 
 2026-11-02 P0 补测：从用户变量加载 `GREAT_AGENT_MODEL_API_KEY` 后，配置模型 `glm-4.7` 的两种 token 字段工具流与 JSON-object 基线三项通过，共 3 次真实请求、live 阶段 11.234 秒。本次切换另经新 provider 完成一次受限真实合成调用，11.39 秒返回有效且与输入一致的完整候选；当前环境的 HTTP/SOCKS 混合代理由正式 `httpx[socks]` 依赖支持。这些结果都不等同于完整 Agent 或真实业务执行验收。
 
-旧提案API仍装配 `AgentScopeModelProvider`，通过SDK返回完整JSON候选并维持单次物理发送；旧provider名仅作兼容导出。新对话主路径使用 `AgentScopeConversationEngine`，按回合限制模型请求、工具次数和deadline，并通过确定性服务形成可选提案，不嵌套旧模型生成。聊天token SSE仍未接入，已提供的是持久回合生命周期事件。
+旧提案API仍装配 `AgentScopeModelProvider`，通过SDK返回完整JSON候选并维持单次物理发送；旧provider名仅作兼容导出。新对话主路径使用 `AgentScopeConversationEngine`，按回合限制模型请求、工具次数和deadline，并通过确定性服务形成可选提案，不嵌套旧模型生成。
+
+全局对话、实验工作台各子视图、文献对话和科研分析现已支持模型思考与回答的真实流式输出。思考仅展示供应商实际返回的 reasoning 字段；文献与科研的结构化回答只预览正文，最终仍经过引用和业务校验。片段通过持久事件恢复，按请求隔离，取消后拒绝迟到写入，材料不可访问时遮蔽历史流内容。GLM 可在 `[model]` 中设置 `thinking = 'enabled'`，建议 `max_tokens = 8192`；明确设置 `disabled` 时不要求模型输出思考。实现与验证见[流式对话记录](docs/validation/2026-12-03-model-streaming.md)。
 
 工作台的计划编辑、提案审批、聊天输入、执行复核、任务监控和产物控件采用 antd，入口使用中文 ConfigProvider 与统一 tokens。分栏继续保留原键盘调整和宽度存储实现，XML 保持精确纯文本；可选 Ant Design X 暂未加入产品依赖。安装新版本须更新锁定依赖、重建前端并重启 API 进程；步骤见切换记录。[SDK/Ant Design切换时架构快照](docs/architecture/2026-11-02-technical-architecture.html) 可查看当时状态与源码依据；原生Agent和会话的最新状态以P2验收为准。
 

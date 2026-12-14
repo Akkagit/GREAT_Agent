@@ -58,3 +58,12 @@ it('projects only public authorized metadata and rejects another base or invalid
   expect(publicRetrieval(summary, 'other')).toBeUndefined()
   expect(publicRetrieval({ ...summary, document_count: -1 }, 'a')).toBeUndefined()
 })
+
+it('keeps validated text coverage while withholding it for unavailable sources', () => {
+  const summary = { base_id: 'a', base_name: '科研库', scope_mode: 'selected', document_count: 1, mode: 'full_document', document_coverage: { document_count: 1, page_count: 16, complete: false, private_text: 'not public' } }
+  expect(publicRetrieval(summary, 'a')?.document_coverage).toEqual({ document_count: 1, page_count: 16, complete: false })
+  expect(publicRetrieval({ ...summary, available: false }, 'a')?.document_coverage).toBeUndefined()
+  for (const document_coverage of [null, { document_count: 1, page_count: -1, complete: true }, { document_count: 1, page_count: 1.5, complete: true }, { document_count: 1, page_count: 16, complete: 'true' }]) {
+    expect(publicRetrieval({ ...summary, document_coverage }, 'a')?.document_coverage).toBeUndefined()
+  }
+})

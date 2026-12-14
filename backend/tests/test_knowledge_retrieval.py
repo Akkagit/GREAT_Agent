@@ -118,6 +118,22 @@ async def test_real_qdrant_generation_publication_sql_mapping_and_lifecycle(tmp_
         job = knowledge.queue_reparse(doc["id"], "baseline", "again")
         publish(knowledge, {"document": doc, "job": job}, payload=parsed("new version troposphere"))
         assert (await index.search(snapshot, "PPP"))[0]["version_id"] == snapshot["document_versions"][0]["version_id"]
+        other = knowledge.create_base("Target library")
+        target = publish(knowledge, upload(knowledge, other["id"]))
+        target_chat = repository.create_conversation(base_id=other["id"], document_ids=[target["id"]])
+        _, _, local_snapshot = repository.claim_turn(target_chat["id"], "PPP", "target", 60)
+        knowledge.set_enabled(doc["id"], False)
+        local_chunk = knowledge.list_chunks(target["id"])["items"][0]
+        # The target is authorized to read the shared bytes even after the
+        # original library stops publishing them. Generation and points are reused.
+        await index.close()
+        index = QdrantVectorIndex(repository, TinyEmbedding(), tmp_path / "vectors")
+        local_hits = await index.search(local_snapshot, "PPP")
+        assert local_hits and len({h["generation_id"] for h in hits + local_hits}) == 1
+        for hit in local_hits:
+            assert (hit["document_id"], hit["version_id"], hit["parent_chunk_id"]) == (
+                target["id"], target["active_version_id"], local_chunk["id"])
+            assert all(span["chunk_id"] == local_chunk["id"] for span in hit["source_spans"])
     finally:
         await index.close()
         engine.dispose()

@@ -49,12 +49,17 @@ export class SseParser {
 function object(value: unknown): value is Record<string, unknown> { return typeof value === 'object' && value !== null && !Array.isArray(value) }
 const statuses = ['pending', 'running', 'succeeded', 'failed', 'cancelled', 'interrupted']
 const analyses: readonly unknown[] = ['unknown', 'not_started', 'running', 'completed', 'failed', 'skipped']
-const kinds = new Set(['task.created', 'task.status', 'attempt.queued', 'attempt.started', 'task.cancel_requested', 'recovery.changed', 'analysis.started', 'analysis.completed', 'analysis.failed', 'analysis.skipped', 'artifacts.changed'])
+const kinds = new Set(['task.created', 'task.status', 'attempt.queued', 'attempt.started', 'attempt.renamed', 'task.cancel_requested', 'recovery.changed', 'analysis.started', 'analysis.completed', 'analysis.failed', 'analysis.skipped', 'artifacts.changed'])
 const nonnegative = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0
 const nullableString = (value: unknown) => value === null || typeof value === 'string'
 function validRecovery(value: unknown) { return object(value) && typeof value.state === 'string' && nullableString(value.reason) && nullableString(value.last_checked_at) && nonnegative(value.version) }
 function validAttempt(value: unknown): value is TaskAttempt {
-  return object(value) && typeof value.id === 'string' && Number.isSafeInteger(value.number) && (value.number as number) > 0 && statuses.includes(value.status as string) && (value.exit_code === null || Number.isSafeInteger(value.exit_code)) && nullableString(value.error_code) && (value.analysis_status === undefined || analyses.includes(value.analysis_status)) && (value.artifact_version === undefined || nonnegative(value.artifact_version)) && (value.recovery === undefined || validRecovery(value.recovery))
+  return object(value) && typeof value.id === 'string' && Number.isSafeInteger(value.number) && (value.number as number) > 0 && statuses.includes(value.status as string) && (value.exit_code === null || Number.isSafeInteger(value.exit_code)) && nullableString(value.error_code) && (value.custom_title === undefined || nullableString(value.custom_title)) && (value.analysis_status === undefined || analyses.includes(value.analysis_status)) && (value.artifact_version === undefined || nonnegative(value.artifact_version)) && (value.recovery === undefined || validRecovery(value.recovery))
+}
+
+export function attemptLabel(attempt: Pick<TaskAttempt, 'number' | 'status' | 'custom_title'>) {
+  const run = `#${attempt.number} · ${attempt.status}`
+  return attempt.custom_title ? `${attempt.custom_title} · ${run}` : run
 }
 function validTask(value: unknown, experimentId: string): value is MonitorTask {
   return object(value) && typeof value.id === 'string' && value.experiment_id === experimentId && Number.isSafeInteger(value.year) && Number.isSafeInteger(value.doy) && statuses.includes(value.status as string) && nullableString(value.active_attempt_id) && Array.isArray(value.attempts) && value.attempts.every(validAttempt) && (value.active_attempt_id === null || value.attempts.some(a => a.id === value.active_attempt_id)) && analyses.includes(value.analysis_status) && nonnegative(value.artifact_version) && validRecovery(value.recovery)

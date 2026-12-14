@@ -3,7 +3,7 @@ import './ResizableWorkbench.css'
 import { Button } from 'antd'
 
 export type WorkbenchPane = 'history' | 'center' | 'chat'
-interface Props { history: ReactNode; center: ReactNode; chat: ReactNode; mobilePane?: WorkbenchPane; onMobilePaneChange?: (pane:WorkbenchPane)=>void; idPrefix?: string; layoutKey?: string; labels?: Record<WorkbenchPane, string> }
+interface Props { history: ReactNode; center: ReactNode; chat: ReactNode; mobilePane?: WorkbenchPane; onMobilePaneChange?: (pane:WorkbenchPane)=>void; idPrefix?: string; layoutKey?: string; labels?: Record<WorkbenchPane, string>; hideLayoutTools?: boolean }
 const defaults = { history: 232, chat: 386 }
 const minimum = { history: 180, chat: 290, center: 360 }
 type Side = 'history' | 'chat'
@@ -24,7 +24,7 @@ function restore(width: number, storageKey: string) {
   return fit(width, defaults)
 }
 
-export function ResizableWorkbench({ history, center, chat, mobilePane:controlledMobilePane, onMobilePaneChange, idPrefix = 'workbench', layoutKey: storageKey = 'great-agent-workbench-layout-v1', labels }: Props) {
+export function ResizableWorkbench({ history, center, chat, mobilePane:controlledMobilePane, onMobilePaneChange, idPrefix = 'workbench', layoutKey: storageKey = 'great-agent-workbench-layout-v1', labels, hideLayoutTools = false }: Props) {
   const board = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(() => Math.max(850, window.innerWidth - 28))
   const [sizes, setSizes] = useState(() => restore(Math.max(850, window.innerWidth - 28), storageKey))
@@ -82,7 +82,7 @@ export function ResizableWorkbench({ history, center, chat, mobilePane:controlle
         event.preventDefault(); update(side, fitted[side] + (event.key === 'ArrowRight' ? 1 : -1) * (side === 'history' ? 1 : -1) * (event.shiftKey ? 30 : 10)) }} />
   }
   return <div className="workbench-frame">
-    <div className="workbench-tools"><span>拖动分隔线调整宽度</span><nav className="workbench-mobile-nav" aria-label={labels ? `${labels.center}区域切换` : '区域切换'}>{([['history','实验'],['center','工作区'],['chat','对话']] as const).map(([key,label]) => <Button key={key} type={mobilePane===key?'primary':'text'} size="small" aria-label={labels?.[key] ?? label} aria-pressed={mobilePane===key} onClick={() => changeMobilePane(key)}>{labels?.[key] ?? label}</Button>)}</nav><Button type="text" size="small" onClick={reset}>恢复默认布局</Button></div>
+    <div className={`workbench-tools${hideLayoutTools ? ' workbench-tools-mobile-only' : ''}`}>{!hideLayoutTools && <span>拖动分隔线调整宽度</span>}<nav className="workbench-mobile-nav" aria-label={labels ? `${labels.center}区域切换` : '区域切换'}>{([['history','实验'],['center','工作区'],['chat','对话']] as const).map(([key,label]) => <Button key={key} type={mobilePane===key?'primary':'text'} size="small" aria-label={labels?.[key] ?? label} aria-pressed={mobilePane===key} onClick={() => changeMobilePane(key)}>{labels?.[key] ?? label}</Button>)}</nav>{!hideLayoutTools && <Button type="text" size="small" onClick={reset}>恢复默认布局</Button>}</div>
     <div className="resizable-workbench" ref={board} style={{ gridTemplateColumns: `${fitted.history}px 10px minmax(0,1fr) 10px ${fitted.chat}px` }}>
       <aside id={`${idPrefix}-history`} aria-label={labels?.history ?? '实验历史区'} className={`workbench-pane workbench-history ${mobilePane === 'history' ? 'mobile-active' : ''}`}>{history}</aside>
       {separator('history')}

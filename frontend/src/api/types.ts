@@ -38,6 +38,7 @@ export interface ExperimentView {
   current_revision: number
   current_revision_id: string
   spec: ExperimentSpec
+  custom_title?: string | null
 }
 
 export interface CreatedExperiment {
@@ -109,12 +110,17 @@ export interface AnalysisJob {
   config: Record<string, unknown>; error_message: string | null
 }
 export interface RecoverySummary { state: string; reason: string | null; last_checked_at: string | null; version: number }
-export interface TaskAttempt { id: string; number: number; status: TaskStatus; exit_code: number | null; error_code: string | null; analysis_status?: AnalysisStatus; artifact_version?: number; recovery?: RecoverySummary }
+export interface TaskAttempt { id: string; number: number; status: TaskStatus; exit_code: number | null; error_code: string | null; analysis_status?: AnalysisStatus; artifact_version?: number; recovery?: RecoverySummary; custom_title?: string | null }
 export interface TaskDetail extends TaskSummary { active_attempt_id: string | null; attempts: TaskAttempt[] }
 export interface MonitorTask extends TaskDetail { analysis_status: AnalysisStatus; artifact_version: number; recovery: RecoverySummary; next_attempt_number?: number }
 export interface ExperimentMonitorSnapshot { experiment_id: string; cursor: string; tasks: MonitorTask[] }
 export interface ExperimentMonitorEvent { schema_version: 1; event_id: string; experiment_id: string; task_id: string | null; attempt_id: string | null; type: string; data: Record<string, unknown> }
-export interface ResultFile { station: string | null; kind: string; filename: string; size_bytes: number; url: string; plot_type?: 'enu' | 'convergence' | 'fix_rate' | null }
+export interface ResultFile {
+  id?: string; custom_title?: string | null
+  station: string | null; kind: string; filename: string; size_bytes: number; url: string
+  plot_type?: 'enu' | 'convergence' | 'fix_rate' | null
+}
+export interface ArchivedXml { xml_path: string; xml_content: string; custom_title?: string | null }
 export interface TaskEvent { id: string; event: string; data: { status?: TaskStatus; [key: string]: unknown } }
 
 
@@ -132,8 +138,13 @@ export interface ConversationMessage {
   blocks: Array<{type:'text';text:string}|{type:'proposal';proposal:Proposal}|{type:'execution';experiment_id:string;preview_id:string;task_ids:string[]}|ExperimentCreatedReceipt>
   request_id?: string
 }
-export interface ConversationDetail { id:string;experiment_id:string|null;title:string;messages:ConversationMessage[] }
+export interface ConversationSettings { model_profile_id:string;analysis_depth:'quick'|'deep' }
+export interface ConversationModel { id:string;name:string;configured:boolean }
+export interface RenamedTitle { id: string; custom_title: string }
+export interface ConversationSummary { id:string;experiment_id:string|null;title:string;custom_title?:string|null }
+export interface ConversationDetail extends ConversationSummary { messages:ConversationMessage[];settings?:ConversationSettings }
 export interface ConversationTurn {
   conversation_id:string;run_id:string;request_id:string;status:'completed'
+  conversation_title?:string
   user_message:ConversationMessage;assistant_message:ConversationMessage;timings:Partial<ProposalTimings>
 }

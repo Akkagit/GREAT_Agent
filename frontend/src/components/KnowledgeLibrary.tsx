@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Button, Drawer, Input, Select, Spin, Tag } from 'antd'
-import { knowledgeApi } from '../api/knowledge'
-import type { KnowledgeAccepted, KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeParser } from '../api/knowledge'
+import { documentDisplayTitle as titleOf, knowledgeApi } from '../api/knowledge'
+import type { KnowledgeAccepted, KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeParser, KnowledgeParserDefinition } from '../api/knowledge'
+import { watchSkills } from './skillChanges'
 import './KnowledgeLibrary.css'
+import { ZoteroBrowser } from './ZoteroBrowser'
+import { LibraryCreate } from './LibraryCreate'
 
 const running = new Set(['queued', 'parsing', 'indexing'])
 const statusLabels: Record<string, string> = {
@@ -20,7 +23,7 @@ const qualityLabels: Record<string, string> = {
   ocr_required: '扫描件需要 OCR',
 }
 function errorText(error: unknown) { return error instanceof Error ? error.message : '请求失败，请检查本地服务。' }
-function titleOf(document: KnowledgeDocument) { return document.title || document.filename }
+
 function chunkId(chunk: KnowledgeChunk) { return chunk.chunk_id ?? chunk.id ?? '' }
 function QualityNotes({ flags }: { flags?: string[] }) {
   return flags?.length ? <p className="knowledge-quality">{[...new Set(flags.map(flag => qualityLabels[flag] ?? flag))].join('；')}</p> : null
@@ -35,46 +38,44 @@ export function KnowledgeLibrary({ open, onClose }: { open: boolean; onClose: ()
 function LibraryContent() {
   const [bases, setBases] = useState<KnowledgeBase[]>([])
   const [baseId, setBaseId] = useState('')
-  const [name, setName] = useState('')
+  const [canShare, setCanShare] = useState(false)
+  const [visibility, setVisibility] = useState<'shared' | 'private' | null>(null)
   const [loading, setLoading] = useState(true)
-  const [creating, setCreating] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const lifetime = useRef<AbortController | null>(null)
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller
     knowledgeApi.listBases(controller.signal).then(value => {
       if (controller.signal.aborted) return
-      setBases(value.items); setBaseId(value.items[0]?.id ?? ''); setLoading(false)
+      setBases(value.items); setCanShare(value.can_create_shared === true); setBaseId(value.items[0]?.id ?? ''); setLoading(false)
     }).catch(error => { if (!controller.signal.aborted) { setError(errorText(error)); setLoading(false) } })
     return () => controller.abort()
   }, [])
-  async function create() {
-    if (loading || !name.trim() || creating) return
-    const signal = lifetime.current!.signal
-    setCreating(true); setError(null)
-    try {
-      const base = await knowledgeApi.createBase(name.trim(), signal)
-      if (!signal.aborted) { setBases(current => [...current, base]); setBaseId(base.id); setName('') }
-    } catch (error) { if (!signal.aborted) setError(errorText(error)) }
-    finally { if (!signal.aborted) setCreating(false) }
-  }
   return <div className="knowledge-content">
-    <p className="knowledge-intro">文献保存在本地。当前使用词法检索；公式、表格和图形数值请回到原页核对。</p>
     {error && <Alert type="error" role="alert" title={error} />}
     <div className="knowledge-base-toolbar">
-      <label>知识库<Select aria-label="知识库" value={baseId || undefined} onChange={setBaseId} loading={loading} virtual={false} options={bases.map(base => ({ value: base.id, label: base.name }))} placeholder="选择知识库" /></label>
-      <form onSubmit={event => { event.preventDefault(); void create() }} className="knowledge-create">
-        <Input aria-label="新知识库名称" placeholder="新知识库名称" value={name} maxLength={200} onChange={event => setName(event.target.value)} />
-        <Button htmlType="submit" loading={creating} disabled={loading || !name.trim()}>新建知识库</Button>
-      </form>
+      <label>知识库<Select aria-label="知识库" disabled={!!visibility} value={baseId || undefined} onChange={setBaseId} loading={loading} virtual={false} options={bases.map(base => ({ value: base.id, label: base.name }))} placeholder="选择知识库" /></label>
+      <Button disabled={loading || !!visibility} onClick={() => setVisibility('private')}>新建文献库</Button>
+      {canShare && <Button disabled={!!visibility} onClick={() => setVisibility('shared')}>新建共享文献库</Button>}
     </div>
-    {baseId ? <BaseWorkspace key={baseId} baseId={baseId} /> : !loading && <p className="knowledge-empty">新建知识库后即可上传文献。</p>}
+    {visibility && <LibraryCreate surface="drawer" visibility={visibility} onCancel={() => setVisibility(null)} onCreated={base => { setBases(rows => [...rows, base]); setBaseId(base.id); setVisibility(null) }} />}
+    <div hidden={!!visibility}>{baseId ? <BaseWorkspace key={baseId} baseId={baseId} canManage={bases.find(base => base.id === baseId)?.can_manage === true} visibility={bases.find(base => base.id === baseId)?.visibility} /> : !loading && <p className="knowledge-empty">新建知识库后即可上传文献。</p>}</div>
   </div>
 }
 
-export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; onDocumentsChange?: (documents: KnowledgeDocument[]) => void }) {
+export function BaseWorkspace({
+  baseId, onDocumentsChange, visibility = 'shared', canManage = false, rosterRevision = 0,
+  onRosterError, titleOverrides,
+}: {
+  baseId: string; rosterRevision?: number; onRosterError?: (message: string) => void
+  canManage?: boolean; visibility?: 'shared' | 'private'
+  onDocumentsChange?: (documents: KnowledgeDocument[]) => void
+  titleOverrides?: ReadonlyMap<string, string>
+}) {
+  const [source, setSource] = useState<'local' | 'zotero'>('local')
   const [documents, setDocuments] = useState<KnowledgeDocument[]>([])
   const [loading, setLoading] = useState(true)
+  const [rosterReady, setRosterReady] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [busyDocuments, setBusyDocuments] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -86,20 +87,39 @@ export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; o
   const [chunkPage, setChunkPage] = useState<{ documentId: string; versionId: string; offset: number; total: number; items: KnowledgeChunk[] } | null>(null)
   const [chunkDetail, setChunkDetail] = useState<KnowledgeChunk | null>(null)
   const [chunksLoading, setChunksLoading] = useState(false)
+  const [parsers, setParsers] = useState<KnowledgeParserDefinition[]>([])
+  const [parsersLoading, setParsersLoading] = useState(true)
+  const [parsersError, setParsersError] = useState<string | null>(null)
+  const [parsersRevision, setParsersRevision] = useState(0)
+  const refreshParsers = useCallback(() => { setParsersError(null); setParsersLoading(true); setParsersRevision(value => value + 1) }, [])
   const lifetime = useRef<AbortController | null>(null)
   const searchRequest = useRef<AbortController | null>(null)
   const searchGeneration = useRef(0)
   const chunkGeneration = useRef(0)
 
-  useEffect(() => { if (!loading) onDocumentsChange?.(documents) }, [documents, loading, onDocumentsChange])
+  useEffect(() => { if (rosterReady) onDocumentsChange?.(documents) }, [documents, rosterReady, onDocumentsChange])
 
   useEffect(() => {
     const controller = new AbortController(); lifetime.current = controller
-    knowledgeApi.listDocuments(baseId, controller.signal).then(value => {
-      if (!controller.signal.aborted) { setDocuments(value.items); setLoading(false) }
-    }).catch(error => { if (!controller.signal.aborted) { setError(errorText(error)); setLoading(false) } })
     return () => { controller.abort(); searchRequest.current?.abort() }
   }, [baseId])
+  useEffect(() => {
+    const controller = new AbortController()
+    knowledgeApi.listDocuments(baseId, controller.signal).then(value => {
+      if (!controller.signal.aborted) { setDocuments(value.items); setRosterReady(true); setLoading(false) }
+    }).catch(error => { if (!controller.signal.aborted) { if (onRosterError) onRosterError(errorText(error)); else setError(errorText(error)); setLoading(false) } })
+    return () => controller.abort()
+  }, [baseId, rosterRevision, onRosterError])
+
+  useEffect(() => watchSkills('catalog', refreshParsers), [refreshParsers])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    knowledgeApi.listParsers(controller.signal).then(value => {
+      if (!controller.signal.aborted) { setParsers(value.items); setParsersLoading(false) }
+    }).catch(error => { if (!controller.signal.aborted) { setParsers([]); setParsersError(errorText(error)); setParsersLoading(false) } })
+    return () => controller.abort()
+  }, [parsersRevision])
 
   // One serial polling loop per set of active jobs. Its controller and timer belong to this library view.
   const activeJobsKey = JSON.stringify(documents.filter(document => document.latest_job && running.has(document.latest_job.status)).map(document => [document.id, document.latest_job!.id]).sort())
@@ -119,6 +139,7 @@ export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; o
           ? { ...document,
             active_version_id: fresh?.active_version_id ?? (job.status === 'completed' || job.status === 'completed_with_warnings' ? job.version_id : null) ?? document.active_version_id,
             title: fresh?.title ?? document.title,
+             display_metadata: fresh?.display_metadata ?? document.display_metadata,
             page_count: fresh ? fresh.page_count : !published || job.version_id === document.active_version_id ? document.page_count : undefined,
             chunk_count: fresh ? fresh.chunk_count : !published || job.version_id === document.active_version_id ? document.chunk_count : undefined,
             status: job.status, latest_job: { ...job, warnings: job.warnings ?? fresh?.latest_job?.warnings },
@@ -132,6 +153,17 @@ export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; o
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [activeJobsKey])
 
+  async function refreshTitles() {
+    const signal = lifetime.current!.signal
+    try {
+      const value = await knowledgeApi.listDocuments(baseId, signal)
+      const fresh = new Map(value.items.map(row => [row.id, row]))
+      if (!signal.aborted) setDocuments(current => current.map(row => {
+        const next = fresh.get(row.id)
+        return next ? { ...row, title: next.title, display_metadata: next.display_metadata, custom_title: next.custom_title } : row
+      }))
+    } catch (e) { if (!signal.aborted) setError(errorText(e)) }
+  }
   function accept(value: KnowledgeAccepted) {
     const document = { ...value.document, latest_job: value.job, status: value.job.status }
     setDocuments(current => [document, ...current.filter(item => item.id !== document.id)])
@@ -162,6 +194,7 @@ export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; o
     finally { if (!signal.aborted) setBusyDocuments(current => current.filter(id => id !== document.id)) }
   }
   async function reparse(document: KnowledgeDocument, parser: KnowledgeParser) {
+    if (parsersLoading || !parsers.some(item => item.id === parser && item.available)) return
     const signal = lifetime.current!.signal
     setError(null); setBusyDocuments(current => [...current, document.id])
     try { const value = await knowledgeApi.reparse(document.id, parser, crypto.randomUUID(), signal); if (!signal.aborted) accept(value) }
@@ -201,18 +234,24 @@ export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; o
   }
   const enabledIds = new Set(documents.filter(document => document.enabled).map(document => document.id))
   const currentResults = results?.filter(chunk => enabledIds.has(chunk.document_id))
-  const pageDocument = documents.find(document => document.id === chunkPage?.documentId)
+  const displayedDocuments = documents.map(row => {
+    const title = titleOverrides?.get(row.id)
+    return title ? { ...row, custom_title: title } : row
+  })
+  const pageDocument = displayedDocuments.find(document => document.id === chunkPage?.documentId)
   return <div className="knowledge-workspace">
     {error && <Alert type="error" title={error} role="alert" closable onClose={() => setError(null)} />}
     {pollError && <Alert type="warning" title={pollError} role="alert" />}
     {notice && <p role="status" className="knowledge-notice">{notice}</p>}
     <section aria-label="文献管理">
-      <div className="knowledge-section-header"><h2>文献</h2><label className={`knowledge-upload${uploading ? ' is-busy' : ''}`}>
+      <nav className="knowledge-source-tabs" aria-label="文献来源"><button type="button" aria-pressed={source === 'local'} onClick={() => setSource('local')}>本地上传</button><button type="button" aria-pressed={source === 'zotero'} onClick={() => setSource('zotero')}>Zotero</button></nav>
+      {source === 'zotero' && <ZoteroBrowser onMetadataChanged={refreshTitles} canManage={canManage} baseId={baseId} onImported={accept} parsers={parsers} privateLibrary={visibility === 'private'} />}
+      <div className="knowledge-section-header"><h2>文献</h2>{canManage && source === 'local' && <label className={`knowledge-upload${uploading ? ' is-busy' : ''}`}>
         {uploading ? '正在上传…' : '上传文献'}<input aria-label="上传文献" type="file" accept=".pdf,.md,.txt,application/pdf,text/plain,text/markdown" disabled={uploading || loading} onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void upload(file) }} />
-      </label></div>
-      <p className="knowledge-hint">支持 PDF、Markdown 和 TXT，单个文件最多 50 MiB。上传后将自动入库。</p>
+      </label>}</div>
+      {parsersError && <Alert type="warning" role="alert" title={`解析器列表加载失败：${parsersError}`} action={<Button size="small" onClick={refreshParsers}>重试解析器列表</Button>} />}
       {loading ? <div role="status"><Spin size="small" /> 正在读取文献…</div> : documents.length === 0 ? <p className="knowledge-empty">此知识库还没有文献</p> : <div className="knowledge-documents">
-        {documents.map(document => <DocumentRow key={document.id} document={document} busy={busyDocuments.includes(document.id)} onToggle={() => void toggle(document)} onReparse={parser => void reparse(document, parser)} onBrowse={() => void browse(document)} />)}
+        {displayedDocuments.map(document => <DocumentRow canManage={canManage} key={document.id} document={document} busy={busyDocuments.includes(document.id)} parsers={parsers} parsersLoading={parsersLoading} onToggle={() => void toggle(document)} onReparse={parser => void reparse(document, parser)} onBrowse={() => void browse(document)} />)}
       </div>}
     </section>
     <section aria-label="文献检索">
@@ -224,7 +263,7 @@ export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; o
       {searching && <div role="status"><Spin size="small" /> 正在检索…</div>}
       {currentResults?.length === 0 && <p className="knowledge-empty">未找到匹配的已启用文献，请调整关键词。</p>}
       {currentResults?.map((chunk, index) => <article aria-label={`检索证据 ${index + 1}`} key={chunkId(chunk)} className="knowledge-evidence">
-        <h3>{chunk.title || documents.find(document => document.id === chunk.document_id)?.filename}</h3>
+        <h3>{displayedDocuments.find(document => document.id === chunk.document_id)?.custom_title ?? (chunk.title || documents.find(document => document.id === chunk.document_id)?.filename)}</h3>
         <ChunkText chunk={chunk} />
         <Button size="small" onClick={() => void inspect(chunk)}>查看完整切片</Button>
       </article>)}
@@ -240,8 +279,9 @@ export function BaseWorkspace({ baseId, onDocumentsChange }: { baseId: string; o
   </div>
 }
 
-function DocumentRow({ document, busy, onToggle, onReparse, onBrowse }: { document: KnowledgeDocument; busy: boolean; onToggle: () => void; onReparse: (parser: KnowledgeParser) => void; onBrowse: () => void }) {
-  const [parser, setParser] = useState<KnowledgeParser>('pdfplumber')
+function DocumentRow({ canManage, document, busy, parsers, parsersLoading, onToggle, onReparse, onBrowse }: { canManage: boolean; document: KnowledgeDocument; busy: boolean; parsers: KnowledgeParserDefinition[]; parsersLoading: boolean; onToggle: () => void; onReparse: (parser: KnowledgeParser) => void; onBrowse: () => void }) {
+  const [selectedParser, setSelectedParser] = useState<KnowledgeParser>()
+  const parser = parsers.find(item => item.id === selectedParser && item.available)?.id ?? parsers.find(item => item.available)?.id
   const title = titleOf(document), job = document.latest_job
   const status = job?.status ?? document.status
   const active = running.has(status)
@@ -253,11 +293,11 @@ function DocumentRow({ document, busy, onToggle, onReparse, onBrowse }: { docume
     {job?.error_message && <p className="knowledge-document-error">{job.error_message}</p>}
     <QualityNotes flags={job?.warnings} />
     <div className="knowledge-document-actions">
-      <Button size="small" aria-label={`${document.enabled ? '停用' : '启用'} ${title}`} loading={busy} onClick={onToggle}>{document.enabled ? '停用' : '启用'}</Button>
+      {canManage && <Button size="small" aria-label={`${document.enabled ? '停用' : '启用'} ${title}`} loading={busy} onClick={onToggle}>{document.enabled ? '停用' : '启用'}</Button>}
       <Button size="small" aria-label={`查看切片 ${title}`} disabled={!document.enabled || !document.active_version_id} onClick={onBrowse}>查看切片</Button>
       {document.enabled && <Button type="link" size="small" href={knowledgeApi.originalUrl(document.id)} target="_blank" rel="noreferrer">原文</Button>}
-      <Select aria-label={`重解析方式 ${title}`} size="small" value={parser} virtual={false} onChange={setParser} options={[{ value: 'pdfplumber', label: '文字提取' }, { value: 'docling', label: 'Docling（需本地模型）' }]} />
-      <Button size="small" aria-label={`重解析 ${title}`} disabled={active || busy || !document.enabled} onClick={() => onReparse(parser)}>重解析</Button>
+      {canManage && <><Select aria-label={`重解析方式 ${title}`} size="small" value={parser} virtual={false} popupMatchSelectWidth={false} classNames={{ popup: { root: 'knowledge-parser-popup' } }} loading={parsersLoading} disabled={parsersLoading || active || busy || !document.enabled} placeholder={parsersLoading ? '正在读取解析器…' : '暂无可用解析器'} onChange={setSelectedParser} options={parsers.map(item => ({ value: item.id, label: item.available ? item.label : `${item.label}（${item.reason || '暂不可用'}）`, disabled: !item.available }))} />
+      <Button size="small" aria-label={`重解析 ${title}`} disabled={parsersLoading || !parser || active || busy || !document.enabled} onClick={() => { if (parser) onReparse(parser) }}>重解析</Button></>}
     </div>
     {status === 'failed' && document.active_version_id && <p className="knowledge-hint">本次入库失败，仍可查看此前的可用版本。</p>}
   </article>

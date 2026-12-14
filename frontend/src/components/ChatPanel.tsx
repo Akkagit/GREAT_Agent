@@ -1,7 +1,9 @@
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react'
-import type { ProposalTimings } from '../api/types'
-import { Button, Input } from 'antd'
+import type { ConversationModel, ConversationSettings, ProposalTimings } from '../api/types'
+import { Button, Dropdown, Input } from 'antd'
+import './ChatPanel.css'
 import { MarkdownContent } from './MarkdownContent'
+import { handleChatKeyDown } from './chatKeyboard'
 
 export interface ChatMessage { id?: string; requestId?: string; role: 'user' | 'assistant'; text: string; cardId?: string }
 export interface ChatProgress {
@@ -15,38 +17,63 @@ export interface ChatProgress {
 interface ChatPanelProps {
   messages: ChatMessage[]
   busy: boolean
-  onSend: (message: string) => Promise<void>
+  onSend: (message: string) => Promise<void | false>
   progress?: ChatProgress | null
   onCancel?: () => void
   renderCard?: (id: string) => ReactNode
   readOnly?: boolean
   executionReady?: boolean
+  stream?: ReactNode
+  title?: string
+  draftKey?: string
+  actions?: ReactNode
+  skillControls?: ReactNode
+  skillBlocked?: boolean
+  controls?: { models:ConversationModel[];settings:ConversationSettings;setSettings:(value:ConversationSettings)=>void;modelError?:string|null }
 }
 
-export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCard, readOnly, executionReady }: ChatPanelProps) {
+export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCard, readOnly, executionReady, stream, title='新对话', draftKey='default', actions, controls, skillControls, skillBlocked }: ChatPanelProps) {
   const [message, setMessage] = useState('')
+  // Keep unsent drafts with their conversation while browsing history.
+  const drafts = useRef(new Map<string,string>())
+  const previousDraftKey = useRef(draftKey)
+  useEffect(() => {
+    // Hydration gives the initial draft its durable identity without losing typing.
+    if(previousDraftKey.current==='loading' && draftKey!=='loading' && !drafts.current.has(draftKey)){
+      drafts.current.set(draftKey,drafts.current.get('loading') ?? '')
+      drafts.current.delete('loading')
+    }
+    previousDraftKey.current=draftKey
+    setMessage(drafts.current.get(draftKey) ?? '')
+  }, [draftKey])
+  function edit(value:string) { drafts.current.set(draftKey,value);setMessage(value) }
   const history = useRef<HTMLDivElement>(null)
   useEffect(() => { if (history.current) history.current.scrollTop = history.current.scrollHeight }, [messages])
 
   async function submit(event: FormEvent) {
     event.preventDefault()
     const trimmed = message.trim()
-    if (!trimmed || busy) return
-    setMessage('')
-    await onSend(trimmed)
+    if (!trimmed || busy || skillBlocked) return
+    edit('')
+    const accepted = await onSend(trimmed)
+    if (accepted === false) {
+      const key = draftKey === 'loading' ? previousDraftKey.current : draftKey
+      if (!drafts.current.get(key)) {
+        drafts.current.set(key, message)
+        if (previousDraftKey.current === key) setMessage(message)
+      }
+    }
   }
 
   return (
-    <section className="chat-panel" aria-labelledby="chat-heading">
+    <section className="chat-panel" aria-label="对话">
       <header className="panel-heading">
-        <div><h2 id="chat-heading">对话</h2><p>{executionReady ? '计划已冻结；核对当前 XML 后，可在对话中明确授权执行。仍可咨询，修改请新建实验。' : readOnly ? '计划修改已锁定，仍可咨询；修改请新建实验。' : '可咨询 GNSS 理论或调整当前计划；新实验可在首页全局对话中创建。'}</p><p>理论回答基于模型知识；论文检索尚未启用。</p></div>
-        <span className="signal-dot" aria-label="模型通道就绪" />
+        <h2>{title}</h2>{actions}
       </header>
       <div className="chat-history" aria-live="polite" ref={history}>
         {messages.length === 0 ? (
           <div className="empty-message">
-            <strong>聊聊 GNSS 理论或当前计划；也可在首页全局对话中创建实验。</strong>
-            <span>理论回答来自模型知识；论文检索尚未启用。</span>
+            <strong>有什么想了解的？</strong>
           </div>
         ) : messages.map((item, index) => (
           <div className={`chat-bubble ${item.role}`} key={item.id ?? `${item.role}-${index}`}>
@@ -57,10 +84,10 @@ export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCa
             {item.cardId && renderCard?.(item.cardId)}
           </div>
         ))}
+        {stream}
       </div>
       <form className="composer" onSubmit={submit}>
-        <label htmlFor="message">Message</label>
-        <Input.TextArea id="message" value={message} onChange={(event) => setMessage(event.target.value)} placeholder="输入问题或需求；首页全局对话支持创建实验…" rows={3} />
+        <Input.TextArea aria-label="Message" value={message} onChange={(event) => edit(event.target.value)} onKeyDown={event => handleChatKeyDown(event, edit)} placeholder="输入问题或需求…" rows={3} />
         {progress && <div className="chat-request-status">
           <p role="status">{progress.status === 'generating'
             ? `正在回复，已等待 ${Math.floor(progress.elapsedMs / 1000)} 秒`
@@ -68,7 +95,6 @@ export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCa
             : progress.status === 'failed' ? '回复失败，请查看详情'
             : `回复已完成，用时 ${(progress.elapsedMs / 1000).toFixed(1)} 秒`}</p>
           {progress.status === 'failed' && <>{progress.errorMessage && <p>{progress.errorMessage}</p>}{progress.requestId && <small>请求编号：{progress.requestId}</small>}</>}
-          {progress.status === 'generating' && <small>等待服务端完整回复；执行授权以服务端确认结果为准。</small>}
           {progress.status === 'completed' && progress.timings && <details className="chat-timings">
             <summary>耗时明细</summary>
             <dl>{([
@@ -81,9 +107,23 @@ export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCa
             {progress.requestId && <small>请求编号：{progress.requestId}</small>}
           </details>}
         </div>}
-        <div className={progress?.status === 'generating' ? 'chat-send-actions' : undefined}>
-          <Button aria-label={busy ? '正在回复…' : '发送'} type="primary" disabled={busy || !message.trim()} htmlType="submit">{progress?.status === 'generating' ? '正在回复…' : '发送'}</Button>
-          {progress?.status === 'generating' && onCancel && <Button htmlType="button" onClick={onCancel}>取消回复</Button>}
+        {controls?.modelError && <p role="alert">{controls.modelError}</p>}
+        <div className="chat-composer-toolbar">
+          <div className="chat-composer-options">
+            {skillControls}
+            {controls && <>
+              <Dropdown trigger={['click']} disabled={busy} menu={{selectable:true,selectedKeys:[controls.settings.model_profile_id],items:controls.models.map(model=>({key:model.id,label:model.name,disabled:!model.configured})),onClick:({key})=>controls.setSettings({...controls.settings,model_profile_id:key})}}>
+                <Button type="text" size="small" aria-label="主模型" disabled={busy}>{controls.models.find(model=>model.id===controls.settings.model_profile_id)?.name ?? '主模型'}<span aria-hidden="true">⌄</span></Button>
+              </Dropdown>
+              <Dropdown trigger={['click']} disabled={busy} menu={{selectable:true,selectedKeys:[controls.settings.analysis_depth],items:[{key:'quick',label:'快速'},{key:'deep',label:'深入'}],onClick:({key})=>controls.setSettings({...controls.settings,analysis_depth:key as 'quick'|'deep'})}}>
+                <Button type="text" size="small" aria-label="分析深度" disabled={busy}>{controls.settings.analysis_depth==='deep'?'深入':'快速'}<span aria-hidden="true">⌄</span></Button>
+              </Dropdown>
+            </>}
+            {(readOnly || executionReady) && <span className="chat-plan-status">计划已锁定</span>}
+          </div>
+          {progress?.status === 'generating' && onCancel
+            ? <Button aria-label="取消回复" shape="circle" htmlType="button" onClick={onCancel}><span aria-hidden="true">■</span></Button>
+            : <Button aria-label={busy ? '正在回复…' : '发送'} shape="circle" type="primary" disabled={busy || skillBlocked || !message.trim()} htmlType="submit"><span aria-hidden="true">↑</span></Button>}
         </div>
       </form>
     </section>

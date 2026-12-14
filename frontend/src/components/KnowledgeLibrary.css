@@ -5,6 +5,7 @@
 .knowledge-base-toolbar .ant-select { width: 100%; font-weight: 400; }
 .knowledge-create, .knowledge-search { display: flex; gap: 8px; }
 .knowledge-create { flex: 1; }
+.knowledge-create > .ant-select { width: 130px; flex-shrink: 0; }
 .knowledge-workspace { display: grid; gap: 20px; padding-top: 20px; }
 .knowledge-workspace h2 { font-size: 15px; font-weight: 600; margin: 0 0 12px; }
 .knowledge-section-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
@@ -22,7 +23,9 @@
 .knowledge-document-heading h3 { margin-right: auto; }
 .knowledge-filename { margin: 6px 0; overflow-wrap: anywhere; }
 .knowledge-document-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
-.knowledge-document-actions .ant-select { min-width: 150px; margin-left: auto; }
+.knowledge-document-actions .ant-select { min-width: 150px; max-width: 100%; margin-left: auto; }
+.knowledge-parser-popup { width: min(320px, calc(100vw - 32px)); }
+.knowledge-parser-popup .ant-select-item-option-content { white-space: normal; overflow-wrap: anywhere; }
 .knowledge-quality { color: #8a5a13; margin: 8px 0; font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .knowledge-document-error { color: #b42318; line-height: 1.7; margin: 8px 0; }
 .knowledge-notice { color: #18794e; margin: 0; }

@@ -53,8 +53,8 @@ def trace(repo, run, snapshot, evidence=None):
 def test_scope_validation_and_optimistic_binding(env):
     from great_agent.db.knowledge_chat_repository import KnowledgeChatValidationError, KnowledgeChatConflict
     repo, knowledge, base, first, second, conversation, _ = env
-    with pytest.raises(KnowledgeChatValidationError):
-        repo.create_conversation(base_id=base['id'], document_ids=[])
+    empty=repo.create_conversation(base_id=base['id'], document_ids=[])
+    assert empty['binding']['document_ids']==[] and empty['visibility']=='private'
     elsewhere = knowledge.create_base('Elsewhere')
     with pytest.raises(KnowledgeChatValidationError):
         repo.create_conversation(base_id=elsewhere['id'], document_ids=[first['id']])

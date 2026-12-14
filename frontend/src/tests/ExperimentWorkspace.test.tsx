@@ -7,6 +7,7 @@ import type { ExperimentSpec, Proposal } from '../api/types'
 import { ExperimentWorkspace } from '../pages/ExperimentWorkspace'
 import { selectOption, selectedOption } from './selectOption'
 import { legacyMonitorSnapshot } from './monitorFixture'
+import { renameTitle } from './renameTitle'
 
 
 const baseSpec:ExperimentSpec = {
@@ -31,7 +32,8 @@ const baseSpec:ExperimentSpec = {
 
 const apiMock = vi.hoisted(() => ({
   getExperiment: vi.fn(),
-  ensureConversation: vi.fn(), getConversation: vi.fn(), sendConversationMessage: vi.fn(),
+  renameExperiment: vi.fn(), renameConversation: vi.fn(),
+  conversationModels: vi.fn(), listConversations: vi.fn(), ensureConversation: vi.fn(), getConversation: vi.fn(), sendConversationMessage: vi.fn(),
   previewProposal: vi.fn(),
   listProposals: vi.fn(), rejectProposal: vi.fn(),
   acceptRevision: vi.fn(),
@@ -41,6 +43,7 @@ const apiMock = vi.hoisted(() => ({
   getExperimentMonitor: vi.fn(), openExperimentEvents: vi.fn(),
 }))
 
+vi.mock('../api/skills', async original => ({ ...await original<typeof import('../api/skills')>(), skillsApi: { selection: async () => ({ skill_ids: [] }) } }))
 vi.mock('../api/client', async (importOriginal) => {
   const original = await importOriginal<typeof import('../api/client')>()
   return { ...original, api: apiMock }
@@ -71,6 +74,54 @@ function turn(proposal?:Proposal,text=proposal?.explanation ?? '双频组合可�
   return {conversation_id:'conversation-1',run_id:'run-1',request_id:proposal && 'request_id' in proposal ? proposal.request_id : 'request-1',status:'completed',timings:proposal && 'timings' in proposal ? proposal.timings : {},user_message:{id:crypto.randomUUID(),role:'user',status:'completed',blocks:[{type:'text',text:'问题'}]},assistant_message:{id:crypto.randomUUID(),role:'assistant',status:'completed',blocks:[{type:'text',text},...(proposal?[{type:'proposal',proposal}]:[])]}}
 }
 describe('ExperimentWorkspace', () => {
+  it('renames the experiment and its conversation independently', async () => {
+    const user = userEvent.setup()
+    const rememberExperiment = vi.fn()
+    apiMock.renameExperiment.mockResolvedValueOnce({ id: 'exp-1', custom_title: '周内对照实验' })
+    apiMock.renameConversation.mockResolvedValueOnce({ id: 'conversation-1', custom_title: '残差讨论' })
+    render(<ExperimentWorkspace experimentId="exp-1" onExperimentRenamed={rememberExperiment} />)
+    await renameTitle(user, '重命名实验', '周内对照实验')
+    expect(await screen.findByRole('heading', { name: '周内对照实验' })).toBeVisible()
+    expect(apiMock.renameExperiment).toHaveBeenCalledWith('exp-1', '周内对照实验')
+    expect(rememberExperiment).toHaveBeenCalledWith({ id: 'exp-1', custom_title: '周内对照实验' })
+    await renameTitle(user, '重命名对话', '残差讨论')
+    expect(await screen.findByRole('heading', { name: '残差讨论' })).toBeVisible()
+    expect(apiMock.renameConversation).toHaveBeenCalledWith('conversation-1', '残差讨论')
+    expect(screen.getByText('Revision 1')).toBeVisible()
+    expect(apiMock.acceptRevision).not.toHaveBeenCalled()
+    expect(apiMock.confirmExecution).not.toHaveBeenCalled()
+  })
+
+  it('restores the selected cached conversation before allowing another send',async()=>{
+    let finish!:(value:unknown)=>void
+    apiMock.getConversation.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    const cached={conversationId:'older-chat',revision:1,pendingId:null,cards:{},messages:[{id:'old-answer',role:'assistant' as const,text:'旧会话回答'}]}
+    render(<ExperimentWorkspace experimentId="exp-1" session={cached}/>)
+    await screen.findByText('Revision 1')
+    fireEvent.change(screen.getByRole('textbox',{name:/message/i}),{target:{value:'继续咨询'}})
+    expect(screen.getByRole('button',{name:'正在回复…'})).toBeDisabled()
+    expect(apiMock.ensureConversation).not.toHaveBeenCalled()
+    await act(async()=>finish({id:'older-chat',experiment_id:'exp-1',title:'历史实验咨询',settings:{model_profile_id:'default',analysis_depth:'deep'},messages:[]}))
+    await screen.findByRole('heading',{name:'历史实验咨询'})
+    apiMock.sendConversationMessage.mockResolvedValueOnce({...turn(undefined,'继续解释'),conversation_id:'older-chat'})
+    fireEvent.click(screen.getByRole('button',{name:'发送'}))
+    await screen.findByText('继续解释')
+    expect(apiMock.sendConversationMessage).toHaveBeenLastCalledWith('older-chat','继续咨询',expect.any(String),expect.any(AbortSignal),undefined,{model_profile_id:'default',analysis_depth:'deep',skill_ids:[]})
+  })
+
+  it('creates a separate experiment conversation without changing the plan',async()=>{
+    render(<ExperimentWorkspace experimentId="exp-1"/>)
+    await waitFor(()=>expect(screen.getByRole('button',{name:'新建对话'})).toBeEnabled())
+    apiMock.ensureConversation.mockResolvedValueOnce({id:'fresh-chat',experiment_id:'exp-1',title:'新对话',messages:[]})
+    fireEvent.click(screen.getByRole('button',{name:'新建对话'}))
+    await screen.findByRole('heading',{name:'新对话'})
+    expect(apiMock.ensureConversation).toHaveBeenLastCalledWith('exp-1',true)
+    expect(screen.getByText('Revision 1')).toBeInTheDocument()
+    expect(apiMock.acceptRevision).not.toHaveBeenCalled()
+    expect(apiMock.prepareExecution).not.toHaveBeenCalled()
+    expect(apiMock.confirmExecution).not.toHaveBeenCalled()
+  })
+
   it('retries failed initial history on send and merges its authoritative messages',async()=>{
     apiMock.ensureConversation.mockRejectedValueOnce(new Error('offline'))
     const old=turn(undefined,'恢复连接后的历史回答')
@@ -85,7 +136,7 @@ describe('ExperimentWorkspace', () => {
     expect(screen.getByText('恢复连接后的历史回答')).toBeInTheDocument()
     expect(apiMock.ensureConversation).toHaveBeenCalledTimes(2)
   })
-  it('merges durable history in order when first send races initial hydration',async()=>{
+  it('waits for history hydration before sending and keeps chronological order',async()=>{
     let initial!:(value:unknown)=>void
     const old=turn(undefined,'已有的理论回答')
     old.user_message.blocks=[{type:'text',text:'已有的问题'}]
@@ -97,9 +148,10 @@ describe('ExperimentWorkspace', () => {
     render(<ExperimentWorkspace experimentId="exp-1" />)
     await screen.findByText('Revision 1')
     fireEvent.change(screen.getByRole('textbox',{name:/message/i}),{target:{value:'新的问题'}})
+    expect(screen.getByRole('button',{name:'正在回复…'})).toBeDisabled()
+    await act(async()=>initial(detail))
     fireEvent.click(screen.getByRole('button',{name:'发送'}))
     await screen.findByText('新的回答')
-    await act(async()=>initial(detail))
     const chat=screen.getByRole('complementary',{name:'模型对话区'})
     expect(within(chat).getByText('已有的问题')).toBeInTheDocument()
     expect(within(chat).getByText('已有的理论回答')).toBeInTheDocument()
@@ -113,7 +165,11 @@ describe('ExperimentWorkspace', () => {
     const page=render(<ExperimentWorkspace experimentId="exp-1" onSessionChange={remember}/>)
     await waitFor(()=>expect(screen.getByRole('button',{name:'检查输入'})).toBeEnabled())
     fireEvent.change(screen.getByRole('textbox',{name:/message/i}),{target:{value:'已持久化的问题'}})
+    // Model/skill discovery is asynchronous; input readiness alone does not
+    // guarantee that the composer can submit yet.
+    await waitFor(()=>expect(screen.getByRole('button',{name:'发送'})).toBeEnabled())
     fireEvent.click(screen.getByRole('button',{name:'发送'}))
+    await waitFor(()=>expect(apiMock.sendConversationMessage).toHaveBeenCalled())
     const requestId=apiMock.sendConversationMessage.mock.calls[0][2]
     if(outcome==='failure')await act(async()=>fail(new Error('response lost')))
     else fireEvent.click(screen.getByRole('button',{name:'取消回复'}))
@@ -189,7 +245,11 @@ describe('ExperimentWorkspace', () => {
     const page=render(<ExperimentWorkspace experimentId="exp-1" />)
     await waitFor(()=>expect(screen.getByRole('button',{name:'检查输入'})).toBeEnabled())
     fireEvent.change(screen.getByRole('textbox',{name:/message/i}),{target:{value:'旧实验问题'}})
+    // Plan readiness precedes the conversation's async skill selection; wait
+    // for the actual send action rather than clicking its disabled state.
+    await waitFor(()=>expect(screen.getByRole('button',{name:'发送'})).toBeEnabled())
     fireEvent.click(screen.getByRole('button',{name:'发送'}))
+    await waitFor(()=>expect(apiMock.sendConversationMessage).toHaveBeenCalledTimes(1))
     apiMock.getExperiment.mockResolvedValue({...experiment,id:'exp-2'})
     apiMock.ensureConversation.mockResolvedValue({id:'conversation-2',experiment_id:'exp-2',title:'对话',messages:[]})
     page.rerender(<ExperimentWorkspace experimentId="exp-2" />)
@@ -268,7 +328,9 @@ describe('ExperimentWorkspace', () => {
     render(<ExperimentWorkspace experimentId="exp-1" />)
     await screen.findByRole('button',{name:'接受修改'})
     // jsdom does not evaluate <=880px media queries; expose navigation and assert the visible-pane classes.
-    screen.getByRole('navigation',{hidden:true}).style.display='flex'
+    const mobileNavigation=screen.getByRole('navigation',{hidden:true})
+    mobileNavigation.style.display='flex'
+    mobileNavigation.parentElement!.style.display='flex'
     fireEvent.click(screen.getByRole('button',{name:'对话'}))
     const draft=screen.getByRole('textbox',{name:/message/i})
     fireEvent.change(draft,{target:{value:'保留的对话草稿'}})
@@ -301,7 +363,9 @@ describe('ExperimentWorkspace', () => {
     apiMock.listProposals.mockResolvedValueOnce([chatProposal])
     render(<ExperimentWorkspace experimentId="exp-1" onPrepared={onPrepared} />)
     await screen.findByRole('button',{name:'接受修改'})
-    screen.getByRole('navigation',{hidden:true}).style.display='flex'
+    const mobileNavigation=screen.getByRole('navigation',{hidden:true})
+    mobileNavigation.style.display='flex'
+    mobileNavigation.parentElement!.style.display='flex'
     fireEvent.click(screen.getByRole('button',{name:'对话'}))
     fireEvent.click(screen.getByRole('button',{name:'接受修改'}))
     await screen.findByText('输入检查通过')
@@ -315,12 +379,14 @@ describe('ExperimentWorkspace', () => {
   })
 
   it.each([
-    ['schema','字段校验'],['invalid_json','无法解析'],['timeout','响应超时'],['provider','模型服务暂时不可用'],
+    ['schema','字段校验'],['invalid_json','无法解析'],['timeout','响应超时'],['provider','模型服务暂时不可用'],['context_budget','上下文预算'],
+    ['answer_validation','模型回答未通过格式或引用校验，请重试。'],['output_truncated','回答过长被截断，请缩小范围或分段提问。'],
   ])('shows safe %s proposal failure and request ID beside the composer without changing the plan',async(category,explanation)=>{
     const requestId='5326ab8e-ded0-4051-8fb5-80a3f13ad0dc'
     apiMock.sendConversationMessage.mockRejectedValueOnce(Object.assign(new ApiError('secret raw provider content','model_proposal_error',502),{category,requestId}))
     render(<ExperimentWorkspace experimentId="exp-1" />)
     const input=await screen.findByRole('textbox',{name:/message/i})
+    await waitFor(() => expect(screen.getByRole('button', { name: '选择技能' })).toBeEnabled())
     fireEvent.change(input,{target:{value:'我想要去掉第一个测站'}})
     fireEvent.click(screen.getByRole('button',{name:'发送'}))
     const chat=screen.getByRole('complementary',{name:'模型对话区'})
@@ -339,6 +405,7 @@ describe('ExperimentWorkspace', () => {
     const caught=kind==='network'?new TypeError('RAW_SECRET_NETWORK'):Object.assign(new Error('RAW_SECRET_PROVIDER'),{category:'RAW_SECRET_CATEGORY',requestId:'RAW_SECRET_ID'})
     apiMock.sendConversationMessage.mockRejectedValueOnce(caught)
     render(<ExperimentWorkspace experimentId="exp-1" />)
+    await waitFor(() => expect(screen.getByRole('button', { name: '选择技能' })).toBeEnabled())
     fireEvent.change(await screen.findByRole('textbox',{name:/message/i}),{target:{value:'删除首站'}})
     fireEvent.click(screen.getByRole('button',{name:'发送'}))
     const chat=screen.getByRole('complementary',{name:'模型对话区'})
@@ -353,6 +420,7 @@ describe('ExperimentWorkspace', () => {
     apiMock.sendConversationMessage.mockImplementationOnce(()=>new Promise((_done,reject)=>{fail=reject})).mockResolvedValueOnce(turn(chatProposal))
     render(<ExperimentWorkspace experimentId="exp-1" />)
     const input=await screen.findByRole('textbox',{name:/message/i})
+    await waitFor(() => expect(screen.getByRole('button', { name: '选择技能' })).toBeEnabled())
     fireEvent.change(input,{target:{value:'旧请求'}});fireEvent.click(screen.getByRole('button',{name:'发送'}))
     fireEvent.click(screen.getByRole('button',{name:'取消回复'}))
     fireEvent.change(input,{target:{value:'新请求'}});fireEvent.click(screen.getByRole('button',{name:'发送'}))
@@ -468,6 +536,9 @@ describe('ExperimentWorkspace', () => {
   afterEach(() => vi.useRealTimers())
   beforeEach(() => {
     vi.resetAllMocks()
+    apiMock.conversationModels.mockResolvedValue({items:[{id:'default',name:'默认模型',configured:true}]})
+    apiMock.listConversations.mockResolvedValue([])
+    apiMock.getConversation.mockImplementation(()=>apiMock.ensureConversation('exp-1'))
     apiMock.getExperiment.mockResolvedValue(experiment)
     apiMock.ensureConversation.mockResolvedValue({id:'conversation-1',experiment_id:'exp-1',title:'对话',messages:[]})
     apiMock.sendConversationMessage.mockImplementation(async(_id,message,requestId)=>{
@@ -632,6 +703,7 @@ describe('ExperimentWorkspace', () => {
     apiMock.sendConversationMessage.mockImplementationOnce(() => new Promise(() => {}))
     render(<ExperimentWorkspace experimentId="exp-1" />)
     const input = await screen.findByRole('textbox', { name: /message/i })
+    await waitFor(() => expect(screen.getByRole('button', { name: '选择技能' })).toBeEnabled())
     vi.useFakeTimers()
     fireEvent.change(input, { target: { value: '改成三频' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))

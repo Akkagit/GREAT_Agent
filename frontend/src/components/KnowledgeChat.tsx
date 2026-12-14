@@ -1,16 +1,34 @@
 import { useEffect, useRef, useState } from 'react'
-import { Alert, Button, Input, Select, Tag } from 'antd'
+import { Alert, Button, Dropdown, Input, Tag } from 'antd'
 import { ApiError } from '../api/client'
-import { knowledgeChatApi, uniqueCitationPages } from '../api/knowledgeChat'
+import { knowledgeChatApi, knowledgeConversationEventsUrl, uniqueCitationPages } from '../api/knowledgeChat'
 import type { KnowledgeBinding, KnowledgeCitation, KnowledgeConversation, KnowledgeFormulaTranscription, KnowledgeMessage, KnowledgeModelProfile, KnowledgeRetrievalSummary, KnowledgeSourceSelection } from '../api/knowledgeChat'
+import type { RenamedTitle } from '../api/types'
 import { publicRetrieval, retrievalLabel, terminalKnowledgeStages, watchKnowledgeProgress } from '../monitoring/knowledgeProgress'
 import { MarkdownContent } from './MarkdownContent'
+import { ModelStream } from './ModelStream'
+import { RenameTitleButton } from './RenameTitleButton'
+import { useTitleEdits } from './useTitleEdits'
+import { ZoteroReportSave } from './ZoteroReportSave'
+import { ZoteroResearchResults } from './ZoteroResearchResults'
+import { handleChatKeyDown } from './chatKeyboard'
 
 const stageLabels: Record<string, string> = { queued: '等待处理', started: '正在准备检索', retrieving: '正在检索文献', retrieval: '正在检索文献', generating: '模型正在生成回答', generation: '模型正在生成回答', completed: '已完成', failed: '生成失败', cancelled: '已停止', interrupted: '回答已中断', timed_out: '回答超时' }
 const messageOf = (error: unknown) => error instanceof Error ? error.message : '请求失败，请重试。'
+import { SkillSelector } from './SkillSelector'
+import { useSkillSelection } from './useSkillSelection'
+
+// Conversation details can carry an older summary; only a matching receipt owns this turn.
+function snapshotRetrieval(value: KnowledgeConversation, baseId: string, requestId?: string) {
+  const summary = publicRetrieval(value.retrieval_summary, baseId)
+  return requestId && summary?.request_id !== requestId ? undefined : summary
+}
+
 const draftStore = new Map<string, string>()
 function readDraft(key: string) { try { return sessionStorage.getItem(`knowledge-draft:${key}`) ?? draftStore.get(key) ?? '' } catch { return draftStore.get(key) ?? '' } }
 function writeDraft(key: string, value: string) { draftStore.set(key, value); try { sessionStorage.setItem(`knowledge-draft:${key}`, value) } catch { /* Draft stays in memory when storage is unavailable. */ } }
+function readDepth(key: string): 'quick' | 'deep' { try { return sessionStorage.getItem(`knowledge-depth:${key}`) === 'deep' ? 'deep' : 'quick' } catch { return 'quick' } }
+function writeDepth(key: string, value: 'quick' | 'deep') { try { sessionStorage.setItem(`knowledge-depth:${key}`, value) } catch { /* Optional preference storage. */ } }
 
 function validFormula(value: unknown, citation: KnowledgeCitation): value is KnowledgeFormulaTranscription {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -42,20 +60,35 @@ function messageFormulas(message: KnowledgeMessage) {
 }
 
 interface Props {
-  baseId: string; baseName?: string; chatId?: string; binding: Omit<KnowledgeBinding, 'binding_revision'>
+  baseId: string; baseName?: string; scopeLabel?: string; scopeLoading?: boolean; chatId?: string; binding: Omit<KnowledgeBinding, 'binding_revision'>
   profiles: KnowledgeModelProfile[]; onModelChange: (id: string) => void
   onRestoreBinding: (binding: KnowledgeBinding) => void; onCreated: (conversation: KnowledgeConversation) => void
   onSource: (source: KnowledgeSourceSelection | null) => void
+  newDraftId?: string; onUpdated?: (conversation: KnowledgeConversation) => void; onNew?: () => void
+  onTitleRenamed?: (result: RenamedTitle) => void
+  documentTitles?: ReadonlyMap<string, string>
 }
-export function KnowledgeChat({ baseId, baseName, chatId, binding, profiles, onModelChange, onRestoreBinding, onCreated, onSource }: Props) {
+export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chatId, binding, profiles, onModelChange, onRestoreBinding, onCreated, onSource, newDraftId = 'new', onUpdated, onNew, onTitleRenamed, documentTitles }: Props) {
+  const { titles, rememberTitle } = useTitleEdits()
   const [conversation, setConversation] = useState<KnowledgeConversation | null>(null)
-  const [draft, setDraft] = useState(() => readDraft(`${baseId}:${chatId ?? 'new'}`))
+  const skills = useSkillSelection('knowledge', chatId, baseId + ':' + newDraftId)
+  const [draft, setDraft] = useState(() => readDraft(`${baseId}:${chatId ?? newDraftId}`))
+  const [analysisDepth, setAnalysisDepth] = useState<'quick' | 'deep'>(() => readDepth(`${baseId}:${chatId ?? newDraftId}`))
   const [loading, setLoading] = useState(Boolean(chatId))
   const [busy, setBusy] = useState(false)
   const [pendingQuestion, setPendingQuestion] = useState<{ text: string; requestId: string; baseId: string; chatId?: string } | null>(null)
+  const [streamRequestId, setStreamRequestId] = useState<string>()
+  const [streamAttempt, setStreamAttempt] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  const [errorRequestId, setErrorRequestId] = useState<string>()
   const [stage, setStage] = useState('')
-  const [retrieval, setRetrieval] = useState<KnowledgeRetrievalSummary>()
+  const [retrieval, setRetrievalSummary] = useState<KnowledgeRetrievalSummary>()
+  function setRetrieval(summary: KnowledgeRetrievalSummary | undefined) {
+    // A legacy polling snapshot must not erase this turn's explicit tool action.
+    setRetrievalSummary(previous => summary && previous?.action === 'zotero_collections'
+      && previous.request_id && previous.request_id === summary.request_id
+      ? { ...summary, action: previous.action } : summary)
+  }
   const [mode, setMode] = useState<string | undefined>()
   const [testNotice, setTestNotice] = useState('')
   const [testing, setTesting] = useState(false)
@@ -64,43 +97,57 @@ export function KnowledgeChat({ baseId, baseName, chatId, binding, profiles, onM
   const scope = useRef<AbortController | null>(null)
   const turn = useRef<{ controller: AbortController; requestId: string; conversationId: string; message: string } | null>(null)
   const retry = useRef<{ message: string; requestId: string; binding: string } | null>(null)
-  const draftKey = useRef(`${baseId}:${chatId ?? 'new'}`)
+  const latestRequestId = useRef<string | undefined>(undefined)
+  const requestGeneration = useRef(0)
+  const draftKey = useRef(`${baseId}:${chatId ?? newDraftId}`)
+  const messageList = useRef<HTMLDivElement | null>(null)
+  const composer = useRef<HTMLFormElement | null>(null)
+  const onUpdatedRef = useRef(onUpdated)
   const profile = profiles.find(item => item.id === binding.model_profile_id)
-  const validScope = binding.scope_mode === 'all_enabled' || binding.document_ids.length > 0
 
+  useEffect(() => { onUpdatedRef.current = onUpdated }, [onUpdated])
   useEffect(() => {
-    const key = `${baseId}:${chatId ?? 'new'}`
+    const key = `${baseId}:${chatId ?? newDraftId}`
     // A newly created conversation becomes the routed conversation without interrupting its first turn.
-    if (chatId && current.current?.id === chatId && current.current.binding.base_id === baseId) {
+    if (chatId && current.current?.id === chatId && (current.current.binding.base_id ?? '') === baseId) {
       setPendingQuestion(value => value ? { ...value, chatId } : value)
-      if (draftKey.current !== key) { writeDraft(key, readDraft(draftKey.current)); writeDraft(draftKey.current, ''); draftKey.current = key }
+      if (draftKey.current !== key) { writeDraft(key, readDraft(draftKey.current)); writeDepth(key, readDepth(draftKey.current)); writeDraft(draftKey.current, ''); draftKey.current = key }
       const controller = new AbortController(); scope.current = controller
       return () => controller.abort()
     }
     identity.current = key
+    requestGeneration.current++
+    latestRequestId.current = undefined
     const controller = new AbortController(); scope.current = controller
     if (turn.current && !readDraft(draftKey.current)) writeDraft(draftKey.current, turn.current.message)
     turn.current?.controller.abort(); turn.current = null; retry.current = null
-    current.current = null; setConversation(null); setError(null); setBusy(false); setPendingQuestion(null); setMode(undefined); setStage(''); setRetrieval(undefined)
-    draftKey.current = key; setDraft(readDraft(key)); setLoading(Boolean(chatId))
+    current.current = null; setConversation(null); setError(null); setErrorRequestId(undefined); setBusy(false); setPendingQuestion(null); setMode(undefined); setStage(''); setRetrieval(undefined); setTesting(false); setTestNotice('')
+    setStreamRequestId(undefined)
+    setStreamAttempt(0)
+    draftKey.current = key; setDraft(readDraft(key)); setAnalysisDepth(readDepth(key)); setLoading(Boolean(chatId))
+    if (!chatId) composer.current?.querySelector('textarea')?.focus()
     if (chatId) knowledgeChatApi.get(chatId, controller.signal).then(value => {
       if (controller.signal.aborted) return
-      if (value.binding.base_id !== baseId) { setError('此对话不属于当前文献库，请从当前库的历史对话重新选择。'); setLoading(false); return }
-      current.current = value; setConversation(value); onRestoreBinding(value.binding)
-      setMode(value.retrieval_mode); setStage(value.stage ?? ''); setRetrieval(publicRetrieval(value.retrieval_summary, baseId)); setLoading(false)
+      if ((value.binding.base_id ?? '') !== baseId) { setError('此对话不属于当前文献库，请从当前库的历史对话重新选择。'); setLoading(false); return }
+      current.current = value; setConversation(value); onRestoreBinding(value.binding); onUpdatedRef.current?.(value)
+      latestRequestId.current = [...value.messages].reverse().find(message => message.request_id)?.request_id
+      const summary = snapshotRetrieval(value, baseId, latestRequestId.current)
+      setMode(summary?.mode ?? value.retrieval_mode); setStage(value.stage ?? ''); setRetrieval(summary); setLoading(false)
     }).catch(error => { if (!controller.signal.aborted) { setError(messageOf(error)); setLoading(false) } })
     return () => { controller.abort() }
-  }, [baseId, chatId, onRestoreBinding])
+  }, [baseId, chatId, newDraftId, onRestoreBinding])
   useEffect(() => () => { if (turn.current && !readDraft(draftKey.current)) writeDraft(draftKey.current, turn.current.message); scope.current?.abort(); turn.current?.controller.abort() }, [])
+  useEffect(() => { if (messageList.current) messageList.current.scrollTop = messageList.current.scrollHeight }, [conversation?.messages.length, pendingQuestion])
 
   const activeId = conversation?.active_run_id
   const conversationId = conversation?.id
   useEffect(() => {
     if (!conversationId || (!busy && !activeId)) return
     const controller = new AbortController(); let timer: number | undefined
-    const requestId = turn.current?.requestId
+    const requestId = turn.current?.requestId ?? latestRequestId.current
+    const generation = requestGeneration.current
     const close = watchKnowledgeProgress(conversationId, { baseId, requestId, runId: activeId ?? undefined, signal: controller.signal, onProgress: (nextStage, summary) => {
-      if (controller.signal.aborted) return
+      if (controller.signal.aborted || requestGeneration.current !== generation) return
       setStage(nextStage)
       if (summary) { setRetrieval(summary); if (summary.mode) setMode(summary.mode) }
       if (terminalKnowledgeStages.has(nextStage)) {
@@ -108,22 +155,26 @@ export function KnowledgeChat({ baseId, baseName, chatId, binding, profiles, onM
         if (!busy && current.current) { const value = { ...current.current, active_run_id: null, stage: nextStage }; current.current = value; setConversation(value) }
         const owner = identity.current, signal = scope.current?.signal
         void knowledgeChatApi.get(conversationId, signal).then(value => {
-          if (signal?.aborted || identity.current !== owner || (turn.current && turn.current.requestId !== requestId)) return
-          if (!busy) { current.current = { ...value, active_run_id: null }; setConversation(current.current) }
-          if (value.retrieval_summary) setRetrieval(publicRetrieval(value.retrieval_summary, baseId))
+          if (signal?.aborted || identity.current !== owner || requestGeneration.current !== generation) return
+          if (!requestId || value.messages.some(message => message.request_id === requestId)) {
+            current.current = { ...value, active_run_id: null }; setConversation(current.current); onUpdatedRef.current?.(current.current)
+          }
+          const summary = snapshotRetrieval(value, baseId, requestId)
+          if (summary) { setRetrieval(summary); if (summary.mode) setMode(summary.mode) }
         }).catch(() => {})
       }
     } })
     async function poll() {
       try {
         const value = await knowledgeChatApi.get(conversationId!, controller.signal)
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || requestGeneration.current !== generation) return
         if (activeId && value.active_run_id && value.active_run_id !== activeId) return
         // A pre-send historical snapshot must not overwrite this turn's events.
         if (requestId && !value.messages.some(item => item.request_id === requestId)) { timer = window.setTimeout(() => void poll(), 1500); return }
         setStage(value.stage ?? '')
-        if (value.retrieval_summary) setRetrieval(publicRetrieval(value.retrieval_summary, baseId))
-        if (!busy && !value.active_run_id) { current.current = value; setConversation(value); setMode(value.retrieval_mode); return }
+        const summary = snapshotRetrieval(value, baseId, requestId)
+        if (summary) { setRetrieval(summary); if (summary.mode) setMode(summary.mode) }
+        if (!busy && !value.active_run_id) { current.current = value; setConversation(value); onUpdatedRef.current?.(value); setMode(value.retrieval_mode); return }
       } catch { if (controller.signal.aborted) return }
       timer = window.setTimeout(() => void poll(), 1500)
     }
@@ -132,19 +183,31 @@ export function KnowledgeChat({ baseId, baseName, chatId, binding, profiles, onM
   }, [baseId, conversationId, activeId, busy])
 
   function edit(value: string) { setDraft(value); writeDraft(draftKey.current, value) }
+  // This explicit shortcut is answered by the server without a model request.
+  const directoryShortcut = draft.trim() === '查看已连接 Zotero 文献库的目录结构'
+  const canAnswer = !scopeLoading && !!profile && (profile.configured || directoryShortcut)
   function restoreQuestion(message: string) { if (!readDraft(draftKey.current)) edit(message) }
-  async function send() {
-    if (loading || busy || conversation?.active_run_id || !draft.trim() || !validScope || !profile?.configured) return
-    const controller = new AbortController(), owner = identity.current, message = draft.trim()
-    const bindingKey = JSON.stringify(binding)
+  async function send(messageOverride?: string) {
+    const message = messageOverride ?? draft.trim()
+    if (skills.busy || skills.error || loading || busy || conversation?.active_run_id || !message || !canAnswer) return
+    const controller = new AbortController(), owner = identity.current
+    const bindingKey = JSON.stringify({ ...binding, analysis_depth: analysisDepth, skill_ids: skills.ids })
     const requestId = retry.current?.message === message && retry.current.binding === bindingKey ? retry.current.requestId : crypto.randomUUID()
+    const generation = ++requestGeneration.current
+    latestRequestId.current = requestId
     retry.current = { message, requestId, binding: bindingKey }
     turn.current = { controller, requestId, conversationId: current.current?.id ?? '', message }
-    setBusy(true); setPendingQuestion({ text: message, requestId, baseId, chatId }); edit(''); setError(null); setStage('started'); setRetrieval(undefined)
+    setBusy(true); setPendingQuestion({ text: message, requestId, baseId, chatId }); if (!messageOverride) edit(''); setError(null); setErrorRequestId(undefined); setStage('started'); setRetrieval(undefined); setMode(undefined)
+    setStreamRequestId(requestId)
+    // An uncertain POST can reuse its idempotency key after the old subscriber closed.
+    setStreamAttempt(value => value + 1)
     let chat = current.current
+    let keepQuestion = false
     try {
       if (!chat) {
         chat = await knowledgeChatApi.create(binding, controller.signal)
+        if (controller.signal.aborted || identity.current !== owner) return
+        await skills.bindCreated(chat.id)
         if (controller.signal.aborted || identity.current !== owner) return
         current.current = chat; setConversation(chat); onCreated(chat)
       } else if (chat.binding.scope_mode !== binding.scope_mode || chat.binding.model_profile_id !== binding.model_profile_id || JSON.stringify([...chat.binding.document_ids].sort()) !== JSON.stringify([...binding.document_ids].sort())) {
@@ -153,26 +216,43 @@ export function KnowledgeChat({ baseId, baseName, chatId, binding, profiles, onM
         current.current = chat; setConversation(chat); onSource(null)
       }
       turn.current = { controller, requestId, conversationId: chat.id, message }
-      const result = await knowledgeChatApi.send(chat.id, message, requestId, controller.signal)
+      const result = await knowledgeChatApi.send(chat.id, message, requestId, controller.signal, analysisDepth, skills.ids)
       if (controller.signal.aborted || identity.current !== owner || result.conversation_id !== chat.id || result.request_id !== requestId) return
-      const updated = { ...chat, active_run_id: null, stage: result.status, retrieval_summary: result.retrieval_summary, messages: [...chat.messages.filter(item => item.request_id !== requestId && item.id !== result.user_message?.id && item.id !== result.assistant_message?.id), ...[result.user_message, result.assistant_message].filter(item => item != null)] }
+      const updated = { ...chat, title: result.conversation_title || chat.title, active_run_id: null, stage: result.status, retrieval_summary: result.retrieval_summary, messages: [...chat.messages.filter(item => item.request_id !== requestId && item.id !== result.user_message?.id && item.id !== result.assistant_message?.id), ...[result.user_message, result.assistant_message].filter(item => item != null)] }
+      onUpdatedRef.current?.(updated)
       current.current = updated; setConversation(updated); setStage(result.status); setMode(result.retrieval_mode ?? (typeof result.timings?.retrieval_mode === 'string' ? result.timings.retrieval_mode : undefined))
       if (result.retrieval_summary) setRetrieval(publicRetrieval(result.retrieval_summary, baseId))
       if (result.status === 'completed') { retry.current = null }
-      else { restoreQuestion(message); if (['failed', 'interrupted', 'cancelled', 'timed_out'].includes(result.status)) retry.current = null; setError(stageLabels[result.status] ?? '回答未完成，请检查状态后重试。') }
+      else { restoreQuestion(message); if (['failed', 'interrupted', 'cancelled', 'timed_out'].includes(result.status)) retry.current = null; setError(stageLabels[result.status] ?? '回答未完成，请检查状态后重试。'); setErrorRequestId(requestId) }
       if (!result.retrieval_summary) void knowledgeChatApi.get(chat.id, controller.signal).then(value => {
-        if (controller.signal.aborted || identity.current !== owner) return
-        if (value.retrieval_summary) setRetrieval(publicRetrieval(value.retrieval_summary, baseId))
+        if (controller.signal.aborted || identity.current !== owner || requestGeneration.current !== generation) return
+        const summary = snapshotRetrieval(value, baseId, requestId)
+        if (summary) { setRetrieval(summary); if (summary.mode) setMode(summary.mode) }
       }).catch(() => {})
     } catch (error) {
       if (!controller.signal.aborted && identity.current === owner) {
         // Only the server's matching terminal model error closes this request; a proxy 502 remains uncertain.
         if (error instanceof ApiError && error.status === 502 && error.code === 'model_proposal_error' && error.requestId === requestId) retry.current = null
-        restoreQuestion(message)
-        setError(messageOf(error))
+        let recovered = false
+        keepQuestion = true
+        try {
+          const value = chat ? await knowledgeChatApi.get(chat.id, controller.signal) : null
+          if (controller.signal.aborted || identity.current !== owner || requestGeneration.current !== generation) return
+          const messages = value?.messages.filter(item => item.request_id === requestId) ?? []
+          if (value && value.id === chat?.id && messages.length) {
+            current.current = value; setConversation(value); onUpdatedRef.current?.(value)
+            keepQuestion = !messages.some(item => item.role === 'user')
+            recovered = messages.some(item => item.role === 'assistant' && item.status === 'completed')
+            const summary = snapshotRetrieval(value, baseId, requestId)
+            if (summary) { setRetrieval(summary); if (summary.mode) setMode(summary.mode) }
+          }
+        } catch { /* Keep the local question and its error if recovery is unavailable. */ }
+        if (controller.signal.aborted || identity.current !== owner || requestGeneration.current !== generation) return
+        if (recovered) { retry.current = null; setStage('completed') }
+        else { restoreQuestion(message); setStage('failed'); setError(messageOf(error)); setErrorRequestId(requestId) }
       }
     }
-    finally { if (!controller.signal.aborted && identity.current === owner) { turn.current = null; setPendingQuestion(null); setBusy(false) } }
+    finally { if (!controller.signal.aborted && identity.current === owner && requestGeneration.current === generation) { turn.current = null; if (!keepQuestion) setPendingQuestion(null); setBusy(false) } }
   }
   async function cancel() {
     const owner = identity.current, signal = scope.current?.signal
@@ -197,30 +277,79 @@ export function KnowledgeChat({ baseId, baseName, chatId, binding, profiles, onM
     } catch (error) { if (!signal?.aborted && identity.current === owner) setTestNotice(messageOf(error)) }
     finally { if (!signal?.aborted && identity.current === owner) setTesting(false) }
   }
+  const modelRequestId = streamRequestId ?? [...(conversation?.messages ?? [])].reverse().find(message => message.role === 'user')?.request_id
+  // Older servers attach the directory action before updating the generic mode.
+  const retrievalMode = retrieval?.action === 'zotero_collections' ? 'zotero_tools' : retrieval?.mode ?? mode
+  const title = (conversation && (titles.get(conversation.id) ?? conversation.custom_title ?? conversation.title)) || '新对话'
+
+  function resultHeading(chat: KnowledgeConversation, message: KnowledgeMessage) {
+    const name = (message.can_rename !== false && (titles.get(message.id) ?? message.custom_title)) || '文献回答'
+    const canRename = chat.can_rename !== false && message.can_rename !== false && message.role === 'assistant' && message.status === 'completed'
+    return <div className="rename-title-row">
+      <h3>{name}{message.status !== 'completed' && <Tag>{stageLabels[message.status] ?? message.status}</Tag>}</h3>
+      {canRename && <RenameTitleButton label="文献成果" title={name}
+        onSave={async value => rememberTitle(await knowledgeChatApi.renameResult(chat.id, message.id, value))} />}
+    </div>
+  }
+
   return <section className="kw-chat" aria-label="文献对话">
-    <div className="kw-model-row"><label>回答模型<Select aria-label="回答模型" value={binding.model_profile_id} virtual={false} onChange={onModelChange} options={profiles.map(item => ({ value: item.id, label: `${item.name}（${item.location === 'cloud' ? '云端' : '本地'}${item.configured ? '' : ' · 未配置'}）` }))} /></label><Button size="small" loading={testing} disabled={!profile} onClick={() => void testModel()}>测试连接</Button></div>
-    {testNotice && <p role="status">{testNotice}</p>}
-    <div className="kw-binding"><Tag color="blue">{binding.scope_mode === 'selected' ? '仅所选文献' : '整个库中已启用文献'}</Tag><span>{binding.scope_mode === 'selected' ? `已选 ${binding.document_ids.length} 篇` : '按已启用范围检索'}{conversation ? ` · 绑定修订 ${conversation.binding.binding_revision}` : ''}</span></div>
-    <p className="kw-hint">范围与模型更改用于下一轮；历史回答保留当时的文献版本。</p>
-    {!profile?.configured && <Alert type="warning" title="请在服务器配置模型凭据，再刷新模型列表。页面不显示或保存 API Key。" />}
-    {!validScope && <p className="kw-warning">请勾选至少一篇可检索文献。</p>}
-    {error && <Alert type="error" title={error} role="alert" />}
-    <div className="kw-messages" aria-live="polite" aria-busy={loading || busy}>
+    <header className="kw-chat-header">
+      <div className="rename-title-row">
+        <h2>{title}{conversation?.visibility === 'private' && <Tag>仅自己可见</Tag>}</h2>
+        {conversation && conversation.can_rename !== false && <RenameTitleButton key={conversation.id} label="文献对话" title={title}
+          onSave={async value => {
+            const result = await knowledgeChatApi.renameConversation(conversation.id, value)
+            rememberTitle(result)
+            onTitleRenamed?.(result)
+          }} />}
+      </div>
+      {onNew && <Button size="small" onClick={onNew}>新建对话</Button>}
+    </header>
+    {testNotice && <p role="status" className="kw-test-notice">{testNotice}</p>}
+    {!profile?.configured && !directoryShortcut && !(retrievalMode === 'zotero_tools' && !draft.trim()) && <Alert type="warning" title="请在服务器配置模型凭据，再刷新模型列表。" />}
+    {error && !errorRequestId && <Alert type="error" title={error} role="alert" />}
+    <div className="kw-messages" ref={messageList} aria-live="polite" aria-busy={loading || busy}>
       {loading && <p role="status">正在恢复文献对话…</p>}
-      {!loading && !pendingQuestion && !conversation?.messages.length && <div className="kw-chat-empty"><h2>从文献证据开始提问</h2><p>选择可检索文献，提问后可点击引用核对原文、页码与解析质量。</p></div>}
-      {conversation?.messages.map(message => <article key={message.id} className={`kw-message kw-message-${message.role}`} aria-label={message.role === 'user' ? '你的问题' : '文献回答'}>{message.role !== 'user' && <h3>文献回答{message.status !== 'completed' && <Tag>{stageLabels[message.status] ?? message.status}</Tag>}</h3>}{message.blocks.map((block, index) => block.type === 'text' ? message.role === 'user' ? <p className="kw-literal" key={index}>{block.text}</p> : <MarkdownContent key={index} className={index === 0 && block.text.startsWith("核心结论：") ? "kw-core-conclusion" : undefined}>{block.text}</MarkdownContent> : <button className="kw-citation" key={index} onClick={() => onSource({ conversationId: conversation.id, messageId: message.id, citation: block })}><span>[{block.source_id}]</span><span>{block.title || block.filename}<small>{uniqueCitationPages(block.locations).map(location => `第 ${location.page_label || location.page_index + 1} 页`).join('、') || '文字来源'} · 查看原文证据</small></span></button>)}{messageFormulas(message).map(([key, { formula, citation, number }]) => <section key={key} className="kw-original-formula" aria-label={`原文公式 (${number})`}>
+      {conversation?.messages.map(message => <article key={message.id} className={`kw-message kw-message-${message.role}`} aria-label={message.role === 'user' ? '你的问题' : '文献回答'}>{message.role !== 'user' && resultHeading(conversation, message)}{message.blocks.map((block, index) => block.type === 'text' ? message.role === 'user' ? <p className="kw-literal" key={index}>{block.text}</p> : <MarkdownContent key={index} className={index === 0 && block.text.startsWith("核心结论：") ? "kw-core-conclusion" : undefined}>{block.text}</MarkdownContent> : <button className="kw-citation" key={index} onClick={() => onSource({ conversationId: conversation.id, messageId: message.id, citation: block })}><span>[{block.source_id}]</span><span>{(block.available === false ? undefined : documentTitles?.get(block.document_id)) ?? (block.title || block.filename)}<small>{uniqueCitationPages(block.locations).map(location => `第 ${location.page_label || location.page_index + 1} 页`).join('、') || '文字来源'} · 查看原文证据</small></span></button>)}{messageFormulas(message).map(([key, { formula, citation, number }]) => <section key={key} className="kw-original-formula" aria-label={`原文公式 (${number})`}>
         <p className={formula.status === 'locally_reviewed' ? 'kw-hint' : 'kw-warning'}>原文公式 ({number}) · {formula.status === 'locally_reviewed' ? '已本地核对' : formula.model === 'local_pdf_text_v1' ? '本地提取，需核对原页' : '机器转录，需核对原页'}</p>
         <MarkdownContent>{`$$\n${formula.latex}\n$$`}</MarkdownContent>
         <Button size="small" type="link" onClick={() => onSource({ conversationId: conversation.id, messageId: message.id, citation, pageIndex: formula.page_index })}>[{citation.source_id}] · 第 {formula.page_index + 1} 页 · 核对原文</Button>
-      </section>)}</article>)}
-      {pendingQuestion && pendingQuestion.baseId === baseId && pendingQuestion.chatId === chatId && !conversation?.messages.some(message => message.role === 'user' && message.request_id === pendingQuestion.requestId) && <article className="kw-message kw-message-user" aria-label="你的问题"><p className="kw-literal">{pendingQuestion.text}</p><small className="kw-hint">等待回答</small></article>}
+      </section>)}{message.role === 'assistant' && message.status === 'completed' && <ZoteroReportSave text={message.blocks.map(block => block.type === 'text' ? block.text : `[${block.source_id}] ${block.title || block.filename} · ${uniqueCitationPages(block.locations).map(p => `第 ${p.page_label || p.page_index + 1} 页`).join('、')}`).join('\n\n')} />}</article>)}
+      {pendingQuestion && pendingQuestion.baseId === baseId && pendingQuestion.chatId === chatId && !conversation?.messages.some(message => message.role === 'user' && message.request_id === pendingQuestion.requestId) && <article className="kw-message kw-message-user" aria-label="你的问题"><p className="kw-literal">{pendingQuestion.text}</p>{busy && <small className="kw-hint">等待回答</small>}</article>}
+      {error && errorRequestId && <Alert type="error" title={`本轮回答未完成：${error}`} role="alert" />}
+      {!['zotero_tools', 'zotero_research', 'skill_status'].includes(retrievalMode ?? '') && conversationId && (modelRequestId || activeId) && <ModelStream
+        key={`${conversationId}:${modelRequestId ?? activeId}:${streamAttempt}`}
+        url={knowledgeConversationEventsUrl(conversationId)}
+        requestId={modelRequestId}
+        runId={modelRequestId ? undefined : activeId ?? undefined}
+        active={busy || !!activeId}
+      />}
+    {retrievalMode === 'zotero_tools' && (busy || activeId) && <p role="status" className="kw-progress">正在读取 Zotero 目录结构…</p>}
+    {retrievalMode === 'zotero_research' && retrieval && <>
+      <p role="status" className={busy || activeId ? 'kw-progress' : 'kw-hint'}>{retrievalLabel(retrieval)}</p>
+      {!busy && !activeId && retrieval.available !== false && <>
+        {retrieval.zotero_research?.can_resume && <Button size="small" disabled={loading || skills.busy || !!skills.error || !canAnswer} onClick={() => void send('继续文献检索')}>继续文献检索</Button>}
+        {conversationId && retrieval.run_id && retrieval.zotero_research && <ZoteroResearchResults key={retrieval.run_id} conversationId={conversationId} runId={retrieval.run_id} />}
+      </>}
+    </>}
+    {!['skill_status', 'zotero_tools', 'zotero_research', 'general'].includes(retrievalMode ?? '') && (busy || conversation?.active_run_id || retrieval) && <p role="status" className={busy || conversation?.active_run_id ? 'kw-progress' : 'kw-hint kw-retrieval-summary'}>{retrieval ? `${retrieval.mode === 'full_document' ? '' : busy || conversation?.active_run_id ? stage === 'generating' ? '正在生成回答，已检索' : '正在检索' : '本轮检索'}${retrievalLabel(retrieval)}` : '正在处理请求…'}</p>}
+    {retrievalMode === 'lexical_degraded' && retrieval?.available !== false && !retrieval?.semantic_coverage &&
+      <p className="kw-warning">语义索引暂不可用，本轮使用关键词检索</p>}
     </div>
-    {(busy || conversation?.active_run_id || retrieval) && <p role="status" className={busy || conversation?.active_run_id ? 'kw-progress' : 'kw-hint kw-retrieval-summary'}>{retrieval ? `${busy || conversation?.active_run_id ? stage === 'generating' ? '正在生成回答，已检索' : '正在检索' : '本轮检索'}${retrievalLabel(retrieval)}` : `${stageLabels[stage] ?? '正在处理文献问题'}${baseName ? `「${baseName}」` : ''}…`}</p>}
-    {mode && <p className="kw-hint">{mode === 'hybrid' ? '本轮使用混合检索' : mode === 'dense' ? '本轮使用语义检索' : mode === 'lexical_degraded' ? '语义索引暂不可用，本轮使用关键词检索' : '本轮使用关键词检索（词法模式）'}</p>}
-    <form className="kw-composer" onSubmit={event => { event.preventDefault(); void send() }}>
-      <Input.TextArea aria-label="文献问题" placeholder="就选中的文献提问…" value={draft} maxLength={2000} autoSize={{ minRows: 3, maxRows: 7 }} onChange={event => edit(event.target.value)} />
-      <div><span className="kw-hint">{draft.length} / 2000</span>{busy || conversation?.active_run_id ? <Button danger onClick={() => void cancel()}>停止生成</Button> : <Button aria-label="发送" type="primary" htmlType="submit" disabled={loading || !validScope || !profile?.configured || !draft.trim()}>发送</Button>}</div>
+    {scopeLabel && <div className="kw-context" aria-label="当前检索范围">{baseName && scopeLabel !== '普通对话' && <span>{baseName} ／ </span>}<strong>{scopeLabel}</strong></div>}
+    <form className="kw-composer" ref={composer} onSubmit={event => { event.preventDefault(); void send() }}>
+      <Input.TextArea aria-label="文献问题" placeholder="直接提问，或查询 Zotero 文献库…" autoFocus={!chatId} value={draft} maxLength={2000} autoSize={{ minRows: 2, maxRows: 6 }} onChange={event => edit(event.target.value)} onKeyDown={event => handleChatKeyDown(event, edit)} />
+      <div className="kw-composer-actions">
+        <Button type="text" size="small" aria-label="Zotero 快捷查询" disabled={loading || busy || !!conversation?.active_run_id} onClick={() => edit('查看已连接 Zotero 文献库的目录结构')}>Zotero</Button>
+        <SkillSelector selection={skills} disabled={loading || busy || !!conversation?.active_run_id} />
+        <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [binding.model_profile_id], items: [...profiles.map(item => ({ key: item.id, label: `${item.name}${item.configured ? '' : '（未配置）'}`, disabled: !item.configured })), { type: 'divider' as const }, { key: '__test_connection', label: testing ? '正在测试连接…' : '测试连接', disabled: testing || !profile }], onClick: ({ key }) => { if (key === '__test_connection') void testModel(); else onModelChange(key) } }}>
+          <Button className="kw-model-button" type="text" size="small" aria-label="回答模型" disabled={busy || loading}><span>{profile?.name || '选择模型'}</span><span aria-hidden="true">⌄</span></Button>
+        </Dropdown>
+        <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [analysisDepth], items: [{ key: 'quick', label: '快速' }, { key: 'deep', label: '深入' }], onClick: ({ key }) => { const value = key as 'quick' | 'deep'; setAnalysisDepth(value); writeDepth(draftKey.current, value) } }}>
+          <Button className="kw-depth-button" type="text" size="small" aria-label="分析深度" disabled={busy || loading}>{analysisDepth === 'quick' ? '快速' : '深入'}<span aria-hidden="true">⌄</span></Button>
+        </Dropdown>
+        {busy || conversation?.active_run_id ? <Button className="kw-stop-button" danger aria-label="停止生成" onClick={() => void cancel()}><span aria-hidden="true">■</span></Button> : <Button className="kw-send-button" aria-label="发送" type="primary" htmlType="submit" disabled={skills.busy || !!skills.error || loading || !canAnswer || !draft.trim()}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5m-6 6 6-6 6 6" /></svg></Button>}
+      </div>
     </form>
-    <p className="kw-privacy">{profile?.location === 'cloud' ? '问题和所选证据会发送至云端模型；原件与索引保存在本机。' : '原件与索引保存在本机；回答使用所选的服务器模型配置。'}</p>
   </section>
 }

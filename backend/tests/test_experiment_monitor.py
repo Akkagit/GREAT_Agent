@@ -83,6 +83,27 @@ def test_cursor_scope_gaps_and_epoch_rotation(monitor_context):
         monitor.events(first, cursor)
 
 
+def test_rename_result_updates_task_and_monitor_without_revising_artifacts(api_context):
+    from great_agent.db.monitor_repository import MonitorRepository
+
+    client, _, sessions = api_context
+    experiment_id, task_id = seed(sessions, status='succeeded', attempt=True)
+    monitor = MonitorRepository(sessions)
+    before = monitor.snapshot(experiment_id)
+    attempt = before['tasks'][0]['attempts'][0]
+    url = f"/api/v1/tasks/{task_id}/attempts/{attempt['id']}/title"
+    with client:
+        invalid = client.patch(f"/api/v1/tasks/{uuid4()}/attempts/{attempt['id']}/title", json={'title': '另一个任务'})
+        assert invalid.status_code == 404
+        for _ in range(2):
+            assert client.patch(url, json={'title': '第一轮结果'}).json() == {'id': attempt['id'], 'custom_title': '第一轮结果'}
+        assert client.get(f'/api/v1/tasks/{task_id}').json()['attempts'][0]['custom_title'] == '第一轮结果'
+        after = monitor.snapshot(experiment_id)['tasks'][0]['attempts'][0]
+        assert after == {**attempt, 'custom_title': '第一轮结果'}
+        events = monitor.events(experiment_id, before['cursor'])
+        assert [event['type'] for event in events] == ['attempt.renamed']
+
+
 def test_snapshot_projects_historical_metadata_and_queued_retry(monitor_context):
     from great_agent.db.monitor_repository import append_monitor_event
 

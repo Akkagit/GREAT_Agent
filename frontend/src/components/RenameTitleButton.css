@@ -1,0 +1,46 @@
+.rename-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.rename-title-row > :is(h1, h2, h3) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.rename-title-field {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0;
+}
+
+.rename-title-original {
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid #e2eaf4;
+  border-radius: 6px;
+  background: #f5f8fc;
+  color: #425875;
+  overflow-wrap: anywhere;
+}
+.rename-title-original > div { display: flex; justify-content: space-between; gap: 8px; }
+.rename-title-original p { margin: 4px 0 0; }
+
+.file-display-title {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.file-display-title:hover { color: #2851be; }
+.file-display-title:focus-visible { outline: 2px solid #2d58c4; outline-offset: 2px; }
+.file-display-title:disabled { color: #728197; cursor: default; }

@@ -50,13 +50,44 @@ def engine(handler):
         thinking='enabled', max_tokens=8192, api_key='TEST-SECRET'), transport=httpx.MockTransport(handler))
 
 
+async def test_first_turn_summarizes_title_in_same_model_request():
+    sent = []
+
+    def response(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        assert 'conversation_title' in str(body['messages'])
+        assert '15' in str(body['messages'])
+        return httpx.Response(200, json=completion(json.dumps({
+            'answer': '可以从观测连续性检查收敛差异。', 'conversation_title': 'TF与DF收敛差异'})))
+
+    question = '我最近做了一批实验，请帮我解释TF和DF两种方案的收敛差异'
+    result = await engine(response).reply(question, context={'generate_title': True}, toolset=Tools())
+    assert result['conversation_title'] == 'TF与DF收敛差异'
+    assert result['conversation_title'] != question[:15]
+    assert len(sent) == result['metrics']['physical_model_requests'] == 1
+
+
+@pytest.mark.parametrize('title, expected', [
+    ('  “TF与DF收敛差异”  ', 'TF与DF收敛差异'),
+    ('超长主题' * 8, ('超长主题' * 8)[:15]),
+    ('收敛差异[C1]', '收敛差异'),
+    (None, ''), ({'title': '无效类型'}, ''), ('  \n  ', ''),
+])
+def test_optional_title_cannot_invalidate_answer(title, expected):
+    from great_agent.research.engine import ResearchEngine
+    result = ResearchEngine.validate({'answer': '回答仍然有效。', 'conversation_title': title}, [])
+    assert result['answer'] == '回答仍然有效。'
+    assert result['conversation_title'] == expected
+
+
 async def test_reads_cross_source_evidence_and_preserves_reasoning_configuration():
     sent, traced, returned = [], [], []
     tools = Tools()
 
     def response(request):
         body = json.loads(request.content); sent.append(body)
-        assert body['thinking'] == {'type': 'enabled'}
+        assert body['thinking'] == {'type': 'enabled', 'clear_thinking': True}
         assert body['max_tokens'] == 8192
         assert not body['stream']
         if len(sent) == 1:

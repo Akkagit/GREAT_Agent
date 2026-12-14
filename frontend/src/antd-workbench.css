@@ -42,6 +42,7 @@
 .run-notice.ant-alert{max-width:1380px;margin:12px auto 0}
 .artifact-selectors label{min-width:180px;max-width:100%;flex:1}
 .artifact-selectors .ant-select,.artifact-file-label .ant-select{width:100%;min-width:0}
+.artifact-selectors > .ant-btn{align-self:end}
 .artifact-file-label .ant-select-selection-item{overflow:hidden;text-overflow:ellipsis}
 .error-banner.ant-alert{max-width:none}
 .review-page>.ant-alert{margin-bottom:16px}

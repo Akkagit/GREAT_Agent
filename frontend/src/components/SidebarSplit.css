@@ -1,0 +1,41 @@
+.sidebar-split {
+  display: grid;
+  flex: 1 1 0;
+  min-height: 0;
+}
+.sidebar-split-panel {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.sidebar-split-divider {
+  position: relative;
+  display: grid;
+  place-items: center;
+  border-block: 1px solid #d9e5f6;
+  background: #eff4fd;
+  cursor: row-resize;
+  touch-action: none;
+  user-select: none;
+}
+.sidebar-split-divider:focus-visible { outline: 2px solid #2d58c4; outline-offset: -2px; }
+.sidebar-split-divider::before {
+  position: absolute;
+  inset: 7px 0 auto;
+  height: 1px;
+  background: #c4d4ef;
+  content: '';
+}
+.sidebar-split-grip {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 16px;
+  border: 1px solid #a6bce9;
+  border-radius: 5px;
+  background: #e3ecff;
+  color: #3c5b91;
+  font-size: 10px;
+  letter-spacing: 2px;
+}

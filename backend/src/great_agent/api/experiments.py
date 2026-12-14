@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt
 from great_agent.adapters.pppflt_preflight import PreflightItem
 from great_agent.api.dependencies import AppServices, get_services
 from great_agent.api.proposal_models import ProposalResponse
+from great_agent.api.title_models import RenamedTitle, RenameTitleRequest
 from great_agent.domain.dates import expand_dates
 from great_agent.domain.plans import ExperimentSpec
 from great_agent.errors import ExecutionReviewError, RevisionConflictError
@@ -26,6 +27,7 @@ class ExperimentResponse(BaseModel):
 
 class ExperimentDetailResponse(ExperimentResponse):
     spec: ExperimentSpec
+    custom_title: str | None = None
 
 
 class ProposalRequest(BaseModel):
@@ -97,7 +99,7 @@ def list_experiments(limit: int = Query(20, ge=1, le=100), services: AppServices
     return services.plan_service.list_experiments(limit)
 
 
-@router.get("/{experiment_id}", response_model=ExperimentDetailResponse)
+@router.get("/{experiment_id}", response_model=ExperimentDetailResponse, response_model_exclude_none=True)
 def get_experiment(
     experiment_id: UUID, services: AppServices = Depends(get_services)
 ) -> ExperimentDetailResponse:
@@ -109,7 +111,13 @@ def get_experiment(
         current_revision=revision.number,
         current_revision_id=revision.id,
         spec=revision.spec,
+        custom_title=experiment.custom_title,
     )
+
+
+@router.patch("/{experiment_id}/title", response_model=RenamedTitle)
+def rename_experiment(experiment_id: UUID, body: RenameTitleRequest, services: AppServices = Depends(get_services)):
+    return services.plan_service.rename_experiment(experiment_id, title=body.title)
 
 
 @router.post("/{experiment_id}/proposals", response_model=ProposalResponse)

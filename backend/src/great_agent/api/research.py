@@ -1,4 +1,4 @@
-"""Read-only research workspace: durable acceptance, observation and explicit stop."""
+"""Research workspace: durable acceptance, observation and report metadata."""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from great_agent.api.dependencies import get_services
+from great_agent.api.title_models import RenamedTitle, RenameTitleRequest
 from great_agent.research.errors import ResearchError
 
 router = APIRouter(prefix='/api/v1/research', tags=['research'])
@@ -73,6 +74,7 @@ class Followup(Input):
 
 
 class Turn(Input):
+    skill_ids: list[str] | None = Field(default=None, max_length=5)
     request_id: str = Field(min_length=1, max_length=128)
     expected_version: int = Field(ge=1, strict=True)
     message: str = Field(min_length=1, max_length=8000)
@@ -137,6 +139,11 @@ async def detail(session_id: UUID, s=Depends(service)):
     return await call(s.get_session, str(session_id))
 
 
+@router.patch('/sessions/{session_id}/title', response_model=RenamedTitle)
+async def rename_session(session_id: UUID, body: RenameTitleRequest, s=Depends(service)):
+    return await call(s.repository.rename_session, str(session_id), title=body.title)
+
+
 @router.patch('/sessions/{session_id}/materials')
 async def materials(session_id: UUID, body: MaterialUpdate, s=Depends(service)):
     return await call(s.update_materials, str(session_id), **body.model_dump(mode='json', exclude_none=True))
@@ -174,6 +181,13 @@ async def evidence(run_id: UUID, alias: str, s=Depends(service)):
     return await call(s.evidence, str(run_id), alias)
 
 
+@router.patch('/runs/{run_id}/evidence/{alias}/title')
+async def rename_evidence_file(run_id: UUID, alias: str, body: RenameTitleRequest, s=Depends(service)):
+    if len(alias) > 32:
+        raise ResearchError('invalid_evidence', '证据编号无效。', 422)
+    return await call(s.rename_evidence_file, str(run_id), alias, body.title)
+
+
 @router.get('/sessions/{session_id}/items')
 async def items(session_id: UUID, s=Depends(service)):
     return {'items': (await call(s.get_session, str(session_id)))['items']}
@@ -187,6 +201,11 @@ async def save_report(session_id: UUID, body: Report, s=Depends(service)):
 @router.get('/sessions/{session_id}/reports')
 async def reports(session_id: UUID, s=Depends(service)):
     return {'items': await call(s.reports, str(session_id))}
+
+
+@router.patch('/sessions/{session_id}/reports/{report_id}/title', response_model=RenamedTitle)
+async def rename_report(session_id: UUID, report_id: UUID, body: RenameTitleRequest, s=Depends(service)):
+    return await call(s.repository.rename_report, str(session_id), str(report_id), title=body.title)
 
 
 @router.get('/sessions/{session_id}/events')
@@ -203,7 +222,7 @@ async def events(session_id: UUID, request: Request, last_event_id: str | None =
     async def stream():
         nonlocal after
         while not await request.is_disconnected():
-            rows = await call(s.repository.list_events, str(session_id), after=after)
+            rows = await call(s.stream_events, str(session_id), after=after)
             for row in rows:
                 after = row['id']
                 yield f'id: {after}\nevent: {row["type"]}\ndata: {json.dumps(row, ensure_ascii=False)}\n\n'
@@ -211,6 +230,7 @@ async def events(session_id: UUID, request: Request, last_event_id: str | None =
                 return
             if not rows:
                 yield ': keepalive\n\n'
-            await asyncio.sleep(.5)
+            if len(rows) < 100:
+                await asyncio.sleep(.5)
     return StreamingResponse(stream(), media_type='text/event-stream',
                              headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})

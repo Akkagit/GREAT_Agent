@@ -55,6 +55,110 @@ async def test_durable_default_text_and_replay(context):
     assert len(restored.get_conversation(conversation['id'])['messages']) == 2
     assert [e['kind'] for e in restored.repository.events(conversation['id'])] == ['started','completed']
 
+
+def test_new_conversations_are_independent_and_filtered_by_experiment(context, valid_spec):
+    service, plans, _, _ = context
+    first = service.ensure_conversation()
+    second = service.ensure_conversation(new_conversation=True)
+    experiment = plans.create_experiment(valid_spec)
+    bound = service.ensure_conversation(experiment.id, new_conversation=True)
+    assert first['id'] != second['id'] and second['title'] == '新对话'
+    assert service.ensure_conversation()['id'] == second['id']
+    assert service.ensure_conversation(experiment.id)['id'] == bound['id']
+    assert service.list_conversations()[0]['id'] == second['id']
+    assert {row['id'] for row in service.list_conversations()} == {first['id'], second['id']}
+    assert [row['id'] for row in service.list_conversations(experiment.id)] == [bound['id']]
+    assert service.get_conversation(bound['id'])['experiment_id'] == str(experiment.id)
+
+
+def test_new_conversation_defaults_to_quick_and_legacy_settings_keep_deep(context):
+    from great_agent.db.conversation_models import ConversationModel
+    service, _, _, sessions = context
+    chat = service.ensure_conversation()
+    assert chat['settings']['analysis_depth'] == 'quick'
+    with sessions.begin() as session:
+        session.get(ConversationModel, chat['id']).state_json = '{}'
+    assert service.ensure_conversation()['settings']['analysis_depth'] == 'deep'
+    assert service.ensure_conversation(new_conversation=True)['settings']['analysis_depth'] == 'quick'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['create_experiment', 'propose_plan_change'])
+async def test_first_tool_turn_saves_title_without_extra_model_calls(context, valid_spec, operation):
+    import json
+    from sqlalchemy import func, select
+    from great_agent.db.models import DailyTaskModel
+    from model_stream_fixtures import streaming_response
+    from test_conversation_agent import engine, completion, call
+    service, plans, _, sessions = context
+    experiment = plans.create_experiment(valid_spec) if operation == 'propose_plan_change' else None
+    chat = service.ensure_conversation(experiment.id if experiment else None, new_conversation=True)
+    candidate = valid_spec.model_dump(mode='json')
+    if experiment:
+        candidate['stations'] = ['ABCD']
+    title = 'PPP实验测站选择和收敛差异分析'
+    requests = []
+    offered_tools = []
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        names = {tool['function']['name'] for tool in body['tools']}
+        offered_tools.append(names)
+        if len(requests) == 1:
+            arguments = {'candidate': candidate, **({'explanation': '调整测站'} if experiment else {})}
+            return streaming_response(completion(calls=[call(operation, arguments)]))
+        return streaming_response(completion(json.dumps({'answer': '请核对实验配置。', 'conversation_title': title}, ensure_ascii=False)))
+    service.engine = engine(respond)
+    response = await service.send_message(chat['id'], '请帮我配置PPP实验测站', uuid4())
+    assert len(requests) == 2
+    assert all(operation in names for names in offered_tools)
+    assert all(('create_experiment' not in names) if experiment else ('propose_plan_change' not in names) for names in offered_tools)
+    assert response['conversation_title'] == title[:15]
+    assert service.get_conversation(chat['id'])['title'] == title[:15]
+    assert response['assistant_message']['blocks'][0] == {'type': 'text', 'text': '请核对实验配置。'}
+    assert response['assistant_message']['blocks'][1]['type'] == ('proposal' if experiment else 'experiment_created')
+    assert response['timings']['model_requests'] == 2
+    assert response['timings']['analysis_depth'] == 'quick'
+    assert len(plans.list_experiments()) == 1
+    if experiment:
+        assert plans.get_current_revision(experiment.id).number == 1
+        assert plans.list_proposals(experiment.id)[0].status == 'pending'
+    with sessions() as session:
+        assert session.scalar(select(func.count()).select_from(DailyTaskModel)) == 0
+
+
+@pytest.mark.asyncio
+async def test_first_execution_confirmation_gets_title_without_calling_model(context):
+    service, plans, fake, _ = context
+    chat = service.ensure_conversation(new_conversation=True)
+    response = await service.send_message(chat['id'], '确认并开始解算', uuid4())
+    assert response['conversation_title'] == '实验执行确认'
+    assert fake.calls == 0
+    assert plans.list_experiments() == []
+    assert all(block['type'] == 'text' for block in response['assistant_message']['blocks'])
+
+
+@pytest.mark.asyncio
+async def test_depth_title_and_replay_identity(context):
+    service, _, fake, _ = context
+    captured = []
+    async def answer(message, **kwargs):
+        captured.append(kwargs)
+        return SimpleNamespace(text='解释正文', proposal=None, state={}, metrics={}, conversation_title='PPP收敛差异分析')
+    fake.reply = answer
+    chat = service.ensure_conversation(new_conversation=True)
+    key = uuid4()
+    turn = await service.send_message(chat['id'], '请帮我解释PPP收敛差异', key, model_profile_id='default', analysis_depth='quick')
+    assert captured[0]['generate_title'] is True and captured[0]['analysis_depth'] == 'quick'
+    assert turn['conversation_title'] == 'PPP收敛差异分析'
+    assert service.get_conversation(chat['id'])['settings'] == {'model_profile_id':'default', 'analysis_depth':'quick'}
+    assert await service.send_message(chat['id'], '请帮我解释PPP收敛差异', key, model_profile_id='default', analysis_depth='quick') == turn
+    with pytest.raises(ConversationConflict):
+        await service.send_message(chat['id'], '请帮我解释PPP收敛差异', key, model_profile_id='default', analysis_depth='deep')
+    await service.send_message(chat['id'], '继续解释', uuid4(), analysis_depth='deep')
+    assert captured[-1]['generate_title'] is False
+    assert service.get_conversation(chat['id'])['title'] == 'PPP收敛差异分析'
+
 @pytest.mark.asyncio
 async def test_no_change_preserves_pending_and_frozen_chat(context, valid_spec):
     service, plans, fake, sessions = context
@@ -197,11 +301,41 @@ def test_conversation_api_contract(api_context):
         body={'message':'问题','client_request_id':request}
         result=client.post(f'/api/v1/conversations/{cid}/messages',json=body)
         assert result.status_code==200
-        assert set(result.json())=={'conversation_id','run_id','request_id','status','user_message','assistant_message','timings'}
+        assert set(result.json())=={'conversation_id','run_id','request_id','status','user_message','assistant_message','timings','conversation_title'}
         assert client.post(f'/api/v1/conversations/{cid}/messages',json=body).json()==result.json()
         body['message']='更改'
         assert client.post(f'/api/v1/conversations/{cid}/messages',json=body).status_code==409
         assert len(client.get(f'/api/v1/conversations/{cid}').json()['messages'])==2
+
+
+def test_rename_workbench_titles_preserves_plan_and_survives_first_turn(api_context, valid_spec, monkeypatch):
+    client, services, sessions = api_context
+    fake = FakeEngine()
+
+    async def reply(*_args, **_kwargs):
+        return SimpleNamespace(text='解释', proposal=None, state={}, metrics={}, conversation_title='自动标题')
+
+    monkeypatch.setattr(fake, 'reply', reply)
+    services.conversation_service = ConversationService(sessions, plan_service=services.plan_service, engine=fake)
+    with client:
+        created = client.post('/api/v1/experiments', json=valid_spec.model_dump(mode='json')).json()
+        experiment = f"/api/v1/experiments/{created['id']}"
+        original = client.get(experiment).json()
+        assert client.patch(experiment + '/title', json={'title': '  固定解实验  '}).json()['custom_title'] == '固定解实验'
+        assert client.get(experiment).json() == {**original, 'custom_title': '固定解实验'}
+        assert client.get('/api/v1/experiments').json()[0]['custom_title'] == '固定解实验'
+
+        for experiment_id in (None, created['id']):
+            chat = client.post('/api/v1/conversations', json={'experiment_id': experiment_id}).json()
+            url = f"/api/v1/conversations/{chat['id']}"
+            assert client.patch(url + '/title', json={'title': ' \t '}).status_code == 422
+            assert client.patch(url + '/title', json={'title': '新对话'}).json()['custom_title'] == '新对话'
+            turn = client.post(url + '/messages', json={'message': '问题', 'client_request_id': str(uuid4())})
+            assert turn.status_code == 200 and turn.json()['conversation_title'] == '自动标题'
+            detail = client.get(url).json()
+            assert detail['title'] == '自动标题' and detail['custom_title'] == '新对话'
+            params = {'experiment_id': experiment_id} if experiment_id else {}
+            assert client.get('/api/v1/conversations', params=params).json()[0]['custom_title'] == '新对话'
 
 @pytest.mark.asyncio
 async def test_http_disconnect_interrupts_and_cleans_up(context):

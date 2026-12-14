@@ -10,6 +10,7 @@ from great_agent.config import ModelSettings
 from great_agent.research.engine import (
     MODES, SYSTEM, ResearchEngine, _ResearchTransport, _estimated_tokens,
 )
+from great_agent.research.errors import ResearchContextBudgetError
 from great_agent.research.tools import ResearchToolset
 from great_agent.runtime.conversation_agent import _Budget
 
@@ -28,7 +29,7 @@ def native_definitions():
     return object.__new__(ResearchToolset).definitions()
 
 
-def boundary(*, input_limit=12000, request_limit=4, already_sent=0):
+def boundary(*, input_limit=12000, request_limit=4, already_sent=0, skill_prompt=''):
     sent, intents, responses = [], [], []
 
     def upstream(request):
@@ -46,7 +47,7 @@ def boundary(*, input_limit=12000, request_limit=4, already_sent=0):
     budget.requests = already_sent
     limits = {**MODES['quick'], 'input_tokens': input_limit}
     transport = _ResearchTransport(httpx.MockTransport(upstream), budget, limits,
-                                   set(), before, after)
+                                   set(), before, after, skill_prompt=skill_prompt)
     return transport, budget, sent, intents, responses
 
 
@@ -84,7 +85,7 @@ async def test_exact_request_budget_is_allowed_and_one_token_over_has_no_side_ef
     assert responses[0][2]['prompt_tokens'] == 71  # measured usage stays separate
 
     rejected, budget, sent, intents, responses = boundary(input_limit=estimate - 1)
-    with pytest.raises(ModelProviderError, match='context budget'):
+    with pytest.raises(ResearchContextBudgetError):
         await send(rejected, payload)
     assert budget.requests == 0
     assert not sent and not intents and not responses
@@ -98,7 +99,7 @@ async def test_final_request_instruction_is_counted_before_intent_and_external_s
 
     rejected, budget, sent, intents, _ = boundary(
         input_limit=ordinary_estimate, request_limit=2, already_sent=1)
-    with pytest.raises(ModelProviderError, match='context budget'):
+    with pytest.raises(ResearchContextBudgetError):
         await send(rejected, payload)
     assert budget.requests == 1 and not sent and not intents
 

@@ -1,12 +1,12 @@
-import type { AnalysisJob, ConversationDetail, ConversationTurn, CreatedExperiment, ExecutionPreview, ExperimentSpec, ExperimentSummary, ExperimentView, Proposal, ResultFile, Revision, TaskDetail, TaskEvent, TaskSummary, ValidationResult } from './types'
+import type { AnalysisJob, ArchivedXml, ConversationDetail, ConversationModel, ConversationSettings, ConversationSummary, ConversationTurn, CreatedExperiment, ExecutionPreview, ExperimentSpec, ExperimentSummary, ExperimentView, Proposal, RenamedTitle, ResultFile, Revision, TaskDetail, TaskEvent, TaskSummary, ValidationResult } from './types'
 import { getMonitorSnapshot, openMonitorStream } from './monitor'
 
 export const browserConfig = Object.freeze({
   apiBaseUrl: import.meta.env.VITE_API_BASE_URL ?? '/api/v1',
 })
 
-export type ModelProposalErrorCategory = 'schema' | 'invalid_json' | 'timeout' | 'provider'
-const proposalErrorCategories:readonly string[]=['schema','invalid_json','timeout','provider']
+export type ModelProposalErrorCategory = 'schema' | 'invalid_json' | 'timeout' | 'provider' | 'context_budget' | 'answer_validation' | 'output_truncated'
+const proposalErrorCategories:readonly string[]=['schema','invalid_json','timeout','provider','context_budget','answer_validation','output_truncated']
 
 export class ApiError extends Error {
   readonly code: string
@@ -46,14 +46,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  ensureConversation: (experimentId:string|null) => request<ConversationDetail>('/conversations', {method:'POST',body:JSON.stringify({experiment_id:experimentId})}),
+  ensureConversation: (experimentId:string|null,newConversation=false) => request<ConversationDetail>('/conversations', {method:'POST',body:JSON.stringify({experiment_id:experimentId,...(newConversation?{new_conversation:true}:{})})}),
+  listConversations: (experimentId:string|null) => request<ConversationSummary[]>(`/conversations${experimentId?`?experiment_id=${encodeURIComponent(experimentId)}`:''}`),
+  conversationModels: () => request<{items:ConversationModel[]}>('/conversations/model-profiles'),
   getConversation: (id:string) => request<ConversationDetail>(`/conversations/${id}`),
-  sendConversationMessage: (id:string,message:string,clientRequestId:string,signal?:AbortSignal,executionPreviewId?:string) => request<ConversationTurn>(`/conversations/${id}/messages`,{method:'POST',body:JSON.stringify({message,client_request_id:clientRequestId,...(executionPreviewId!==undefined?{execution_preview_id:executionPreviewId}:{})}),signal}),
+  renameConversation: (id: string, title: string) => request<RenamedTitle>(`/conversations/${encodeURIComponent(id)}/title`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  sendConversationMessage: (id:string,message:string,clientRequestId:string,signal?:AbortSignal,executionPreviewId?:string,settings?:ConversationSettings & { skill_ids?: string[] }) => request<ConversationTurn>(`/conversations/${id}/messages`,{method:'POST',body:JSON.stringify({message,client_request_id:clientRequestId,...settings,...(executionPreviewId!==undefined?{execution_preview_id:executionPreviewId}:{})}),signal}),
   listExperiments: () => request<ExperimentSummary[]>('/experiments'),
   createExperiment: (spec: ExperimentSpec) => request<CreatedExperiment>('/experiments', {
     method: 'POST', body: JSON.stringify(spec),
   }),
   getExperiment: (id: string) => request<ExperimentView>(`/experiments/${id}`),
+  renameExperiment: (id: string, title: string) => request<RenamedTitle>(`/experiments/${encodeURIComponent(id)}/title`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   proposeChat: (id: string, message: string, signal?: AbortSignal) => request<Proposal>('/chat/proposals', {
     method: 'POST', body: JSON.stringify({ experiment_id: id, message }), signal,
   }),
@@ -80,11 +84,18 @@ export const api = {
   recheckTaskRecovery: (id: string, input: { expected_attempt_id: string; request_id: string }) => request<unknown>(`/tasks/${id}/recovery/recheck`, { method: 'POST', body: JSON.stringify(input) }),
   stopTaskRecovery: (id: string, input: { expected_attempt_id: string; request_id: string }) => request<unknown>(`/tasks/${id}/recovery/stop`, { method: 'POST', body: JSON.stringify(input) }),
   getTask: (id: string) => request<TaskDetail>(`/tasks/${id}`),
+  renameAttempt: (taskId: string, attemptId: string, title: string) => request<RenamedTitle>(`/tasks/${encodeURIComponent(taskId)}/attempts/${encodeURIComponent(attemptId)}/title`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   listAnalysisJobs: (taskId: string) => request<{ items: AnalysisJob[] }>(`/tasks/${encodeURIComponent(taskId)}/analysis-jobs`).then(response => response.items),
   retryAnalysisJob: (taskId: string, jobId: string) => request<AnalysisJob>(`/tasks/${encodeURIComponent(taskId)}/analysis-jobs/${encodeURIComponent(jobId)}/retry`, { method: 'POST' }),
   getTaskLog: (taskId: string, attemptId: string) => request<{ content: string }>(`/tasks/${taskId}/attempts/${attemptId}/log`).then((item) => item.content),
   getTaskResults: (taskId: string, attemptId: string) => request<ResultFile[]>(`/tasks/${taskId}/attempts/${attemptId}/results`),
-  getTaskXml: (taskId: string, attemptId: string) => request<{ xml_path: string; xml_content: string }>(`/tasks/${taskId}/attempts/${attemptId}/xml`),
+  getTaskXml: (taskId: string, attemptId: string) => request<ArchivedXml>(`/tasks/${taskId}/attempts/${attemptId}/xml`),
+  renameResultFile: (taskId: string, attemptId: string, fileId: string, title: string) => request<RenamedTitle>(
+    `/tasks/${encodeURIComponent(taskId)}/attempts/${encodeURIComponent(attemptId)}/results/${encodeURIComponent(fileId)}/title`, { method: 'PATCH', body: JSON.stringify({ title }) },
+  ),
+  renameArchivedXml: (taskId: string, attemptId: string, title: string) => request<RenamedTitle>(
+    `/tasks/${encodeURIComponent(taskId)}/attempts/${encodeURIComponent(attemptId)}/xml/title`, { method: 'PATCH', body: JSON.stringify({ title }) },
+  ),
   retryTask: (id: string) => request<{ status: string }>(`/tasks/${id}/retry`, { method: 'POST' }),
   stopExperiment: (id: string) => request<{ status: string }>(`/experiments/${id}/stop`, { method: 'POST' }),
   openTaskEvents(

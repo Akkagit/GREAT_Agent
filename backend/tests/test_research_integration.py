@@ -11,6 +11,7 @@ from great_agent.research.repository import ResearchRepository
 from great_agent.research.service import ResearchService
 from great_agent.research.worker import ResearchWorker
 from test_research_engine import completion, tool_call
+from model_stream_fixtures import streaming_response
 from test_research_materials import material_context, add_artifact, add_literature, experiment_selection
 
 
@@ -50,11 +51,11 @@ async def test_five_turns_cross_sources_reload_evidence_and_retain_counterexampl
                 assert hypothesis_id in str(payload['messages'])
                 calls = [tool_call('load_prior_evidence', {'evidence_id': evidence_id}, 'reload-' + str(index))
                          for index, evidence_id in enumerate(prior_ids)]
-            return httpx.Response(200, json=completion(calls=calls))
+            return streaming_response(completion(calls=calls))
         text = str(payload['messages'])
         assert 'reset_window' in text and 'Historical reset equation' in text
         assert 'rev-old' in text and 'df_float_final_epoch' in text
-        return httpx.Response(200, json=completion(json.dumps({
+        return streaming_response(completion(json.dumps({
             'answer': '实验[E1]、数值产物[E2]、静态代码[C1]与文献前提[L1]需共同核查；目前属于待验证解释。',
             'source_ids': ['E1', 'E2', 'C1', 'L1'], 'answer_status': 'partial',
             'hypotheses': [{'id': hypothesis_id, 'text': '缺测与重置策略可能影响连续收敛窗口',

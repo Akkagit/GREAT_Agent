@@ -1,7 +1,8 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from great_agent.frontend_delivery import FrontendStaticFiles
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+import asyncio
 import mimetypes
 
 from great_agent.api.dependencies import AppServices
@@ -43,11 +44,32 @@ def create_app(
         knowledge = getattr(services, 'knowledge_service', None) if services else None
         knowledge_chat = getattr(services, 'knowledge_chat_service', None) if services else None
         knowledge_translation = getattr(services, 'knowledge_translation_service', None) if services else None
+        cleanup = None
+        imports = None
         try:
             if knowledge is not None:
                 await knowledge.start()
+            start_indexing = getattr(knowledge_chat, 'start_indexing', None)
+            if start_indexing is not None:
+                start_indexing()
+            if services is not None:
+                from great_agent.api.connectors import cleanup_loop
+                cleanup = asyncio.create_task(cleanup_loop(settings.database_path))
+            if knowledge is not None:
+                from great_agent.connectors.operations import SourceImportRunner
+                from great_agent.api.knowledge import parser_registry
+                runner = SourceImportRunner(app.state.connector_repository, knowledge, parser_registry(knowledge, services))
+                imports = asyncio.create_task(runner.run())
             yield
         finally:
+            if imports is not None:
+                imports.cancel()
+                with suppress(asyncio.CancelledError):
+                    await imports
+            if cleanup is not None:
+                cleanup.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup
             try:
                 if knowledge_translation is not None:
                     await knowledge_translation.close()
@@ -61,6 +83,17 @@ def create_app(
     app.state.settings = settings
     from great_agent.monitoring.usage import UsageStore, UsageMiddleware
     app.state.usage_store = UsageStore(settings.database_path)
+    from great_agent.tools.store import ToolStore
+    app.state.tool_store = ToolStore(settings.database_path)
+    from great_agent.api.connectors import repository as connector_repository
+    connector_repository(Request({'type': 'http', 'app': app}))
+    from great_agent.knowledge.access import initialize as initialize_access, AccessMiddleware
+    initialize_access(settings.database_path)
+    from great_agent.knowledge.creation import initialize as initialize_creation
+    initialize_creation(settings.database_path)
+    app.add_middleware(AccessMiddleware,settings=settings)
+    if services is not None and getattr(services,'knowledge_chat_service',None) is not None:
+        services.knowledge_chat_service.tool_store = app.state.tool_store
     app.add_middleware(UsageMiddleware, store=app.state.usage_store)
     if settings.web_auth_enabled:
         from great_agent.web_auth import install_web_auth
@@ -98,6 +131,54 @@ def create_app(
         app.include_router(research_router)
         from great_agent.api.skills import router as skills_router
         app.include_router(skills_router)
+        from great_agent.api.tool_services import router as tool_services_router
+        app.include_router(tool_services_router)
+        from great_agent.api.tool_mcp import router as tool_mcp_router
+        from great_agent.api.tool_sync import router as tool_sync_router
+        app.include_router(tool_mcp_router)
+        app.include_router(tool_sync_router)
+        from great_agent.api.tool_bridge import router as tool_bridge_router
+        app.include_router(tool_bridge_router)
+        from great_agent.api.connectors import router as connectors_router, jobs_router
+        from great_agent.api.service_instances import router as service_instances_router
+        from great_agent.api.sources import router as sources_router, imports_router
+        from great_agent.api.connector_distribution import router as connector_distribution_router, device_router as connector_update_router
+        app.include_router(connectors_router)
+        app.include_router(jobs_router)
+        app.include_router(service_instances_router)
+        app.include_router(sources_router)
+        app.include_router(imports_router)
+        app.include_router(connector_distribution_router)
+        app.include_router(connector_update_router)
+
+    from great_agent.tools.zotero import ToolError
+    from fastapi.exceptions import RequestValidationError
+    from fastapi.exception_handlers import request_validation_exception_handler
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError):
+        if request.url.path.startswith(('/api/v1/connectors/', '/api/v1/service-instances', '/api/v1/sources')):
+            return JSONResponse(status_code=422, content={'detail': {
+                'code': 'INVALID_CONNECTOR_INPUT', 'message': '连接参数格式有误，请检查后重试。'}},
+                headers={'Cache-Control': 'no-store'})
+        if request.url.path.startswith('/api/v1/tool-services'):
+            # Pydantic error.input can contain the original secret, even for SecretStr.
+            return JSONResponse(status_code=422, content={'error': {
+                'code': 'invalid_tool_input', 'message': '工具参数格式有误，请检查连接配置或导入选择。'}},
+                headers={'Cache-Control': 'no-store'})
+        return await request_validation_exception_handler(request, error)
+
+    from great_agent.knowledge.access import KnowledgeForbidden
+    @app.exception_handler(KnowledgeForbidden)
+    async def library_forbidden(request: Request, error: KnowledgeForbidden):
+        return JSONResponse(status_code=403,content={'detail':str(error)},headers={'Cache-Control':'no-store'})
+
+    @app.exception_handler(ToolError)
+    async def tool_error(request: Request, error: ToolError):
+        headers = {'Cache-Control': 'no-store'}
+        if error.retry_after: headers['Retry-After'] = str(error.retry_after)
+        return JSONResponse(status_code=error.status,
+            content={'error': {'code': error.code, 'message': error.message}}, headers=headers)
 
     def error_response(status_code: int, code: str, message: str, details=None):
         return JSONResponse(

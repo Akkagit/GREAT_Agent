@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from great_agent.api.dependencies import AppServices, get_services
+from great_agent.api.title_models import RenamedTitle, RenameTitleRequest
 from great_agent.errors import ExecutionReviewError, TaskStateError, UnsafePathError
 from great_agent.db.recovery_repository import RecoveryRepository
 from great_agent.db.analysis_repository import AnalysisJobRepository
@@ -75,6 +76,7 @@ def get_task(task_id: UUID, services: AppServices = Depends(get_services)) -> di
                 "status": attempt.status,
                 "exit_code": attempt.exit_code,
                 "error_code": attempt.error_code,
+                "custom_title": attempt.custom_title,
             }
             for attempt in attempts
         ],
@@ -120,6 +122,14 @@ def _safe_run_path(
     return path
 
 
+@router.patch("/{task_id}/attempts/{attempt_id}/title", response_model=RenamedTitle)
+def rename_attempt(task_id: UUID, attempt_id: UUID, body: RenameTitleRequest, services: AppServices = Depends(get_services)):
+    try:
+        return services.task_repository.rename_attempt(task_id, attempt_id, title=body.title)
+    except LookupError:
+        raise HTTPException(404, detail="找不到该次运行结果。") from None
+
+
 @router.get("/{task_id}/attempts/{attempt_id}/log")
 def attempt_log(
     task_id: UUID, attempt_id: UUID, services: AppServices = Depends(get_services)
@@ -131,10 +141,7 @@ def attempt_log(
     return {"content": path.read_text(encoding="utf-8", errors="replace")}
 
 
-@router.get("/{task_id}/attempts/{attempt_id}/xml")
-def attempt_xml(
-    task_id: UUID, attempt_id: UUID, services: AppServices = Depends(get_services)
-) -> dict:
+def _archived_xml(task_id: UUID, attempt_id: UUID, services: AppServices) -> Path:
     task = services.task_repository.get_task(task_id)
     try:
         attempt = services.task_repository.get_attempt(task_id, attempt_id)
@@ -147,7 +154,28 @@ def attempt_xml(
         raise UnsafePathError("archived XML is outside the selected attempt")
     if not path.is_file():
         raise HTTPException(status_code=404, detail="archived XML is unavailable")
-    return {"xml_path": str(path), "xml_content": path.read_bytes().decode("utf-8")}
+    return path
+
+
+@router.get("/{task_id}/attempts/{attempt_id}/xml")
+def attempt_xml(
+    task_id: UUID, attempt_id: UUID, services: AppServices = Depends(get_services)
+) -> dict:
+    path = _archived_xml(task_id, attempt_id, services)
+    result = {"xml_path": str(path), "xml_content": path.read_bytes().decode("utf-8")}
+    title = services.task_repository.file_display_titles("attempt_xml", [attempt_id]).get(str(attempt_id))
+    if title is not None:
+        result["custom_title"] = title
+    return result
+
+
+@router.patch("/{task_id}/attempts/{attempt_id}/xml/title", response_model=RenamedTitle)
+def rename_archived_xml(
+    task_id: UUID, attempt_id: UUID, body: RenameTitleRequest,
+    services: AppServices = Depends(get_services),
+) -> dict:
+    _archived_xml(task_id, attempt_id, services)
+    return services.task_repository.rename_file_display_title("attempt_xml", attempt_id, body.title)
 
 
 @router.get("/{task_id}/attempts/{attempt_id}/results")
@@ -160,22 +188,42 @@ def attempt_results(
         / f'{task.year:04d}_{task.doy:03d}' / 'attempts' / f'{attempt.number:04d}' / 'analysis').resolve()
     summary_types = {'enu.png': 'enu', 'convergence.png': 'convergence', 'fix_rate.png': 'fix_rate'}
     results = []
-    for item in services.task_repository.list_attempt_results(task_id, attempt_id):
+    files = services.task_repository.list_attempt_results(task_id, attempt_id)
+    titles = services.task_repository.file_display_titles("attempt_result", [file.id for file in files])
+    for item in files:
         path = _safe_run_path(item.path, services, task_id)
         # Classify the canonical attempt summaries, not an identically named
         # CDF or a station image retained among archived result files.
         plot_type = summary_types.get(path.name) if (
             item.kind == 'plot' and item.station is None and path.parent == summary_directory
         ) else None
-        results.append({
+        result = {
+            "id": str(item.id),
             "station": item.station,
             "kind": item.kind,
             "filename": path.name,
             "size_bytes": item.size_bytes,
             "plot_type": plot_type,
             "url": f"/api/v1/tasks/{task_id}/attempts/{attempt_id}/results/{item.id}",
-        })
+        }
+        if str(item.id) in titles:
+            result["custom_title"] = titles[str(item.id)]
+        results.append(result)
     return results
+
+
+@router.patch("/{task_id}/attempts/{attempt_id}/results/{file_id}/title", response_model=RenamedTitle)
+def rename_result_file(
+    task_id: UUID, attempt_id: UUID, file_id: UUID, body: RenameTitleRequest,
+    services: AppServices = Depends(get_services),
+) -> dict:
+    try:
+        item = services.task_repository.get_result_file(task_id, attempt_id, file_id)
+    except LookupError:
+        raise HTTPException(404, detail="找不到该次运行的文件。") from None
+    if not _safe_run_path(item.path, services, task_id).is_file():
+        raise HTTPException(404, detail="文件当前不可用。")
+    return services.task_repository.rename_file_display_title("attempt_result", item.id, body.title)
 
 
 @router.get("/{task_id}/attempts/{attempt_id}/results/{file_id}")
