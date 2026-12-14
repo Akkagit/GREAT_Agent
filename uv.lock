@@ -662,13 +662,19 @@ dependencies = [
     { name = "agentscope" },
     { name = "alembic" },
     { name = "anyio" },
+    { name = "cryptography" },
     { name = "fastapi" },
+    { name = "great-connector-contracts" },
     { name = "httpx", extra = ["socks"] },
+    { name = "jsonschema" },
     { name = "matplotlib" },
+    { name = "mcp" },
     { name = "onnxruntime" },
     { name = "pdfplumber" },
     { name = "psutil" },
     { name = "pydantic" },
+    { name = "python-multipart" },
+    { name = "pyyaml" },
     { name = "qdrant-client" },
     { name = "sqlalchemy" },
     { name = "starlette" },
@@ -687,13 +693,19 @@ requires-dist = [
     { name = "agentscope", specifier = "==2.0.11" },
     { name = "alembic", specifier = ">=1.14,<2" },
     { name = "anyio", specifier = ">=4.4,<4.15" },
+    { name = "cryptography", specifier = "==50.0.2" },
     { name = "fastapi", specifier = ">=0.115,<0.143" },
+    { name = "great-connector-contracts", editable = "packages/connector-contracts" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.28,<1" },
+    { name = "jsonschema", specifier = "==4.26.0" },
     { name = "matplotlib", specifier = ">=3.9,<4" },
+    { name = "mcp", specifier = "==2.3.0" },
     { name = "onnxruntime", specifier = "==1.32.0" },
     { name = "pdfplumber", specifier = ">=0.11.8,<0.12" },
     { name = "psutil", specifier = ">=6,<8" },
     { name = "pydantic", specifier = ">=2.10,<3" },
+    { name = "python-multipart", specifier = ">=0.0.20,<1" },
+    { name = "pyyaml", specifier = ">=6,<7" },
     { name = "qdrant-client", specifier = "==1.20.0" },
     { name = "sqlalchemy", specifier = ">=2.0,<3" },
     { name = "starlette", specifier = ">=0.46,<1" },
@@ -706,6 +718,11 @@ dev = [
     { name = "pytest", specifier = ">=8,<10" },
     { name = "pytest-asyncio", specifier = ">=0.25,<2" },
 ]
+
+[[package]]
+name = "great-connector-contracts"
+version = "1.0.0"
+source = { editable = "packages/connector-contracts" }
 
 [[package]]
 name = "grpcio"

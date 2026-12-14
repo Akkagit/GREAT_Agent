@@ -1,0 +1,11 @@
+[build-system]
+requires = ["hatchling==1.30.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "great-connector-contracts"
+version = "1.0.0"
+requires-python = ">=3.11,<3.13"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/great_connector_contracts"]
