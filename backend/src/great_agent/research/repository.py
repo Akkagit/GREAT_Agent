@@ -16,6 +16,7 @@ from sqlalchemy import func, select, text
 
 from great_agent.db.models import utc_now
 from great_agent.research.errors import ResearchError
+from great_agent.research.titles import DEFAULT_TITLE, normalize_title
 from great_agent.research.models import (
     ResearchCheckpointModel as Checkpoint,
     ResearchEventModel as Event,
@@ -116,7 +117,7 @@ class ResearchRepository:
         material = session.get(MaterialRevision, (row.id, row.material_revision))
         settings = session.get(SettingsRevision, (row.id, row.settings_revision))
         state = session.get(StateRevision, (row.id, row.state_revision))
-        value = {'id': row.id, 'title': row.title, 'goal': row.goal, 'version': row.version,
+        value = {'id': row.id, 'title': row.title, 'custom_title': row.custom_title, 'goal': row.goal, 'version': row.version,
                  'material_revision': row.material_revision, 'settings_revision': row.settings_revision,
                  'state_revision': row.state_revision, 'settings': _load(settings.settings_json),
                  'materials': _load(material.selection_json), 'material_summary': _summary(_load(material.snapshot_json)),
@@ -128,7 +129,7 @@ class ResearchRepository:
             value['messages'] = [self._message(message) for message in session.scalars(
                 select(Message).where(Message.session_id == row.id).order_by(Message.sequence))]
             value['items'] = _load(state.items_json, []) if state else []
-            value['reports'] = [_load(report.payload_json) for report in session.scalars(
+            value['reports'] = [self._report(report) for report in session.scalars(
                 select(Report).where(Report.session_id == row.id).order_by(Report.created_at, Report.id))]
         return value
 
@@ -138,7 +139,7 @@ class ResearchRepository:
         selection = materials or []
         snapshot = snapshot or {'id': str(uuid4()), 'selection': selection, 'materials': [], 'limitations': []}
         with self._write() as session:
-            row = ResearchSession(id=str(uuid4()), title=title or '新研究课题', goal=goal or '',
+            row = ResearchSession(id=str(uuid4()), title=title or DEFAULT_TITLE, goal=goal or '',
                                   version=1, material_revision=1, settings_revision=1, state_revision=0,
                                   active_run_id=None, next_sequence=1)
             session.add(row)
@@ -159,6 +160,12 @@ class ResearchRepository:
     def get_session(self, session_id):
         with self.sessions() as session:
             return self._session(session, self._required(session, ResearchSession, str(session_id), 'session'))
+
+    def rename_session(self, session_id, *, title: str):
+        with self._write() as session:
+            row = self._required(session, ResearchSession, str(session_id), 'session')
+            row.custom_title = title
+            return {'id': row.id, 'custom_title': row.custom_title}
 
     def update_materials(self, session_id, *, expected_version, materials, snapshot):
         with self._write() as session:
@@ -235,7 +242,7 @@ class ResearchRepository:
 
     def _new_run(self, session, row, *, request_id, request, message, followup_target,
                  material_revision, settings_revision, snapshot_json, settings_json, budget_json,
-                 base_state_revision=None, context_json=None, retry_of=None):
+                 base_state_revision=None, context_json=None, retry_of=None, turn_skills=None):
         if row.active_run_id:
             raise ResearchError('active_run', 'This research session already has an active run.')
         base = row.state_revision if base_state_revision is None else base_state_revision
@@ -244,13 +251,20 @@ class ResearchRepository:
             recent = list(session.scalars(select(Message).join(Run, Run.id == Message.run_id)
                           .where(Message.session_id == row.id, Run.status == 'completed')
                           .order_by(Message.sequence.desc()).limit(40)))
+            frozen = turn_skills.freeze(session) if turn_skills else []
             context_json = _dump({'goal': row.goal, 'title': row.title, 'state_revision': base,
+                                  **({'skills': frozen} if frozen else {}),
+                                  # Freeze the first-question decision so explicit retries retain it,
+                                  # while a new question after a failed run cannot rename the session.
+                                  'generate_title': row.title == DEFAULT_TITLE and row.next_sequence == 1,
                                   'items': _load(state.items_json, []) if state else [],
                                   'messages': [self._message(message) for message in reversed(recent)],
                                   'followup_target': followup_target,
                                   'followup': self._followup_context(session, followup_target)})
+        frozen_versions = [(skill['id'], skill['version_id']) for skill in _load(context_json).get('skills', [])]
         run = Run(id=str(uuid4()), session_id=row.id, request_id=request_id,
                   request_sha256=_hash({'request': request, 'material_revision': material_revision,
+                                        **({'skills': frozen_versions} if frozen_versions else {}),
                                         'settings_revision': settings_revision, 'budget': _load(budget_json)}),
                   request_json=_dump(request), status='queued', stage='queued', message=message,
                   followup_json=_dump(followup_target), material_revision=material_revision,
@@ -268,7 +282,7 @@ class ResearchRepository:
         self._event(session, row.id, 'queued', {'run_id': run.id, 'version': row.version}, run.id)
         return self._run(run)
 
-    def create_run(self, session_id, *, request_id, expected_version, message, followup_target=None, budget=None):
+    def create_run(self, session_id, *, request_id, expected_version, message, followup_target=None, budget=None, turn_skills=None):
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
             raise ResearchError('invalid_request', 'A request ID of at most 128 characters is required.', 422)
         if not isinstance(message, str) or not message.strip():
@@ -279,6 +293,8 @@ class ResearchRepository:
             row = self._required(session, ResearchSession, str(session_id), 'session')
             existing = self._existing_request(session, row.id, request_id, request)
             if existing is not None:
+                if turn_skills and not turn_skills.matches(_load(existing.context_json).get('skills', [])):
+                    raise ResearchError('request_conflict', 'This request ID was already used with different skills.')
                 return self._run(existing)
             self._version(row, expected_version)
             followup_target = self._followup(session, row.id, followup_target)
@@ -287,7 +303,7 @@ class ResearchRepository:
             return self._new_run(session, row, request_id=request_id, request=request, message=message,
                                  followup_target=followup_target, material_revision=row.material_revision,
                                  settings_revision=row.settings_revision, snapshot_json=material.snapshot_json,
-                                 settings_json=settings.settings_json, budget_json=_dump(budget or {}))
+                                 settings_json=settings.settings_json, budget_json=_dump(budget or {}), turn_skills=turn_skills)
 
     def get_run(self, run_id):
         with self.sessions() as session:
@@ -357,6 +373,14 @@ class ResearchRepository:
             row.stage, row.updated_at = stage, utc_now()
             self._event(session, row.session_id, stage, {'run_id': row.id}, row.id)
             return self._run(row)
+
+    def model_stream(self, run_id, owner_id, fencing_token, payload):
+        with self._write() as session:
+            row = self._required(session, Run, str(run_id), 'run')
+            self._owned(row, owner_id, fencing_token)
+            data = dict(payload)
+            data.update(run_id=row.id, request_id=row.request_id)
+            self._event(session, row.session_id, 'model_stream', data, row.id)
 
     @staticmethod
     def _evidence(session, link):
@@ -540,6 +564,10 @@ class ResearchRepository:
                 parent.state_revision += 1
                 session.add(StateRevision(session_id=parent.id, revision=parent.state_revision,
                                            run_id=row.id, items_json=_dump(list(merged.values()))))
+                if _load(row.context_json, {}).get('generate_title') and parent.title == DEFAULT_TITLE:
+                    title = normalize_title(final_result.get('conversation_title'))
+                    if title:
+                        parent.title = title
             else:
                 final_result['state_conflict'] = True
             row.result_json = _dump(final_result)
@@ -645,10 +673,26 @@ class ResearchRepository:
                        'created_at': utc_now().isoformat()}
             session.add(Report(id=report_id, session_id=parent.id, payload_json=_dump(payload)))
             self._event(session, parent.id, 'report_created', {'report_id': report_id})
-            return payload
+            return {**payload, 'custom_title': None}
+
+    @staticmethod
+    def _report(row):
+        # The saved report remains a snapshot of that analysis and its evidence.
+        return {**_load(row.payload_json), 'custom_title': row.custom_title}
+
+    def rename_report(self, session_id, report_id, *, title: str):
+        with self._write() as session:
+            parent = self._required(session, ResearchSession, str(session_id), 'session')
+            row = session.scalar(select(Report).where(
+                Report.id == str(report_id), Report.session_id == parent.id,
+            ))
+            if row is None:
+                raise ResearchError('not_found', '找不到该科研报告。', 404)
+            row.custom_title = title
+            return {'id': row.id, 'custom_title': row.custom_title}
 
     def list_reports(self, session_id):
         with self.sessions() as session:
             self._required(session, ResearchSession, str(session_id), 'session')
-            return [_load(row.payload_json) for row in session.scalars(select(Report)
+            return [self._report(row) for row in session.scalars(select(Report)
                     .where(Report.session_id == str(session_id)).order_by(Report.created_at, Report.id))]

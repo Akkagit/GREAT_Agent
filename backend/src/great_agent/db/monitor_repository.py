@@ -60,6 +60,7 @@ def _recovery(attempt: TaskAttemptModel | None) -> dict:
 def _attempt(attempt: TaskAttemptModel) -> dict:
     return {
         "id": attempt.id, "number": attempt.number, "status": attempt.status,
+        "custom_title": attempt.custom_title,
         "pid": attempt.pid, "exit_code": attempt.exit_code, "error_code": attempt.error_code,
         "log_path": attempt.log_path, "analysis_status": attempt.analysis_status,
         "artifact_version": attempt.artifact_version, "recovery": _recovery(attempt),

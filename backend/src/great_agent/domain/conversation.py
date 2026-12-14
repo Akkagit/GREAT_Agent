@@ -31,8 +31,10 @@ class ConversationSummary(BaseModel):
     id: UUID
     experiment_id: UUID | None
     title: str
+    custom_title: str | None = None
 class ConversationDetail(ConversationSummary):
     messages: list[Message]
+    settings: dict = Field(default_factory=lambda: {'model_profile_id':'default', 'analysis_depth':'deep'})
 class TurnResponse(BaseModel):
     conversation_id: UUID
     run_id: UUID
@@ -41,9 +43,14 @@ class TurnResponse(BaseModel):
     user_message: Message
     assistant_message: Message
     timings: dict
+    conversation_title: str = ''
 class EnsureConversationRequest(BaseModel):
     experiment_id: UUID | None = None
+    new_conversation: bool = False
 class SendMessageRequest(BaseModel):
+    skill_ids: list[str] | None = Field(default=None, max_length=5)
     message: str = Field(min_length=1, max_length=32000)
     client_request_id: UUID
     execution_preview_id: UUID | None = None
+    model_profile_id: Literal['default'] | None = None
+    analysis_depth: Literal['quick','deep'] | None = None

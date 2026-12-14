@@ -9,6 +9,7 @@ class ConversationModel(Base):
     scope: Mapped[str] = mapped_column(String(64), unique=True)
     experiment_id: Mapped[str | None] = mapped_column(ForeignKey('experiments.id'), nullable=True)
     title: Mapped[str] = mapped_column(Text)
+    custom_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     active_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     state_json: Mapped[str] = mapped_column(Text, default='{}')
 
@@ -35,6 +36,7 @@ class ConversationMessageModel(Base):
     role: Mapped[str] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(24))
     blocks_json: Mapped[str] = mapped_column(Text)
+    custom_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     request_id: Mapped[str] = mapped_column(String(36))
 
 class ConversationEventModel(Base):

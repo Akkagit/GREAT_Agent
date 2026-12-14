@@ -11,7 +11,7 @@ from great_agent.db.engine import create_engine_and_session_factory
 from great_agent.db.models import Base
 from great_agent.db import knowledge_chat_models  # noqa: F401
 from great_agent.db.knowledge_chat_schema import TABLE_NAMES
-from great_agent.db.schema import require_runtime_schema, upgrade_runtime_database
+from great_agent.db.schema import RUNTIME_SCHEMA_REVISION, require_runtime_schema, upgrade_runtime_database
 
 
 def migration_config(database):
@@ -47,7 +47,7 @@ def test_upgrade_adds_five_tables_and_preserves_conversation_and_fts(tmp_path):
         require_runtime_schema(engine)
         assert TABLE_NAMES <= set(inspect(engine).get_table_names())
         with engine.connect() as connection:
-            assert connection.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0010'
+            assert connection.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == RUNTIME_SCHEMA_REVISION
             assert connection.execute(text('SELECT title FROM conversations')).scalar_one() == 'Old'
             assert 'fts5' in connection.execute(text("SELECT sql FROM sqlite_master WHERE name='knowledge_chunks_fts'")).scalar_one().lower()
         command.downgrade(config, '0006')
@@ -68,7 +68,7 @@ def test_0004_adoption_is_independent_of_new_metadata_tables(tmp_path):
     backup = upgrade_runtime_database(database)
     assert backup and backup.exists()
     with sqlite3.connect(database) as connection:
-        assert connection.execute('SELECT version_num FROM alembic_version').fetchone() == ('0010',)
+        assert connection.execute('SELECT version_num FROM alembic_version').fetchone() == (RUNTIME_SCHEMA_REVISION,)
         assert connection.execute('SELECT id FROM research_results').fetchone() == ('retain',)
 
 

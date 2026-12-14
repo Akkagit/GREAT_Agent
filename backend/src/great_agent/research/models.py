@@ -11,6 +11,7 @@ class ResearchSessionModel(Base):
     __tablename__ = 'research_sessions'
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     title: Mapped[str] = mapped_column(Text)
+    custom_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     goal: Mapped[str] = mapped_column(Text)
     version: Mapped[int] = mapped_column(Integer, default=1)
     material_revision: Mapped[int] = mapped_column(Integer, default=1)
@@ -150,6 +151,7 @@ class ResearchReportModel(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[str] = mapped_column(ForeignKey('research_sessions.id'), index=True)
     payload_json: Mapped[str] = mapped_column(Text)
+    custom_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 

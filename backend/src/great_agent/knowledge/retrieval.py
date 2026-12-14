@@ -5,8 +5,17 @@ import asyncio
 from pathlib import Path
 import time
 
-from great_agent.knowledge.embedding import EmbeddingUnavailable, OnnxE5Embedding
+from great_agent.db.knowledge_chat_repository import KnowledgeChatScopeChanged
+from great_agent.knowledge.embedding import OnnxE5Embedding
 from great_agent.knowledge.vector_index import QdrantVectorIndex
+
+
+SEMANTIC_WARNINGS = {
+    "resources_unconfigured": "Embedding resources are not configured.",
+    "index_building": "Some semantic indices are still building.",
+    "index_failed": "Some semantic indices could not be built.",
+    "search_failed": "Semantic retrieval is unavailable.",
+}
 
 
 class KnowledgeRetriever:
@@ -20,7 +29,7 @@ class KnowledgeRetriever:
         if dense is None and getattr(self.settings, "embedding_enabled", False):
             model = getattr(self.settings, "embedding_model_path", None)
             tokenizer = getattr(self.settings, "embedding_tokenizer_path", None)
-            if model and tokenizer:
+            if model and tokenizer and Path(model).is_file() and Path(tokenizer).is_file():
                 embedding = OnnxE5Embedding(model, tokenizer, min_available_mb=getattr(self.settings, "embedding_min_available_mb", 384))
                 self.dense = QdrantVectorIndex(repository, embedding, self.root / "vectors")
             else:
@@ -39,33 +48,57 @@ class KnowledgeRetriever:
             return None
         return chunk
 
+    def start_indexing(self):
+        if isinstance(self.dense, QdrantVectorIndex):
+            self.dense.start()
+
     async def search(self, snapshot: dict, query: str, limit=8):
+        return await self.search_with_queries(snapshot, query, query, limit=limit)
+
+    async def _lexical(self, snapshot, query):
+        started = time.perf_counter()
+        matches = await asyncio.to_thread(self.repository.search_snapshot, snapshot, query, limit=20)
+        return matches["items"], (time.perf_counter() - started) * 1000
+
+    async def _semantic(self, snapshot, query):
+        started = time.perf_counter()
+        total = len(snapshot["document_versions"])
+        coverage = {"document_count": total, "ready_count": 0, "searched_count": 0,
+                    "pending_count": 0, "failed_count": 0, "reason": "disabled"}
+        matches = []
+        if self.dense is not None:
+            try:
+                search_with_coverage = getattr(self.dense, "search_with_coverage", None)
+                if search_with_coverage is not None:
+                    matches, coverage = await search_with_coverage(snapshot, query, limit=20)
+                else:
+                    matches = await self.dense.search(snapshot, query, limit=20)
+                    coverage = {**coverage, "ready_count": total, "searched_count": total}
+                    coverage.pop("reason")
+            except KnowledgeChatScopeChanged:
+                raise
+            except Exception:
+                coverage["reason"] = "search_failed"
+        elif self._unavailable:
+            coverage["reason"] = "resources_unconfigured"
+        return matches, coverage, (time.perf_counter() - started) * 1000
+
+    async def search_with_queries(self, snapshot: dict, keyword_query: str, semantic_query: str, limit=8):
         if self._closed:
             raise RuntimeError("knowledge retriever is closed")
-        if not isinstance(query, str) or not query.strip() or len(query) > 2000:
+        if any(not isinstance(query, str) or not query.strip() or len(query) > 2000
+               for query in (keyword_query, semantic_query)):
             raise ValueError("search query must contain 1–2000 characters")
         if not 1 <= limit <= 20:
             raise ValueError("retrieval limit must be 1–20")
-        started = time.monotonic()
+        started = time.perf_counter()
         self.repository.revalidate_snapshot(snapshot)
-        lexical = self.repository.search_snapshot(snapshot, query, limit=20)["items"]
-        lexical_ms = (time.monotonic() - started) * 1000
-        dense, mode, warning = [], "lexical", None
-        dense_started = time.monotonic()
-        if self.dense:
-            try:
-                dense = await self.dense.search(snapshot, query, limit=20)
-                mode = "hybrid"
-            except asyncio.CancelledError:
-                raise
-            except EmbeddingUnavailable as error:
-                mode, warning = "lexical_degraded", str(error)
-            except Exception:
-                mode, warning = "lexical_degraded", "Semantic retrieval is unavailable; keyword retrieval was used."
-        elif self._unavailable:
-            mode, warning = "lexical_degraded", "Embedding resources are not configured; keyword retrieval was used."
-        # Enabled/binding/version authorization is checked after asynchronous work,
-        # then every candidate is re-read from authoritative SQLite.
+        (lexical, lexical_ms), (dense, coverage, dense_ms) = await asyncio.gather(
+            self._lexical(snapshot, keyword_query), self._semantic(snapshot, semantic_query))
+        reason = coverage.get("reason")
+        warning = SEMANTIC_WARNINGS.get(reason)
+        mode = "hybrid" if coverage["searched_count"] else "lexical_degraded" if warning else "lexical"
+        # Revalidate after both channels finish, before returning any source text.
         self.repository.revalidate_snapshot(snapshot)
         ranks, parents, candidates, spans = {}, {}, [], {}
         for channel, matches in (("lexical", lexical), ("dense", dense)):
@@ -107,9 +140,10 @@ class KnowledgeRetriever:
             items.append({**parent, "rrf_score": ranks[ident],
                 "source_spans": [{"chunk_id": ident, "start": 0, "end": len(parent["text"]), "offset_unit": "unicode_codepoint"}],
                 "matched_source_spans": spans.get(ident, [])})
-        result = {"mode": mode, "items": items, "candidates": candidates, "queries": [query],
-                  "timings": {"lexical_ms": round(lexical_ms, 2), "dense_ms": round((time.monotonic() - dense_started) * 1000, 2),
-                              "total_ms": round((time.monotonic() - started) * 1000, 2)}}
+        result = {"mode": mode, "items": items, "candidates": candidates, "queries": [keyword_query],
+                  "semantic_coverage": coverage,
+                  "timings": {"lexical_ms": round(lexical_ms, 2), "dense_ms": round(dense_ms, 2),
+                              "total_ms": round((time.perf_counter() - started) * 1000, 2)}}
         if warning:
             result["warning"] = warning
         return result

@@ -18,7 +18,7 @@ def config(database):
 
 
 def test_knowledge_head_preserves_0005_and_bootstrap_fts(tmp_path):
-    from great_agent.db.schema import upgrade_runtime_database,require_runtime_schema
+    from great_agent.db.schema import RUNTIME_SCHEMA_REVISION,upgrade_runtime_database,require_runtime_schema
     path=tmp_path/'v5.db'
     command.upgrade(config(path),'0005')
     engine,_=create_engine_and_session_factory(path)
@@ -28,7 +28,7 @@ def test_knowledge_head_preserves_0005_and_bootstrap_fts(tmp_path):
     backup=upgrade_runtime_database(path)
     assert backup and backup.exists()
     with sqlite3.connect(path) as db:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchone()==('0010',)
+        assert db.execute('SELECT version_num FROM alembic_version').fetchone()==(RUNTIME_SCHEMA_REVISION,)
         assert db.execute('SELECT id FROM experiments').fetchone()==('old',)
         assert 'fts5' in db.execute("SELECT sql FROM sqlite_master WHERE name='knowledge_chunks_fts'").fetchone()[0].lower()
     engine,_=create_engine_and_session_factory(path)

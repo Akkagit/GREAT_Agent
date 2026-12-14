@@ -27,7 +27,7 @@ def test_runtime_schema_rejects_old_columns_after_create_all(tmp_path):
 
 
 def test_adopts_only_verified_unversioned_historical_database(tmp_path):
-    from great_agent.db.schema import upgrade_runtime_database, require_runtime_schema
+    from great_agent.db.schema import RUNTIME_SCHEMA_REVISION, upgrade_runtime_database, require_runtime_schema
     database = tmp_path/'unversioned.db'
     config = Config(str(Path(__file__).parents[2]/'alembic.ini'))
     config.set_main_option('sqlalchemy.url',f'sqlite:///{database.as_posix()}')
@@ -46,7 +46,7 @@ def test_adopts_only_verified_unversioned_historical_database(tmp_path):
     engine,_ = create_engine_and_session_factory(database)
     require_runtime_schema(engine)
     with engine.connect() as connection:
-        assert connection.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == '0010'
+        assert connection.execute(text('SELECT version_num FROM alembic_version')).scalar_one() == RUNTIME_SCHEMA_REVISION
         assert connection.execute(text('SELECT id,status FROM experiments')).one() == ('preserve-me','draft')
     engine.dispose()
 
@@ -63,6 +63,34 @@ def test_refuses_to_stamp_unknown_unversioned_layout(tmp_path):
     engine,_ = create_engine_and_session_factory(database)
     assert 'alembic_version' not in inspect(engine).get_table_names()
     engine.dispose()
+
+
+def test_title_migration_preserves_existing_records(tmp_path):
+    from great_agent.db.schema import TITLE_TABLES, require_runtime_schema, upgrade_runtime_database
+
+    database = tmp_path / 'old-titles.db'
+    config = Config(str(Path(__file__).parents[2] / 'alembic.ini'))
+    config.set_main_option('sqlalchemy.url', f'sqlite:///{database.as_posix()}')
+    config.set_main_option('path_separator', 'os')
+    command.upgrade(config, '0013')
+    engine, _ = create_engine_and_session_factory(database)
+    with engine.begin() as connection:
+        # Historical revisions that import current ORM metadata may already have
+        # columns that a real 0013 database predates.
+        for table in TITLE_TABLES:
+            if any(column['name'] == 'custom_title' for column in inspect(connection).get_columns(table)):
+                connection.exec_driver_sql(f'ALTER TABLE {table} DROP COLUMN custom_title')
+        connection.execute(text("INSERT INTO conversations(id,scope,title,state_json) VALUES ('history','global','旧对话','{}')"))
+    engine.dispose()
+
+    upgrade_runtime_database(database)
+    engine, _ = create_engine_and_session_factory(database)
+    try:
+        require_runtime_schema(engine)
+        with engine.connect() as connection:
+            assert connection.execute(text("SELECT title,custom_title FROM conversations WHERE id='history'")).one() == ('旧对话', None)
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize('collision', ['monitor_table', 'recovery_column'])

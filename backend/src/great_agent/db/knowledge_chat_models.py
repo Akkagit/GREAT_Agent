@@ -1,7 +1,7 @@
 """Knowledge bindings, immutable per-turn evidence and rebuildable index metadata."""
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from great_agent.db.models import Base, utc_now
@@ -10,7 +10,7 @@ from great_agent.db.models import Base, utc_now
 class KnowledgeConversationBindingModel(Base):
     __tablename__ = 'knowledge_conversation_bindings'
     conversation_id: Mapped[str] = mapped_column(ForeignKey('conversations.id'), primary_key=True)
-    base_id: Mapped[str] = mapped_column(ForeignKey('knowledge_bases.id'), index=True)
+    base_id: Mapped[str | None] = mapped_column(ForeignKey('knowledge_bases.id'), index=True)
     scope_mode: Mapped[str] = mapped_column(String(24))
     document_ids_json: Mapped[str] = mapped_column(Text)
     model_profile_id: Mapped[str] = mapped_column(String(100), default='default')
@@ -33,14 +33,19 @@ class KnowledgeRetrievalTraceModel(Base):
 
 class KnowledgeMessageCitationModel(Base):
     __tablename__ = 'knowledge_message_citations'
-    __table_args__ = (UniqueConstraint('message_id', 'source_id', name='uq_knowledge_message_source'),)
+    __table_args__ = (UniqueConstraint('message_id', 'source_id', name='uq_knowledge_message_source'),
+        CheckConstraint("(source_kind = 'chunk' AND chunk_id IS NOT NULL AND page_id IS NULL) OR "
+                        "(source_kind = 'page' AND page_id IS NOT NULL AND chunk_id IS NULL)",
+                        name='ck_knowledge_citation_source_kind'))
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     message_id: Mapped[str] = mapped_column(ForeignKey('conversation_messages.id'), index=True)
     run_id: Mapped[str] = mapped_column(ForeignKey('conversation_runs.id'), index=True)
     source_id: Mapped[str] = mapped_column(String(32))
     document_id: Mapped[str] = mapped_column(ForeignKey('knowledge_documents.id'))
     version_id: Mapped[str] = mapped_column(ForeignKey('knowledge_versions.id'))
-    chunk_id: Mapped[str] = mapped_column(ForeignKey('knowledge_chunks.id'))
+    source_kind: Mapped[str] = mapped_column(String(16), default='chunk', server_default='chunk')
+    chunk_id: Mapped[str | None] = mapped_column(ForeignKey('knowledge_chunks.id'), nullable=True)
+    page_id: Mapped[str | None] = mapped_column(ForeignKey('knowledge_pages.id'), nullable=True)
     source_sha256: Mapped[str] = mapped_column(String(64))
     evidence_text: Mapped[str] = mapped_column(Text)
     evidence_text_sha256: Mapped[str] = mapped_column(String(64))

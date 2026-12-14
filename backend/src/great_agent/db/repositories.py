@@ -68,6 +68,7 @@ class AttemptRecord:
     exit_code: int | None
     error_code: str | None
     log_path: str | None
+    custom_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -425,12 +426,41 @@ class TaskRepository:
             ).all()
             return tuple(self._attempt_record(attempt) for attempt in attempts)
 
+    @staticmethod
+    def _require_attempt(session: Session, task_id: UUID, attempt_id: UUID) -> TaskAttemptModel:
+        attempt = session.get(TaskAttemptModel, str(attempt_id))
+        if attempt is None or attempt.task_id != str(task_id):
+            raise LookupError(f"unknown attempt: {attempt_id}")
+        return attempt
+
     def get_attempt(self, task_id: UUID, attempt_id: UUID) -> AttemptRecord:
         with self._session_factory() as session:
-            attempt = session.get(TaskAttemptModel, str(attempt_id))
-            if attempt is None or attempt.task_id != str(task_id):
-                raise LookupError(f"unknown attempt: {attempt_id}")
-            return self._attempt_record(attempt)
+            return self._attempt_record(self._require_attempt(session, task_id, attempt_id))
+
+    def rename_attempt(self, task_id: UUID, attempt_id: UUID, *, title: str) -> dict:
+        from great_agent.db.monitor_repository import append_monitor_event
+
+        with self._session_factory.begin() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            attempt = self._require_attempt(session, task_id, attempt_id)
+            if attempt.custom_title != title:
+                attempt.custom_title = title
+                append_monitor_event(session, attempt.task_id, "attempt.renamed", {"attempt_id": attempt.id})
+            return {"id": attempt.id, "custom_title": attempt.custom_title}
+
+    def file_display_titles(self, kind: str, ids: list[UUID]) -> dict[str, str]:
+        from great_agent.db.file_display_titles import read_titles
+
+        with self._session_factory() as session:
+            return read_titles(session, kind, ids)
+
+    def rename_file_display_title(self, kind: str, identity: UUID, title: str) -> dict:
+        from great_agent.db.file_display_titles import write_title
+
+        with self._session_factory.begin() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            write_title(session, kind, identity, title)
+        return {"id": identity, "custom_title": title}
 
     def list_attempt_results(
         self, task_id: UUID, attempt_id: UUID
@@ -529,6 +559,7 @@ class TaskRepository:
             exit_code=attempt.exit_code,
             error_code=attempt.error_code,
             log_path=attempt.log_path,
+            custom_title=attempt.custom_title,
         )
 
     @staticmethod

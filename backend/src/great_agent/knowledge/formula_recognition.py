@@ -125,7 +125,7 @@ class FormulaRecognitionService:
             raise KnowledgeChatValidationError('formula version outside scope')
         with self.repo.sessions() as session:
             version = session.get(Version, version_id)
-            matches = [r for r in self._regions(version)
+            matches = [r for r in self._regions(session, version)
                        if self._valid_region(r) and r['equation_number'] == equation_number]
         if len(matches) != 1:
             raise KnowledgeChatValidationError('formula region unavailable or ambiguous')
@@ -197,7 +197,7 @@ class FormulaRecognitionService:
         if not isinstance(values, list) or not 1 <= len(values) <= 2:
             raise KnowledgeChatValidationError('invalid formula transcriptions')
         version = session.get(Version, source['version_id'])
-        regions = self._regions(version)
+        regions = self._regions(session, version)
         pages = {loc.get('page_index') for loc in evidence['locations']}
         seen = set()
         for value in values:
@@ -219,9 +219,10 @@ class FormulaRecognitionService:
         return values
 
     @staticmethod
-    def _regions(version):
+    def _regions(session, version):
         try:
-            metadata=json.loads(version.metadata_json)
+            from great_agent.db.knowledge_artifacts import extraction_version
+            metadata=json.loads(extraction_version(session, version).metadata_json)
             if not isinstance(metadata,dict):
                 raise ValueError('invalid metadata')
             regions=metadata.get('equation_regions',[])
@@ -260,7 +261,7 @@ class FormulaRecognitionService:
         with self.repo.sessions() as session:
             for source in snapshot['document_versions']:
                 version = session.get(Version, source['version_id'])
-                regions = self._regions(version)
+                regions = self._regions(session, version)
                 for region in regions[:9600]:
                     if not self._valid_region(region) or (requested and region['equation_number'] not in requested):
                         continue
@@ -433,7 +434,8 @@ class FormulaRecognitionService:
                 async with httpx.AsyncClient(transport=self.transport, timeout=35) as client:
                     run.requests += 1
                     async with asyncio.timeout(35):
-                        response = await client.post(str(self.model_settings.base_url).rstrip('/')+'/chat/completions',
+                        from great_agent.monitoring.usage import monitored_post
+                        response = await monitored_post(client, str(self.model_settings.base_url).rstrip('/')+'/chat/completions',
                             json=payload, headers={'Authorization':'Bearer '+self.model_settings.api_key.get_secret_value()})
                     response.raise_for_status()
                     if len(response.content) > 100000:

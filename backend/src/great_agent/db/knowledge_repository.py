@@ -12,7 +12,11 @@ from pathlib import PurePosixPath
 import re
 from uuid import uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
+
+from great_agent.db import knowledge_artifacts as artifacts
+from great_agent.db.knowledge_schema import ensure_lexical_generation
+from great_agent.db.knowledge_models import KnowledgeExtractionClaimModel as ExtractionClaim
 
 from great_agent.db.knowledge_models import (
     KnowledgeBaseModel as Library, KnowledgeBlobModel as Blob,
@@ -55,6 +59,8 @@ _GNSS_LEXICAL_GROUPS = (
 def _lexical_terms(query):
     normalized = query.casefold()
     terms = list(dict.fromkeys(re.findall(r"[^\W_]+", normalized, re.UNICODE)))[:64]
+    # Also score multi-token technical identifiers such as PPP-AR and BDS-3 as FTS phrases.
+    terms.extend(re.findall(r"(?<![a-z0-9])[a-z][a-z0-9]*(?:[-\u2010-\u2013][a-z0-9]+)+", normalized)[:16])
     for aliases in _GNSS_LEXICAL_GROUPS:
         def mentioned(alias):
             if re.search(r"[\u3400-\u9fff]", alias):
@@ -90,16 +96,86 @@ def _integer(value, label, minimum=0, maximum=None):
 
 def _serialize(row):
     result = {}
-    for column in row.__table__.columns:
-        value = getattr(row, column.name)
-        if column.name.endswith("_json"):
-            result[column.name[:-5]] = json.loads(value)
+    fields = row._mapping.items() if hasattr(row, "_mapping") else (
+        (column.name, getattr(row, column.name)) for column in row.__table__.columns)
+    for name, value in fields:
+        if name.endswith("_json"):
+            result[name[:-5]] = json.loads(value)
         else:
-            result[column.name] = value.isoformat() if hasattr(value, "isoformat") else value
+            result[name] = value.isoformat() if hasattr(value, "isoformat") else value
     if isinstance(row, Version):
         result["parser"] = {"name": result["parser_name"], "version": result["parser_version"],
                             "config": result.pop("parser_config")}
     return result
+
+
+def display_metadata(session, document_id):
+    # Standalone knowledge deployments can have no tool service installed.
+    if not session.scalar(text("SELECT 1 FROM sqlite_master WHERE name='tool_imports'")):
+        return {}
+    record = session.scalar(text("SELECT provenance FROM tool_imports WHERE document_id=:id "
+                                 "ORDER BY created_at DESC,id DESC LIMIT 1"), {'id':document_id})
+    return json.loads(record).get('display_metadata',{}) if record else {}
+
+
+def require_source_connection(session, source, *, base_id=None):
+    from great_agent.knowledge.access import can_create_shared, KnowledgeForbidden, require_current_account
+    require_current_account()
+    backend = session.scalar(text("""SELECT c.backend FROM tool_connections c, tool_services s
+            WHERE c.id=:id AND c.owner=:owner AND c.enabled=1 AND s.id='zotero' AND s.enabled=1"""),
+            {'id':source['connection_id'],'owner':source['owner']})
+    if not backend:
+        raise KnowledgeValidationError('Zotero 连接已撤销或停用。')
+    if backend=='local' and not can_create_shared():
+        raise KnowledgeForbidden('服务器本机连接需要管理员权限。')
+    if backend == 'connector':
+        # This runs in the document/publication transaction, under its SQLite
+        # write lock. A check before downloading cannot fence a later revoke.
+        current = session.execute(text('''SELECT i.id,g.revision FROM service_instances i
+            JOIN connector_devices d ON d.device_id=i.device_id AND d.owner=i.owner
+            JOIN service_grants g ON g.instance_id=i.id AND g.owner=i.owner
+            WHERE i.legacy_connection_id=:connection_id AND i.owner=:owner
+              AND i.enabled=1 AND d.status='active' '''),
+            {'connection_id': source['connection_id'], 'owner': source['owner']}).mappings().first()
+        if not current:
+            raise KnowledgeValidationError('本机设备或服务授权已撤销、暂停或失效。')
+        fields = ('connector_service_instance_id', 'connector_grant_revision',
+                  'connector_job_id', 'connector_artifact_id')
+        if base_id is not None or any(key in source for key in fields):
+            if any(key not in source for key in fields):
+                raise KnowledgeValidationError('本机来源缺少可验证的任务授权快照。')
+            if (source['connector_service_instance_id'] != current['id']
+                    or source['connector_grant_revision'] != current['revision']):
+                raise KnowledgeValidationError('本机服务的授权范围已变化，请重新读取附件。')
+            receipt = session.scalar(text('''SELECT 1 FROM connector_jobs j
+                JOIN connector_artifacts a ON a.job_id=j.job_id AND a.owner=j.owner
+                  AND a.lease_id=j.lease_id AND a.attempt=j.attempt
+                WHERE j.job_id=:job_id AND j.owner=:owner AND j.service_instance_id=:instance_id
+                  AND j.grant_revision=:revision AND j.state='succeeded'
+                  AND j.tool_name='zotero_prepare_attachment'
+                  AND a.artifact_id=:artifact_id AND a.sha256=:sha256'''),
+                {'job_id': source['connector_job_id'], 'owner': source['owner'],
+                 'instance_id': current['id'], 'revision': current['revision'],
+                 'artifact_id': source['connector_artifact_id'], 'sha256': source.get('sha256')})
+            if not receipt:
+                raise KnowledgeValidationError('本机附件任务已取消或附件与任务不一致。')
+        operation_id = source.get('connector_import_operation_id')
+        if operation_id:
+            import time
+            active = session.scalar(text('''SELECT 1 FROM source_import_operations WHERE id=:id AND owner=:owner
+                AND service_id=:service AND grant_revision=:revision AND job_id=:job
+                AND state='materializing' AND lease_id=:lease AND lease_until>:now
+                AND json_extract(payload,'$.base_id')=:base_id'''),
+                {'id': operation_id, 'owner': source['owner'], 'service': current['id'], 'revision': current['revision'],
+                 'job': source['connector_job_id'], 'lease': source.get('connector_import_lease_id'),
+                 'now': time.time(), 'base_id': str(base_id)})
+            if not active:
+                raise KnowledgeValidationError('导入任务已取消、超时或被接管。')
+        if base_id is not None:
+            from great_agent.knowledge.access import policy
+            if (policy(session, base_id)['visibility'] == 'shared'
+                    and source.get('connector_publish_to_shared_library') is not True):
+                raise KnowledgeForbidden('文献库已变为共享范围，请重新确认共享后导入。')
 
 
 class KnowledgeRepository:
@@ -111,6 +187,8 @@ class KnowledgeRepository:
         row = session.get(model, str(identifier))
         if row is None:
             raise KnowledgeNotFound(f"unknown {model.__tablename__}")
+        from great_agent.knowledge.access import require_row
+        require_row(session,row)
         return row
 
     @staticmethod
@@ -136,36 +214,113 @@ class KnowledgeRepository:
             Page.version_id == active.id)) or 0) if active else 0
         result['chunk_count'] = int(session.scalar(select(func.count()).select_from(Chunk).where(
             Chunk.version_id == active.id)) or 0) if active else 0
-        title = json.loads(active.metadata_json).get("title") if active else None
+        result['display_metadata'] = display_metadata(session,row.id)
+        title = result['display_metadata'].get('title') or (
+            json.loads(artifacts.extraction_version(session, active).metadata_json).get("title") if active else None)
         result["title"] = title if isinstance(title, str) and title.strip() else row.filename
         result["warnings"] = json.loads(active.warnings_json) if active else []
         latest = session.scalar(select(Job).where(Job.document_id == row.id)
                                 .order_by(Job.created_at.desc(), Job.id.desc()).limit(1))
         result["latest_job"] = KnowledgeRepository._job(session, latest) if latest else None
         if details:
-            result["versions"] = [_serialize(version) for version in session.scalars(
+            result["versions"] = [KnowledgeRepository._version(session, version) for version in session.scalars(
                 select(Version).where(Version.document_id == row.id).order_by(Version.created_at, Version.id))]
             result["jobs"] = [KnowledgeRepository._job(session, job) for job in session.scalars(
                 select(Job).where(Job.document_id == row.id).order_by(Job.created_at, Job.id))]
         return result
 
-    def create_base(self, name):
+    @staticmethod
+    def _version(session, version):
+        result = _serialize(version)
+        owner = artifacts.extraction_version(session, version)
+        if owner.id != version.id:
+            result.update(metadata=json.loads(owner.metadata_json), raw_document=json.loads(owner.raw_document_json))
+        return result
+
+    @staticmethod
+    def _base(session, row):
+        from great_agent.knowledge.access import policy, can_manage
+        value = policy(session, row.id)
+        return {**_serialize(row), **{key:value[key] for key in ('visibility','publication_status','source_type')},
+                'can_manage':can_manage(value)}
+
+    @staticmethod
+    def validate_base(name, visibility, source_type):
+        from great_agent.knowledge.access import can_create_shared, principal, KnowledgeForbidden, require_current_account
+        require_current_account()
         name = _string(name, "base name", 200).strip()
+        if visibility not in ('shared','private') or source_type not in ('local_files','zotero_snapshot'):
+            raise KnowledgeValidationError('invalid library type')
+        if principal.get() == 'anonymous' or (visibility == 'private' and principal.get() is None):
+            raise KnowledgeForbidden('创建文献库需要登录。')
+        if visibility == 'shared' and not can_create_shared():
+            raise KnowledgeForbidden('共享文献库需要管理员权限。')
+        return name
+
+    def _create_base(self, session, name, visibility, source_type):
+        from great_agent.knowledge.access import BASE_SCHEMA, principal
+        name = self.validate_base(name, visibility, source_type)
+        row = Library(id=str(uuid4()), name=name)
+        session.add(row)
+        session.flush()
+        session.execute(text(BASE_SCHEMA))
+        session.execute(text("""INSERT INTO knowledge_base_access
+            (base_id,owner,visibility,source_type,publication_status) VALUES (:id,:owner,:visibility,:source,:status)"""),
+            {'id':row.id,'owner':principal.get() or 'local','visibility':visibility,'source':source_type,
+             'status':'published' if visibility=='shared' and principal.get() is None else 'draft'})
+        return self._base(session,row)
+
+    def create_base(self, name, visibility=None, source_type='local_files'):
+        from great_agent.knowledge.access import principal
+        if visibility is None:
+            visibility = 'shared' if principal.get() is None else 'private'
         with self.sessions.begin() as session:
-            row = Library(id=str(uuid4()), name=name)
-            session.add(row)
-            session.flush()
-            return _serialize(row)
+            self._begin(session)
+            return self._create_base(session,name,visibility,source_type)
 
     def list_bases(self):
+        from great_agent.knowledge.access import allowed
         with self.sessions() as session:
-            return [_serialize(row) for row in session.scalars(select(Library).order_by(Library.created_at, Library.id))]
+            return [self._base(session,row) for row in session.scalars(select(Library).order_by(Library.created_at, Library.id))
+                    if allowed(session,row.id)]
 
-    def get_base(self, base_id):
+    def get_base(self, base_id, *, manage=False):
+        from great_agent.knowledge.access import require_manage
         with self.sessions() as session:
-            return _serialize(self._require(session, Library, base_id))
+            row = self._require(session, Library, base_id)
+            if manage:
+                require_manage(session,base_id)
+            return self._base(session,row)
 
-    def register_upload(self, base_id, sha256, size_bytes, media_type, original_relpath, filename, parser_name):
+    def publish_base(self, base_id, allow_partial=False):
+        from great_agent.knowledge.access import require_manage
+        with self.sessions.begin() as session:
+            self._begin(session)
+            row = self._require(session,Library,base_id)
+            require_manage(session,base_id)
+            base = self._base(session,row)
+            if base['visibility']!='shared':
+                raise KnowledgeConflict('请使用共享文献库发布。')
+            if base['publication_status']=='published':
+                return base
+            docs = list(session.scalars(select(Document).where(Document.base_id==base_id,Document.enabled.is_(True))))
+            if any(doc.status in _BUSY for doc in docs):
+                raise KnowledgeConflict('文献仍在处理中。')
+            ready = [doc for doc in docs if doc.active_version_id]
+            if not ready or (len(ready)!=len(docs) and not allow_partial):
+                raise KnowledgeConflict('至少需要一份可用文献，部分失败时请确认仅发布已就绪文献。')
+            for doc in docs:
+                if not doc.active_version_id:
+                    doc.enabled = False
+            session.execute(text("UPDATE knowledge_base_access SET publication_status='published' WHERE base_id=:id"),{'id':base_id})
+            return self._base(session,row)
+
+    def register_upload(self, base_id, sha256, size_bytes, media_type, original_relpath, filename, parser_name, *, source=None):
+        with self.sessions.begin() as session:
+            self._begin(session)
+            return self._register_upload(session,base_id,sha256,size_bytes,media_type,original_relpath,filename,parser_name,source=source)
+
+    def _register_upload(self, session, base_id, sha256, size_bytes, media_type, original_relpath, filename, parser_name, *, source=None):
         if not isinstance(sha256, str) or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
             raise KnowledgeValidationError("invalid SHA256")
         _integer(size_bytes, "size_bytes", 1)
@@ -178,42 +333,116 @@ class KnowledgeRepository:
                 or ".." in source_path.parts or not source_path.parts or source_path.parts[0] != "blobs"):
             raise KnowledgeValidationError("invalid original path")
         _string(parser_name, "parser", 64)
-        with self.sessions.begin() as session:
-            self._begin(session)
-            self._require(session, Library, base_id)
-            blob = session.scalar(select(Blob).where(Blob.sha256 == sha256))
-            if blob is None:
-                blob = Blob(id=str(uuid4()), sha256=sha256, size_bytes=size_bytes, media_type=media_type,
-                            original_relpath=original_relpath)
-                session.add(blob)
-                session.flush()
-            elif blob.size_bytes != size_bytes:
-                raise KnowledgeConflict("blob hash already registered with a different size")
-            row = session.scalar(select(Document).where(Document.base_id == str(base_id), Document.blob_id == blob.id))
-            duplicate = row is not None
-            if row is None:
-                row = Document(id=str(uuid4()), base_id=str(base_id), blob_id=blob.id,
-                               filename=filename, enabled=True, status="queued")
-                session.add(row)
-                session.flush()
-                job = Job(id=str(uuid4()), document_id=row.id, parser_name=parser_name,
-                          request_id="upload", status="queued")
-                session.add(job)
-                session.flush()
-            else:
-                job = session.scalar(select(Job).where(Job.document_id == row.id)
-                                     .order_by(Job.created_at.desc(), Job.id.desc()).limit(1))
-            return {"document": self._document(session, row), "job": self._job(session, job), "duplicate": duplicate}
+        from great_agent.knowledge.access import require_manage
+        require_manage(session,base_id)
+        self._require(session, Library, base_id)
+        blob = session.scalar(select(Blob).where(Blob.sha256 == sha256))
+        if blob is None:
+            blob = Blob(id=str(uuid4()), sha256=sha256, size_bytes=size_bytes, media_type=media_type,
+                        original_relpath=original_relpath)
+            session.add(blob)
+            session.flush()
+        elif blob.size_bytes != size_bytes:
+            raise KnowledgeConflict("blob hash already registered with a different size")
+        row = session.scalar(select(Document).where(Document.base_id == str(base_id), Document.blob_id == blob.id))
+        duplicate = row is not None
+        if row is None:
+            row = Document(id=str(uuid4()), base_id=str(base_id), blob_id=blob.id,
+                           filename=filename, enabled=True, status="queued")
+            session.add(row)
+            session.flush()
+            job = Job(id=str(uuid4()), document_id=row.id, parser_name=parser_name,
+                      request_id="upload", status="queued")
+            session.add(job)
+            session.flush()
+        else:
+            job = session.scalar(select(Job).where(Job.document_id == row.id)
+                                 .order_by(Job.created_at.desc(), Job.id.desc()).limit(1))
+        if source is not None:
+            # Source publication and document registration commit together, including retries.
+            from sqlalchemy import text
+            from datetime import datetime, timezone
+            if source.get('sha256') != sha256:
+                raise KnowledgeValidationError('source file hash changed')
+            require_source_connection(session,source,base_id=base_id)
+            session.execute(text('''INSERT INTO tool_imports
+                (id,connection_id,owner,base_id,document_id,sha256,attachment_key,provenance,created_at)
+                VALUES (:id,:connection_id,:owner,:base_id,:document_id,:sha256,:attachment_key,:provenance,:created_at)
+                ON CONFLICT(connection_id,base_id,attachment_key,sha256) DO UPDATE SET
+                provenance=excluded.provenance,created_at=excluded.created_at'''),
+                dict(id=str(uuid4()), connection_id=source['connection_id'], owner=source['owner'],
+                     base_id=str(base_id), document_id=row.id, sha256=sha256, attachment_key=source['attachment_key'],
+                     provenance=json.dumps(source, ensure_ascii=False), created_at=datetime.now(timezone.utc).isoformat()))
+        result = {"document": self._document(session, row), "job": self._job(session, job), "duplicate": duplicate}
+        if source and source.get('connector_import_operation_id'):
+            # Document registration and its operation receipt commit together.
+            session.execute(text("UPDATE source_import_operations SET state='succeeded',result=:result,error_code=NULL WHERE id=:id"),
+                {'result': json.dumps(result, ensure_ascii=False), 'id': source['connector_import_operation_id']})
+        return result
+
+    @staticmethod
+    def _display_titles(session, base_id=None, document_id=None):
+        from great_agent.knowledge.access import principal
+
+        owner = principal.get()
+        if owner in (None, 'anonymous') or not session.scalar(text(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_document_titles'"
+        )):
+            return {}
+
+        rows = session.execute(text("""
+            SELECT t.document_id, t.custom_title
+            FROM knowledge_document_titles t
+            JOIN knowledge_documents d ON d.id = t.document_id
+            WHERE (:base_id IS NULL OR d.base_id = :base_id) AND t.owner = :owner
+              AND (:document_id IS NULL OR t.document_id = :document_id)
+        """), {'base_id': base_id, 'owner': owner, 'document_id': document_id})
+        return {row.document_id: row.custom_title for row in rows}
 
     def list_documents(self, base_id):
+        from great_agent.knowledge.access import document_visible
+
         with self.sessions() as session:
-            self._require(session, Library, base_id)
-            return [self._document(session, row) for row in session.scalars(
-                select(Document).where(Document.base_id == str(base_id)).order_by(Document.created_at, Document.id))]
+            base = self._require(session, Library, base_id)
+            titles = self._display_titles(session, base.id)
+            rows = session.scalars(select(Document).where(Document.base_id == base.id)
+                                   .order_by(Document.created_at, Document.id))
+            items = []
+            for row in rows:
+                if document_visible(session, row.base_id, row.enabled):
+                    item = self._document(session, row)
+                    if row.id in titles:
+                        item['custom_title'] = titles[row.id]
+                    items.append(item)
+            return items
 
     def get_document(self, document_id):
         with self.sessions() as session:
-            return self._document(session, self._require(session, Document, document_id), details=True)
+            row = self._require(session, Document, document_id)
+            item = self._document(session, row, details=True)
+            titles = self._display_titles(session, row.base_id, row.id)
+            if row.id in titles:
+                item['custom_title'] = titles[row.id]
+            return item
+
+    def rename_document(self, document_id, title):
+        from great_agent.knowledge.access import KnowledgeForbidden, principal, require_current_account
+
+        title = _string(title, 'document display title', 200).strip()
+        with self.sessions.begin() as session:
+            self._begin(session)
+            require_current_account()
+            owner = principal.get()
+            if owner in (None, 'anonymous'):
+                raise KnowledgeForbidden('重命名文献需要登录。')
+            row = self._require(session, Document, document_id)
+            # A shared document can have a different display title for each reader.
+            session.execute(text("""
+                INSERT INTO knowledge_document_titles (document_id, owner, custom_title)
+                VALUES (:id, :owner, :title)
+                ON CONFLICT (document_id, owner) DO UPDATE SET custom_title = excluded.custom_title
+            """), {'id': row.id, 'owner': owner, 'title': title})
+            return {'id': row.id, 'custom_title': title}
 
     def set_enabled(self, document_id, enabled):
         if not isinstance(enabled, bool):
@@ -221,21 +450,27 @@ class KnowledgeRepository:
         with self.sessions.begin() as session:
             self._begin(session)
             row = self._require(session, Document, document_id)
+            from great_agent.knowledge.access import require_manage
+            require_manage(session,row.base_id)
             row.enabled = enabled
             session.flush()
             return self._document(session, row)
 
-    def queue_reparse(self, document_id, parser_name, request_id):
+    def queue_reparse(self, document_id, parser_name, request_id, *, validate_parser=None):
         _string(parser_name, "parser", 64)
         _string(request_id, "request ID", 128)
         with self.sessions.begin() as session:
             self._begin(session)
             document = self._require(session, Document, document_id)
+            from great_agent.knowledge.access import require_manage
+            require_manage(session,document.base_id)
             job = session.scalar(select(Job).where(Job.document_id == document.id, Job.request_id == request_id))
             if job:
                 if job.parser_name != parser_name:
                     raise KnowledgeConflict("request ID already used for another parser")
                 return self._job(session, job)
+            if validate_parser is not None:
+                validate_parser(parser_name)
             if session.scalar(select(Job.id).where(Job.document_id == document.id, Job.status.in_(_BUSY)).limit(1)):
                 raise KnowledgeConflict("document already has an active ingestion job")
             job = Job(id=str(uuid4()), document_id=document.id, parser_name=parser_name,
@@ -389,46 +624,192 @@ class KnowledgeRepository:
             if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or ref not in element_ids for ref in refs):
                 raise KnowledgeValidationError("unknown chunk element reference")
 
-    def publish_job(self, job_id, owner_id, parsed_dict):
+    @staticmethod
+    def _parse_fingerprint(blob_sha, descriptor):
+        return hashlib.sha256(_json({"blob": blob_sha, "parse_cache": descriptor}).encode("utf-8")).hexdigest()
+
+    def claim_extraction(self, job_id, owner_id, descriptor):
+        """A reservation follows the durable job lease and is released by every terminal path."""
+        with self.sessions.begin() as session:
+            self._begin(session)
+            job = self._owned(session, job_id, owner_id)
+            if job is None:
+                return "finished"
+            document = session.get(Document, job.document_id)
+            blob = session.get(Blob, document.blob_id)
+            parse_key, _, _ = artifacts.processing_keys(blob.sha256, descriptor)
+            if session.get(ExtractionClaim, parse_key):
+                return "busy"
+            session.add(ExtractionClaim(parse_key=parse_key, job_id=job.id, owner_id=owner_id))
+            return "claimed"
+
+    @staticmethod
+    def _finish(session, job, document, version):
+        document.active_version_id, document.status = version.id, version.status
+        job.status = "completed" if version.status == "ready" else version.status
+        job.finished_at = utc_now()
+        session.execute(delete(ExtractionClaim).where(ExtractionClaim.job_id == job.id))
+        return True
+
+    @staticmethod
+    def _new_version(session, job, document, fingerprint, parser, warnings, *,
+                     metadata=None, raw=None):
+        version = Version(id=str(uuid4()), document_id=document.id, job_id=job.id,
+                          status="completed_with_warnings" if warnings else "ready",
+                          fingerprint=fingerprint, parser_name=parser["name"], parser_version=parser["version"],
+                          parser_config_json=_json(parser["config"]), metadata_json=_json(metadata or {}),
+                          warnings_json=_json(warnings), raw_document_json=_json(raw))
+        session.add(version)
+        session.flush()
+        return version
+
+    def _attach(self, session, job, document, artifact, descriptor, fingerprint):
+        source = session.get(Version, artifact.chunk_version_id)
+        parser = {"name": source.parser_name, "version": source.parser_version,
+                  "config": json.loads(source.parser_config_json)}
+        if descriptor is not None:
+            parser["config"]["ingestion_adapter"] = descriptor
+        version = self._new_version(session, job, document, fingerprint, parser, json.loads(source.warnings_json))
+        artifacts.add_shells(session, version, artifact.parse_version_id, artifact.chunk_version_id)
+        session.add(artifacts.Binding(version_id=version.id, artifact_id=artifact.id))
+        return self._finish(session, job, document, version)
+
+    @staticmethod
+    def _promote_extraction(session, artifact):
+        from great_agent.db.knowledge_models import KnowledgeExtractionHeadModel as Head
+        session.merge(Head(parse_key=artifact.parse_key, artifact_id=artifact.id))
+
+    def _register_legacy(self, session, blob, parse_key):
+        candidates = session.scalars(select(Version).join(Document, Version.document_id == Document.id)
+            .outerjoin(artifacts.Binding, artifacts.Binding.version_id == Version.id)
+            .where(Document.blob_id == blob.id, artifacts.Binding.version_id.is_(None), Version.status.in_(_PUBLISHED))
+            .order_by(Version.created_at.desc(), Version.id.desc()))
+        for source in candidates:
+            try:
+                descriptor = json.loads(source.parser_config_json).get("ingestion_adapter")
+                if not descriptor or source.fingerprint != self._parse_fingerprint(blob.sha256, descriptor):
+                    continue
+                keys = artifacts.processing_keys(blob.sha256, descriptor)
+                if keys[0] != parse_key:
+                    continue
+                db = session.connection().connection.driver_connection
+                parsed = artifacts.stored_extraction(db, source.id)
+                parsed["chunks"] = artifacts.stored_chunks(db, source.id)
+                self._validate_parsed(parsed)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                # Old/incomplete layouts keep their original IDs and remain readable.
+                continue
+            extraction_hash, content_hash = artifacts.result_hashes(parsed)
+            artifact = artifacts.Artifact(id=str(uuid4()), blob_id=blob.id, parse_key=keys[0],
+                chunk_key=keys[1], fts_key=keys[2], extraction_hash=extraction_hash, content_hash=content_hash,
+                page_count=len(parsed["pages"]), element_count=len(parsed["elements"]), chunk_count=len(parsed["chunks"]),
+                parse_version_id=source.id, chunk_version_id=source.id)
+            session.add(artifact)
+            session.flush()
+            session.add(artifacts.Binding(version_id=source.id, artifact_id=artifact.id))
+            self._promote_extraction(session, artifact)
+            return artifact
+        return None
+
+    def reuse_parsed_job(self, job_id, owner_id, descriptor):
+        with self.sessions.begin() as session:
+            self._begin(session)
+            job = self._owned(session, job_id, owner_id)
+            if not job or job.request_id != "upload":
+                return False
+            document = session.get(Document, job.document_id)
+            blob = session.get(Blob, document.blob_id)
+            fingerprint = self._parse_fingerprint(blob.sha256, descriptor)
+            keys = artifacts.processing_keys(blob.sha256, descriptor)
+            from great_agent.db.knowledge_models import KnowledgeExtractionHeadModel as Head
+            ensure_lexical_generation(session.connection())
+            head = session.get(Head, keys[0])
+            extracted = session.get(artifacts.Artifact, head.artifact_id) if head else self._register_legacy(session, blob, keys[0])
+            if extracted is None:
+                return False
+            artifact = extracted
+            if extracted.chunk_key != keys[1]:
+                registry = artifacts.Artifact
+                artifact = session.scalar(select(registry)
+                    .join(artifacts.Binding, artifacts.Binding.artifact_id == registry.id)
+                    .where(registry.chunk_key == keys[1], registry.extraction_hash == extracted.extraction_hash)
+                    .order_by(text("knowledge_artifact_bindings.rowid DESC")).limit(1))
+            if artifact:
+                return self._attach(session, job, document, artifact, descriptor, fingerprint)
+            parsed = artifacts.stored_extraction(session.connection().connection.driver_connection, extracted.parse_version_id)
+            parsed = artifacts.rechunk(parsed, descriptor["config"])
+            self._validate_parsed(parsed)
+            return self._publish(session, job, document, blob, parsed, descriptor, keys, fingerprint,
+                                 extracted=extracted)
+
+    def publish_job(self, job_id, owner_id, parsed_dict, *, cache_descriptor=None):
         with self.sessions.begin() as session:
             self._begin(session)
             job = self._owned(session, job_id, owner_id)
             if job is None:
                 return False
             self._validate_parsed(parsed_dict)
+            ensure_lexical_generation(session.connection())
             document = session.get(Document, job.document_id)
             blob = session.get(Blob, document.blob_id)
+            if cache_descriptor is not None:
+                config = cache_descriptor["config"]
+                if any(key in config and parsed_dict["parser"]["config"].get(key) != config[key]
+                       for key in artifacts.CHUNK_OPTIONS):
+                    parsed_dict = artifacts.rechunk(parsed_dict, config)
+                    self._validate_parsed(parsed_dict)
             parser = parsed_dict["parser"]
-            status = "completed_with_warnings" if parsed_dict["warnings"] else "ready"
-            fingerprint = hashlib.sha256(_json({"blob": blob.sha256, "parser": parser}).encode("utf-8")).hexdigest()
-            version = Version(id=str(uuid4()), document_id=document.id, job_id=job.id, status=status,
-                              fingerprint=fingerprint, parser_name=parser["name"], parser_version=parser["version"],
-                              parser_config_json=_json(parser["config"]), metadata_json=_json(parsed_dict["metadata"]),
-                              warnings_json=_json(parsed_dict["warnings"]),
-                              raw_document_json=_json(parsed_dict.get("raw_document")))
-            session.add(version)
-            session.flush()
-            for page in parsed_dict["pages"]:
-                session.add(Page(id=str(uuid4()), version_id=version.id, page_index=page["page_index"],
-                                 page_label=page["page_label"], width=page.get("width"), height=page.get("height"),
-                                 role=page["role"], raw_text=page["raw_text"]))
-            element_map = {element["id"]: str(uuid4()) for element in parsed_dict["elements"]}
-            for element in parsed_dict["elements"]:
-                session.add(Element(id=element_map[element["id"]], version_id=version.id, source_id=element["id"],
-                                    kind=element["kind"], text=element["text"], section=element.get("section") or "",
-                                    locations_json=_json(element["locations"]), quality_flags_json=_json(element["quality_flags"]),
-                                    structure_json=_json(element.get("structure"))))
-            for chunk in parsed_dict["chunks"]:
-                session.add(Chunk(id=str(uuid4()), document_id=document.id, version_id=version.id,
-                                  ordinal=chunk["ordinal"], kind=chunk["kind"], text=chunk["text"], section=chunk.get("section") or "",
-                                  locations_json=_json(chunk["locations"]),
-                                  element_ids_json=_json([element_map[identifier] for identifier in chunk["element_ids"]]),
-                                  quality_flags_json=_json(chunk["quality_flags"])))
-            # This flush executes FTS triggers before switching the document pointer.
-            session.flush()
-            document.active_version_id, document.status = version.id, status
-            job.status, job.finished_at = ("completed" if status == "ready" else status), utc_now()
-            return True
+            fingerprint = (self._parse_fingerprint(blob.sha256, cache_descriptor) if cache_descriptor is not None
+                           else hashlib.sha256(_json({"blob": blob.sha256, "parser": parser}).encode()).hexdigest())
+            # A direct publication lacks a pre-extraction descriptor. Its output
+            # is still deduplicated by content, but cannot authorize a later skip.
+            descriptor = cache_descriptor or {**parser, "mode": "direct_publication"}
+            keys = artifacts.processing_keys(blob.sha256, descriptor)
+            return self._publish(session, job, document, blob, parsed_dict, cache_descriptor, keys, fingerprint)
+
+    def _publish(self, session, job, document, blob, parsed, descriptor, keys, fingerprint, extracted=None):
+        actual_parse = extracted is None
+        extraction_hash, content_hash = artifacts.result_hashes(parsed)
+        registry = artifacts.Artifact
+        existing = session.scalar(select(registry).where(registry.chunk_key == keys[1],
+                                                         registry.content_hash == content_hash))
+        if existing:
+            if actual_parse:
+                self._promote_extraction(session, existing)
+            return self._attach(session, job, document, existing, descriptor, fingerprint)
+        if extracted is None:
+            extracted = session.scalar(select(registry).where(registry.parse_key == keys[0],
+                registry.extraction_hash == extraction_hash).limit(1))
+        parser = dict(parsed["parser"])
+        if descriptor is not None:
+            parser["config"] = {**parser["config"], "ingestion_adapter": descriptor}
+        version = self._new_version(session, job, document, fingerprint, parser, parsed["warnings"],
+            metadata=None if extracted else parsed["metadata"], raw=None if extracted else parsed.get("raw_document"))
+        if extracted:
+            element_map = artifacts.add_shells(session, version, extracted.parse_version_id)
+        else:
+            for page in parsed["pages"]:
+                session.add(Page(id=str(uuid4()), version_id=version.id, **page))
+            element_map = {element["id"]: str(uuid4()) for element in parsed["elements"]}
+            for e in parsed["elements"]:
+                session.add(Element(id=element_map[e["id"]], version_id=version.id, source_id=e["id"],
+                    kind=e["kind"], text=e["text"], section=e.get("section") or "", locations_json=_json(e["locations"]),
+                    quality_flags_json=_json(e["quality_flags"]), structure_json=_json(e.get("structure"))))
+        for c in parsed["chunks"]:
+            session.add(Chunk(id=str(uuid4()), document_id=document.id, version_id=version.id,
+                ordinal=c["ordinal"], kind=c["kind"], text=c["text"], section=c.get("section") or "",
+                locations_json=_json(c["locations"]), element_ids_json=_json([element_map[i] for i in c["element_ids"]]),
+                quality_flags_json=_json(c["quality_flags"])))
+        artifact = registry(id=str(uuid4()), blob_id=blob.id, parse_key=keys[0], chunk_key=keys[1], fts_key=keys[2],
+            extraction_hash=extraction_hash, content_hash=content_hash, chunk_version_id=version.id,
+            page_count=len(parsed["pages"]), element_count=len(parsed["elements"]), chunk_count=len(parsed["chunks"]),
+            parse_version_id=extracted.parse_version_id if extracted else version.id)
+        session.add(artifact)
+        session.flush()
+        session.add(artifacts.Binding(version_id=version.id, artifact_id=artifact.id))
+        if actual_parse:
+            self._promote_extraction(session, artifact)
+        return self._finish(session, job, document, version)
 
     def fail_job(self, job_id, owner_id, error_code, error_message):
         _string(error_code, "error code", 100)
@@ -438,6 +819,7 @@ class KnowledgeRepository:
             job = self._owned(session, job_id, owner_id)
             if job is None:
                 return False
+            session.execute(delete(ExtractionClaim).where(ExtractionClaim.job_id == job.id))
             job.status, job.error_code, job.error_message, job.finished_at = "failed", error_code, error_message, utc_now()
             document = session.get(Document, job.document_id)
             old = session.get(Version, document.active_version_id) if document.active_version_id else None
@@ -446,6 +828,7 @@ class KnowledgeRepository:
 
     @staticmethod
     def _requeue(session, job):
+        session.execute(delete(ExtractionClaim).where(ExtractionClaim.job_id == job.id))
         job.status, job.owner_id, job.started_at, job.finished_at = "queued", None, None, None
         session.get(Document, job.document_id).status = "queued"
 
@@ -473,8 +856,10 @@ class KnowledgeRepository:
                 raise KnowledgeNotFound("unknown published version")
             filters = (Chunk.document_id == document.id, Chunk.version_id == version.id)
             total = session.scalar(select(func.count()).select_from(Chunk).where(*filters))
-            items = [_serialize(row) for row in session.scalars(select(Chunk).where(*filters)
-                     .order_by(Chunk.ordinal).offset(offset).limit(limit))]
+            chunks = artifacts.CHUNKS
+            items = [_serialize(row) for row in session.execute(select(chunks).where(
+                chunks.c.document_id == document.id, chunks.c.version_id == version.id)
+                .order_by(chunks.c.ordinal).offset(offset).limit(limit))]
             return {"items": items, "total": total}
 
     def get_chunk(self, chunk_id):
@@ -484,7 +869,10 @@ class KnowledgeRepository:
             version = self._require(session, Version, chunk.version_id)
             if not document.enabled or version.status not in _PUBLISHED:
                 raise KnowledgeNotFound("chunk source is unavailable")
-            return _serialize(chunk)
+            resolved = artifacts.read_chunk(session, chunk.id)
+            if resolved is None:
+                raise KnowledgeNotFound("chunk source is unavailable")
+            return _serialize(resolved)
 
     def search(self, base_id, query, document_ids=None, limit=8):
         _string(query, "query", 4000, empty=True)
@@ -495,10 +883,11 @@ class KnowledgeRepository:
         # Quoting every term removes FTS operators/column selectors and all SQL
         # values stay bound. Scientific words remain a lexical OR query.
         terms = _lexical_terms(query)
-        with self.sessions() as session:
+        with self.sessions.begin() as session:
             self._require(session, Library, base_id)
             if not terms or document_ids == []:
                 return {"mode": "lexical", "items": []}
+            ensure_lexical_generation(session.connection())
             match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
             parameters = {"base_id": str(base_id), "match": match, "limit": limit}
             extra = ""
@@ -506,21 +895,25 @@ class KnowledgeRepository:
                 parameters.update({f"doc{index}": value for index, value in enumerate(document_ids)})
                 extra = " AND d.id IN (" + ",".join(f":doc{index}" for index in range(len(document_ids))) + ")"
             matches = session.execute(text("""SELECT c.id, bm25(knowledge_chunks_fts) AS score
-                FROM knowledge_chunks_fts JOIN knowledge_chunks c ON c.rowid=knowledge_chunks_fts.rowid
-                JOIN knowledge_documents d ON d.id=c.document_id
-                JOIN knowledge_versions v ON v.id=c.version_id
+                """ + artifacts.FTS_FROM + """
                 WHERE knowledge_chunks_fts MATCH :match AND d.base_id=:base_id
                 AND d.enabled=1 AND d.active_version_id=c.version_id
                 AND v.status IN ('ready','completed_with_warnings')""" + extra +
                 " ORDER BY score, c.ordinal, c.id LIMIT :limit"), parameters).all()
             items = []
+            titles = {}
             for identifier, score in matches:
                 chunk = session.get(Chunk, identifier)
                 document = session.get(Document, chunk.document_id)
                 version = session.get(Version, chunk.version_id)
-                result = _serialize(chunk)
-                title = json.loads(version.metadata_json).get("title") or document.filename
-                result.update(filename=document.filename, title=title, base_id=document.base_id,
+                resolved = artifacts.read_chunk(session, chunk.id)
+                if resolved is None:
+                    continue
+                result = _serialize(resolved)
+                if document.id not in titles:
+                    titles[document.id] = display_metadata(session,document.id).get('title') or (
+                        json.loads(artifacts.extraction_version(session,version).metadata_json).get('title') or document.filename)
+                result.update(filename=document.filename, title=titles[document.id], base_id=document.base_id,
                               chunk_id=chunk.id, score=float(score))
                 items.append(result)
             return {"mode": "lexical", "items": items}

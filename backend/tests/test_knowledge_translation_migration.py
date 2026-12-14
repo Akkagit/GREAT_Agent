@@ -10,7 +10,7 @@ from great_agent.db.engine import create_engine_and_session_factory
 from great_agent.db.models import Base
 from great_agent.db.knowledge_chat_schema import TABLE_NAMES as CHAT_TABLES
 from great_agent.db.knowledge_translation_schema import TABLE_NAMES
-from great_agent.db.schema import require_runtime_schema, upgrade_runtime_database
+from great_agent.db.schema import RUNTIME_SCHEMA_REVISION, require_runtime_schema, upgrade_runtime_database
 
 
 def test_0007_requires_migration_even_after_create_all(tmp_path):
@@ -43,7 +43,7 @@ def test_translation_upgrade_downgrade_and_0007_tables_are_independent(tmp_path)
         command.upgrade(config, 'head')
         require_runtime_schema(engine)
         with sqlite3.connect(database) as db:
-            assert db.execute('SELECT version_num FROM alembic_version').fetchone() == ('0010',)
+            assert db.execute('SELECT version_num FROM alembic_version').fetchone() == (RUNTIME_SCHEMA_REVISION,)
             assert db.execute('SELECT title FROM conversations').fetchone() == ('old',)
     finally:
         engine.dispose()

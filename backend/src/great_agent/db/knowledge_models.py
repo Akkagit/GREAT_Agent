@@ -73,6 +73,51 @@ class KnowledgeVersionModel(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
+class KnowledgeArtifactModel(Base):
+    """Immutable machine output; canonical rows may predate this registry."""
+    __tablename__ = "knowledge_artifacts"
+    __table_args__ = (UniqueConstraint("chunk_key", "content_hash", name="uq_artifact_result"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    blob_id: Mapped[str] = mapped_column(ForeignKey("knowledge_blobs.id"))
+    parse_key: Mapped[str] = mapped_column(String(64), index=True)
+    chunk_key: Mapped[str] = mapped_column(String(64), index=True)
+    fts_key: Mapped[str] = mapped_column(String(64))
+    extraction_hash: Mapped[str] = mapped_column(String(64))
+    content_hash: Mapped[str] = mapped_column(String(64))
+    page_count: Mapped[int] = mapped_column(Integer)
+    element_count: Mapped[int] = mapped_column(Integer)
+    chunk_count: Mapped[int] = mapped_column(Integer)
+    parse_version_id: Mapped[str] = mapped_column(ForeignKey("knowledge_versions.id"))
+    chunk_version_id: Mapped[str] = mapped_column(ForeignKey("knowledge_versions.id"), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class KnowledgeArtifactBindingModel(Base):
+    __tablename__ = "knowledge_artifact_bindings"
+    version_id: Mapped[str] = mapped_column(ForeignKey("knowledge_versions.id"), primary_key=True)
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("knowledge_artifacts.id"), index=True)
+
+
+class KnowledgeExtractionClaimModel(Base):
+    __tablename__ = "knowledge_extraction_claims"
+    parse_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey("knowledge_jobs.id"), unique=True)
+    owner_id: Mapped[str] = mapped_column(String(128))
+
+
+class KnowledgeExtractionHeadModel(Base):
+    """The latest successful actual parser run can point back to an older identical result."""
+    __tablename__ = "knowledge_extraction_heads"
+    parse_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    artifact_id: Mapped[str] = mapped_column(ForeignKey("knowledge_artifacts.id"))
+
+
+class KnowledgeLexicalGenerationModel(Base):
+    __tablename__ = "knowledge_lexical_generation"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fingerprint: Mapped[str] = mapped_column(String(64))
+
+
 class KnowledgePageModel(Base):
     __tablename__ = "knowledge_pages"
     __table_args__ = (UniqueConstraint("version_id", "page_index", name="uq_knowledge_version_page"),)
@@ -120,7 +165,7 @@ def _check_knowledge_fts(metadata, connection, **kwargs):
     del metadata, kwargs
     if connection.dialect.name == "sqlite":
         from great_agent.db.knowledge_schema import verify_knowledge_fts
-        verify_knowledge_fts(connection, allow_missing=True)
+        verify_knowledge_fts(connection, allow_missing=True, allow_legacy=True)
 
 
 @event.listens_for(Base.metadata, "after_create")

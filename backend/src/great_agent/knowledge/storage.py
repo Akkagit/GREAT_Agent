@@ -40,6 +40,10 @@ class KnowledgeStorage:
             raise ValueError("unsupported upload type; expected PDF, MD or TXT")
         return extension, media_type
 
+    @staticmethod
+    def blob_relpath(digest, extension):
+        return f"blobs/{digest[:2]}/{digest}{extension}"
+
     def store_bytes(self, data: bytes, filename: str) -> dict:
         return self.store_stream(io.BytesIO(data), filename)
 
@@ -74,7 +78,7 @@ class KnowledgeStorage:
             if media_type.startswith("text/") and b"\x00" in prefix:
                 raise ValueError("binary content is not a text document")
             sha256 = digest.hexdigest()
-            relative = f"blobs/{sha256[:2]}/{sha256}{extension}"
+            relative = self.blob_relpath(sha256,extension)
             target = self.original_path(relative)
             target.parent.mkdir(parents=True, exist_ok=True)
             target = self.original_path(relative)

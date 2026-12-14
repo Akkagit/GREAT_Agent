@@ -28,6 +28,7 @@ class ExperimentModel(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    custom_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     current_revision_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("plan_revisions.id"), nullable=True
     )
@@ -104,6 +105,7 @@ class TaskAttemptModel(Base):
     )
     number: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)
+    custom_title: Mapped[str | None] = mapped_column(Text, nullable=True)
     pid: Mapped[int | None] = mapped_column(Integer, nullable=True)
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
