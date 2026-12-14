@@ -25,6 +25,7 @@ import webbrowser
 
 import psutil
 from great_agent.config import AppSettings
+from great_agent.runtime.local_probe import NoRedirect, probe_requests
 from great_agent.runtime.worker_lock import WorkerLock
 
 
@@ -250,8 +251,8 @@ def terminate_owned(child):
         raise RuntimeError('Owned service processes did not stop; frontend rollback withheld.')
 
 
-def await_health(children, base_url, expected_index, timeout):
-    opener = build_opener(ProxyHandler({}))
+def await_health(children, base_url, expected_index, timeout, *, auth_root=None, auth_database=None):
+    opener = build_opener(ProxyHandler({}), NoRedirect())
     deadline = time.monotonic() + timeout
     ready_since = None
     while time.monotonic() < deadline:
@@ -259,25 +260,26 @@ def await_health(children, base_url, expected_index, timeout):
             remember_descendants(child)
             if child.poll() is not None:
                 raise RuntimeError(f'{name} exited with {child.returncode}; inspect its release log.')
-        try:
-            with opener.open(base_url + '/api/v1/health', timeout=2) as response:
-                data = json.load(response)
-                healthy = data.get('status') == 'ok' and data.get('mode') == 'local'
-            readiness_url = base_url + '/api/v1/readiness'
-            if 'worker' not in children:
-                readiness_url += '?require_worker=false'
-            with opener.open(readiness_url, timeout=2) as response:
-                healthy = healthy and json.load(response).get('ready') is True
-            with opener.open(base_url + '/', timeout=2) as response:
-                healthy = healthy and response.read() == expected_index
-            if healthy:
-                ready_since = ready_since or time.monotonic()
-                if time.monotonic() - ready_since >= 2:
-                    return
-            else:
+        with probe_requests(base_url, auth_root, auth_database=auth_database) as request:
+            try:
+                with opener.open(request('/api/v1/health'), timeout=2) as response:
+                    data = json.load(response)
+                    healthy = data.get('status') == 'ok' and data.get('mode') == 'local'
+                readiness_path = '/api/v1/readiness'
+                if 'worker' not in children:
+                    readiness_path += '?require_worker=false'
+                with opener.open(request(readiness_path), timeout=2) as response:
+                    healthy = healthy and json.load(response).get('ready') is True
+                with opener.open(request('/'), timeout=2) as response:
+                    healthy = healthy and response.read() == expected_index
+                if healthy:
+                    ready_since = ready_since or time.monotonic()
+                    if time.monotonic() - ready_since >= 2:
+                        return
+                else:
+                    ready_since = None
+            except (OSError, ValueError):
                 ready_since = None
-        except (OSError, ValueError):
-            ready_since = None
         time.sleep(0.25)
     raise RuntimeError(f'Health/page verification timed out after {timeout}s.')
 
@@ -314,7 +316,9 @@ def start(root, config, *, no_build=False, no_browser=False, api_only=False, hea
                 children[name] = launch(cli_command(name, config), root, release / f'{name}.log')
                 print(f'{name} starting PID={children[name].pid}', flush=True)
             base_url = f'http://{settings.host}:{settings.port}'
-            await_health(children, base_url, (root / 'frontend/dist/index.html').read_bytes(), health_timeout)
+            auth_database = settings.database_path.with_name('web_auth.db') if settings.web_auth_enabled else None
+            await_health(children, base_url, (root / 'frontend/dist/index.html').read_bytes(), health_timeout,
+                         auth_root=root if auth_database is not None else None, auth_database=auth_database)
             pid_root.mkdir(parents=True, exist_ok=True)
             for name, child in children.items():
                 (pid_root / f'{name}.pid').write_text(str(child.pid), encoding='ascii')

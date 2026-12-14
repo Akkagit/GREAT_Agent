@@ -173,7 +173,7 @@ def test_current_schema_does_not_backup_or_migrate_again(tmp_path, monkeypatch):
 
 def isolated_start(app, root, monkeypatch):
     settings = SimpleNamespace(project_root=root, host='127.0.0.1', port=8765,
-                               research=SimpleNamespace(enabled=True))
+                               research=SimpleNamespace(enabled=True), web_auth_enabled=False)
     monkeypatch.setattr(app.AppSettings, 'load', lambda *args: settings)
     monkeypatch.setattr(app, 'assert_idle', lambda *args: None)
     def build(root, release):
@@ -220,7 +220,7 @@ def test_health_failure_rolls_back_dist_and_stops_only_owned_children(tmp_path, 
         return child
     monkeypatch.setattr(app, 'launch', launch)
     monkeypatch.setattr(app, 'terminate_owned', lambda child: child.terminate())
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError('health failed')
     monkeypatch.setattr(app, 'await_health', fail)
     pid_root = root/'data/pids'

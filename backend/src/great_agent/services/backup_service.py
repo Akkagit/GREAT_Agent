@@ -7,7 +7,7 @@ contain only paths, counts and integrity results, never configuration values.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
@@ -26,7 +26,11 @@ import psutil
 from great_agent.runtime.worker_lock import WorkerAlreadyRunning, WorkerLock
 
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 3
+AUTH_SNAPSHOT = "data/web_auth.db"
+SKILL_CATALOG = "skills/catalog.sqlite3"
+SKILL_PACKAGE = re.compile(r"skills/versions/([0-9a-f]{64})\.zip")
+LEGACY_SOURCE_KEYS = {"database", "runs", "knowledge", "project"}
 INDEX_POLICY = {
     'strategy': 'rebuild',
     'originals': 'knowledge/blobs',
@@ -57,12 +61,27 @@ def _resources(settings):
     database = _path(settings.database_path)
     project = _path(getattr(settings, 'project_root', database.parent.parent))
     knowledge = getattr(getattr(settings, 'knowledge', None), 'root', None)
-    return {'database': database, 'runs': _path(settings.run_root),
+    resources = {'database': database, 'runs': _path(settings.run_root),
             'knowledge': _path(knowledge or project / 'data/knowledge'), 'project': project}
+    if getattr(settings, 'web_auth_enabled', False):
+        resources['web_auth'] = _path(database.with_name('web_auth.db'))
+    skills = _path(database.parent / 'skills')
+    if skills.exists():
+        if not _path(skills / 'catalog.sqlite3').is_file():
+            raise RuntimeError('Skill catalog is missing')
+        resources['skills'] = skills
+    return resources
 
 
 def _validate_layout(resources, config, destination):
     sources = [resources[name] for name in ('database', 'runs', 'knowledge')] + [config]
+    if 'skills' in resources:
+        sources.append(resources['skills'])
+    if 'web_auth' in resources:
+        auth = resources['web_auth']
+        if not auth.is_relative_to(resources['project']):
+            raise RuntimeError('Authentication database must be inside the project')
+        sources.append(auth)
     for index, first in enumerate(sources):
         for second in sources[index + 1:]:
             if _overlaps(first, second):
@@ -79,6 +98,10 @@ def _empty_destination(destination):
 def _assert_offline(resources):
     """Read only resource fields from recognized app processes' configurations."""
     ours = [resources[key] for key in ('database', 'runs', 'knowledge')]
+    if 'web_auth' in resources:
+        ours.append(resources['web_auth'])
+    if 'skills' in resources:
+        ours.append(resources['skills'])
     for process in psutil.process_iter(['pid', 'cmdline']):
         if process.pid == os.getpid():
             continue
@@ -97,7 +120,10 @@ def _assert_offline(resources):
             raw = tomllib.loads(candidate.read_text(encoding='utf-8'))
             project = (cwd / raw['project_root']).resolve()
             their = [(cwd / raw[key]).resolve() for key in ('database_path', 'run_root')]
+            their.append(their[0].parent / 'skills')
             their.append((cwd / raw.get('knowledge', {}).get('root', project / 'data/knowledge')).resolve())
+            if raw.get('web_auth_enabled'):
+                their.append(their[0].with_name('web_auth.db'))
             if project == resources['project'] or any(_overlaps(a, b) for a in ours for b in their):
                 raise RuntimeError('Active API/Worker shares snapshot resources; stop services first')
         except psutil.NoSuchProcess:
@@ -114,6 +140,8 @@ def _relative(value):
            re.fullmatch(r'(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?', part) for part in parts):
         raise RuntimeError('Invalid manifest path')
     relative = PurePosixPath(value)
+    if value in (AUTH_SNAPSHOT, SKILL_CATALOG) or SKILL_PACKAGE.fullmatch(value):
+        return relative
     if relative.is_absolute() or (len(parts) == 1 and value not in ('config.toml', 'database.sqlite3')) or (
             len(parts) > 1 and parts[0] not in ('runs', 'knowledge')):
         raise RuntimeError('Invalid manifest path')
@@ -165,6 +193,68 @@ def _database_checks(path):
         raise RuntimeError('SQLite integrity check failed') from None
 
 
+def _auth_checks(path):
+    from great_agent.web_auth import validate_auth_database
+
+    # Pre-upgrade snapshots remain recoverable through the explicit auth upgrade.
+    validate_auth_database(path, allow_legacy=True)
+    _database_checks(path)
+
+
+def _snapshot_auth(source, target):
+    target.parent.mkdir()
+    # The destination contains credential hashes. Create it privately and
+    # exclusively before letting SQLite populate it.
+    os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    with closing(sqlite3.connect(source.as_uri() + '?mode=ro', uri=True)) as src:
+        with closing(sqlite3.connect(target)) as dest:
+            src.backup(dest)
+            dest.execute('PRAGMA journal_mode=DELETE')
+            # Restoring a backup must not reactivate sessions that since logged out.
+            dest.execute('PRAGMA secure_delete=ON')
+            dest.execute('DELETE FROM session')
+            dest.commit()
+    _auth_checks(target)
+
+
+def _catalog_packages(catalog):
+    """Select every retained version, including historical versions of removed skills."""
+    _database_checks(catalog)
+    with closing(sqlite3.connect(catalog.as_uri() + '?mode=ro', uri=True)) as db:
+        if db.execute('SELECT 1 FROM previews LIMIT 1').fetchone():
+            raise RuntimeError('Skill snapshot contains staged previews')
+        if db.execute('''SELECT 1 FROM skills s LEFT JOIN versions v
+                ON v.id=s.current_version AND v.skill_id=s.id WHERE v.id IS NULL LIMIT 1''').fetchone():
+            raise RuntimeError('Current skill version is missing or belongs to a different skill')
+        hashes = [row[0] for row in db.execute('SELECT DISTINCT sha FROM versions')]
+        if any(not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest) for digest in hashes):
+            raise RuntimeError('Invalid skill package digest in catalog')
+        return {f'skills/versions/{digest}.zip': digest for digest in hashes}
+
+
+def _snapshot_skills(source, destination):
+    catalog = _path(destination / SKILL_CATALOG)
+    catalog.parent.mkdir()
+    with closing(sqlite3.connect(_path(source / 'catalog.sqlite3').as_uri() + '?mode=ro', uri=True)) as src:
+        with closing(sqlite3.connect(catalog)) as dest:
+            src.backup(dest)
+            dest.execute('PRAGMA journal_mode=DELETE')
+            dest.execute('PRAGMA secure_delete=ON')
+            dest.execute('DELETE FROM previews')
+            dest.commit()
+            dest.execute('VACUUM')
+    files = {SKILL_CATALOG: _digest(catalog)}
+    (catalog.parent / 'versions').mkdir()
+    for relative, digest in _catalog_packages(catalog).items():
+        filename = digest + '.zip'
+        target = _path(destination / relative)
+        shutil.copyfile(_path(source / 'versions' / filename), target)
+        files[relative] = _digest(target)
+        if files[relative]['sha256'] != digest:
+            raise RuntimeError('Skill package does not match catalog digest')
+    return files
+
+
 def _run_relative(value, original_runs):
     try:
         relative = Path(value).relative_to(original_runs).as_posix()
@@ -178,12 +268,24 @@ def _reference_checks(database, directory, original_runs):
     """A valid DB alone cannot prove that its original documents survived."""
     with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        required_versions = _historical_skill_versions(connection, tables)
+        if required_versions:
+            catalog = _path(database.parent / SKILL_CATALOG)
+            if not catalog.is_file():
+                raise RuntimeError('Historical skill versions require a skill catalog')
+            with closing(sqlite3.connect(catalog.as_uri() + '?mode=ro', uri=True)) as db:
+                stored = set(db.execute('SELECT skill_id, id, sha FROM versions'))
+            if not required_versions.issubset(stored):
+                raise RuntimeError('Historical skill version or digest missing from catalog')
         if 'knowledge_blobs' in tables:
             for relative, digest, size in connection.execute('SELECT original_relpath, sha256, size_bytes FROM knowledge_blobs'):
                 _relative('knowledge/' + relative)
                 original = _path(directory / 'knowledge' / relative)
                 if not relative.startswith('blobs/') or not original.is_file() or _digest(original) != {'sha256': digest, 'size_bytes': size}:
                     raise RuntimeError('Knowledge original is missing or does not match its reference')
+        if 'knowledge_artifacts' in tables:
+            from great_agent.db.knowledge_schema import verify_artifact_manifest
+            verify_artifact_manifest(connection)
         for table, column in (('result_files', 'path'), ('task_attempts', 'log_path')):
             if table not in tables:
                 continue
@@ -191,6 +293,30 @@ def _reference_checks(database, directory, original_runs):
                 relative = _run_relative(value, original_runs)
                 if not _path(directory / 'runs' / relative).is_file():
                     raise RuntimeError('Historical artifact or log reference is missing')
+
+
+def _historical_skill_versions(connection, tables):
+    versions = set()
+    def add(items):
+        if not isinstance(items, list):
+            raise RuntimeError('Invalid historical skill snapshot')
+        for item in items:
+            if not isinstance(item, dict) or not all(isinstance(item.get(k), str) for k in ('id', 'version_id', 'sha256')):
+                raise RuntimeError('Invalid historical skill reference')
+            versions.add((item['id'], item['version_id'], item['sha256']))
+
+    if 'conversation_runs' in tables:
+        # Text operations in SQLite stop at the NUL used by our input envelope.
+        prefix = b'\0skills:'
+        for (content,) in connection.execute('SELECT input_text FROM conversation_runs '
+                'WHERE substr(CAST(input_text AS BLOB), 1, ?) = ?', (len(prefix), prefix)):
+            add(json.loads(content[len(prefix):])[1])
+    for table, column in (('knowledge_retrieval_traces', 'snapshot_json'), ('research_runs', 'context_json')):
+        if table in tables:
+            for (content,) in connection.execute(f"SELECT json_extract({column}, '$.skills') FROM {table} "
+                    f"WHERE json_type({column}, '$.skills') IS NOT NULL"):
+                add(json.loads(content))
+    return versions
 
 
 def _runtime_versions():
@@ -226,6 +352,9 @@ def backup(settings, config, destination, *, allow_missing_database=False):
             except sqlite3.OperationalError:
                 raise RuntimeError('Database is busy; stop all writers before backup') from None
             _database_checks(resources['database'])
+        auth_source = resources.get('web_auth')
+        if auth_source is not None:
+            _auth_checks(auth_source)
         before = _inventory(resources, config)
         for relative in before:
             _relative(relative)
@@ -252,16 +381,22 @@ def backup(settings, config, destination, *, allow_missing_database=False):
                     # from creating unmanifested -wal/-shm sidecars.
                     target_db.execute('PRAGMA journal_mode=DELETE')
             _database_checks(destination / 'database.sqlite3')
-            _reference_checks(destination / 'database.sqlite3', destination, resources['runs'])
         if before != _inventory(resources, config):
             raise RuntimeError('Source files changed during snapshot; incomplete backup retained')
         files = dict(before)
+        if 'skills' in resources:
+            files.update(_snapshot_skills(resources['skills'], destination))
+        if auth_source is not None:
+            auth_target = _path(destination / AUTH_SNAPSHOT)
+            _snapshot_auth(auth_source, auth_target)
+            files[AUTH_SNAPSHOT] = _digest(auth_target)
         if database_exists:
             files['database.sqlite3'] = _digest(destination / 'database.sqlite3')
+            _reference_checks(destination / 'database.sqlite3', destination, resources['runs'])
         for relative, expected in files.items():
             if _digest(_path(destination / relative)) != expected:
                 raise RuntimeError('Copied snapshot checksum mismatch')
-        manifest = {'format_version': FORMAT_VERSION,
+        manifest = {'format_version': FORMAT_VERSION if 'skills' in resources else (2 if auth_source is not None else 1),
                     'created_at': datetime.now(timezone.utc).isoformat(),
                     'database_existed': database_exists,
                     'source_paths': {key: str(value) for key, value in resources.items()},
@@ -284,13 +419,31 @@ def _manifest(directory):
         value = json.loads(_path(directory / 'manifest.json').read_text(encoding='utf-8'), object_pairs_hook=_strict_pairs)
     except (OSError, ValueError):
         raise RuntimeError('Invalid backup manifest') from None
-    if (not isinstance(value, dict) or value.get('format_version') != FORMAT_VERSION or
-            not isinstance(value.get('database_existed'), bool) or not isinstance(value.get('files'), dict) or
-            not isinstance(value.get('source_paths'), dict) or set(value['source_paths']) != {'database', 'runs', 'knowledge', 'project'} or
+    version = value.get('format_version') if isinstance(value, dict) else None
+    if type(version) is not int or version not in (1, 2, FORMAT_VERSION):
+        raise RuntimeError('Invalid backup manifest version')
+    files = value.get('files')
+    has_auth = version == 2 or (version == FORMAT_VERSION and isinstance(files, dict) and AUTH_SNAPSHOT in files)
+    source_keys = LEGACY_SOURCE_KEYS | ({'web_auth'} if has_auth else set()) | ({'skills'} if version == FORMAT_VERSION else set())
+    if (not isinstance(value.get('database_existed'), bool) or not isinstance(value.get('files'), dict) or
+            not isinstance(value.get('source_paths'), dict) or set(value['source_paths']) != source_keys or
             not all(isinstance(item, str) and Path(item).is_absolute() for item in value['source_paths'].values()) or
             value.get('index_policy') != INDEX_POLICY):
         raise RuntimeError('Invalid backup manifest structure')
     required = {'config.toml'} | ({'database.sqlite3'} if value['database_existed'] else set())
+    if has_auth:
+        required.add(AUTH_SNAPSHOT)
+        paths = value['source_paths']
+        if Path(paths['web_auth']) != Path(paths['database']).with_name('web_auth.db'):
+            raise RuntimeError('Invalid authentication database source path')
+    elif AUTH_SNAPSHOT in value['files']:
+        raise RuntimeError('Unexpected authentication database in legacy backup')
+    if version == FORMAT_VERSION:
+        required.add(SKILL_CATALOG)
+        if Path(value['source_paths']['skills']) != Path(value['source_paths']['database']).parent / 'skills':
+            raise RuntimeError('Invalid skill catalog source path')
+    elif any(relative.startswith('skills/') for relative in value['files']):
+        raise RuntimeError('Unexpected skill catalog in legacy backup')
     if not required.issubset(value['files']) or ('database.sqlite3' in value['files']) != value['database_existed']:
         raise RuntimeError('Incomplete backup manifest')
     seen = set()
@@ -320,6 +473,13 @@ def verify(directory):
     if manifest['database_existed']:
         _database_checks(directory / 'database.sqlite3')
         _reference_checks(directory / 'database.sqlite3', directory, Path(manifest['source_paths']['runs']))
+    if AUTH_SNAPSHOT in actual:
+        _auth_checks(directory / AUTH_SNAPSHOT)
+    if SKILL_CATALOG in actual:
+        expected = _catalog_packages(directory / SKILL_CATALOG)
+        packages = {p: record['sha256'] for p, record in actual.items() if SKILL_PACKAGE.fullmatch(p)}
+        if packages != expected:
+            raise RuntimeError('Skill package inventory does not match catalog')
     return {'status': 'ok', 'file_count': len(actual), 'database_integrity': 'ok' if manifest['database_existed'] else 'absent',
             'index_strategy': 'rebuild'}
 
@@ -400,7 +560,15 @@ def restore(directory, destination, *, settings=None):
         raw = tomllib.loads((directory / 'config.toml').read_text(encoding='utf-8'))
     except (OSError, ValueError):
         raise RuntimeError('Invalid saved configuration; review backup manually') from None
-    raw.update(project_root=str(destination), database_path=str(destination / 'database.sqlite3'), run_root=str(destination / 'runs'))
+    has_auth = AUTH_SNAPSHOT in manifest['files']
+    # Keep the restored auth file beside the active runtime database, matching
+    # the same instance layout used by startup and the API.
+    restored_db = destination / ('data/database.sqlite3' if has_auth else 'database.sqlite3')
+    raw.update(project_root=str(destination), database_path=str(restored_db), run_root=str(destination / 'runs'))
+    if has_auth:
+        raw['web_auth_enabled'] = True
+    elif raw.get('web_auth_enabled'):
+        raise RuntimeError('Enabled authentication requires a database snapshot')
     raw.setdefault('knowledge', {})['root'] = str(destination / 'knowledge')
     restored_config = _toml(raw)
     knowledge_owner = Path(str(resources['database']) + '.knowledge')
@@ -412,18 +580,29 @@ def restore(directory, destination, *, settings=None):
             (destination / name).mkdir()
         for relative, expected in manifest['files'].items():
             source = _path(directory / relative)
-            target = _path(destination / ('original-config.toml' if relative == 'config.toml' else relative))
+            if relative == 'database.sqlite3':
+                target = _path(restored_db)
+            elif relative.startswith('skills/'):
+                target = _path(restored_db.parent / relative)
+            else:
+                target = _path(destination / ('original-config.toml' if relative == 'config.toml' else relative))
             if not target.is_relative_to(destination):
                 raise RuntimeError('Restore target path escapes destination')
             target.parent.mkdir(parents=True, exist_ok=True)
-            with source.open('rb') as input_file, target.open('xb') as output_file:
+            if relative == AUTH_SNAPSHOT:
+                output = os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb')
+            else:
+                output = target.open('xb')
+            with output as output_file, source.open('rb') as input_file:
                 shutil.copyfileobj(input_file, output_file)
             if _digest(target) != expected:
                 raise RuntimeError('Restored snapshot checksum mismatch')
-        _database_checks(destination / 'database.sqlite3')
-        relocated = _relocate_history(destination / 'database.sqlite3', Path(manifest['source_paths']['runs']), destination / 'runs')
-        _database_checks(destination / 'database.sqlite3')
-        _reference_checks(destination / 'database.sqlite3', destination, destination / 'runs')
+        _database_checks(restored_db)
+        relocated = _relocate_history(restored_db, Path(manifest['source_paths']['runs']), destination / 'runs')
+        _database_checks(restored_db)
+        _reference_checks(restored_db, destination, destination / 'runs')
+        if has_auth:
+            _auth_checks(destination / AUTH_SNAPSHOT)
         with (destination / 'config.toml').open('x', encoding='utf-8') as stream:
             stream.write(restored_config)
         report = {'status': 'ok', 'file_count': len(manifest['files']), 'database_integrity': 'ok',

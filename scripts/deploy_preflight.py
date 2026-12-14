@@ -1,7 +1,8 @@
-"""Read-only invited-trial checks; never start services, migrate, or run GREAT.
+"""Invited-trial checks; never start services, migrate, or run GREAT.
 
 Default: configuration and filesystem only. --probe: loopback health endpoints
-only, with environment proxies and redirects disabled. Public acceptance is a
+only, with environment proxies and redirects disabled. Authenticated probes
+create and revoke a short-lived local session. Public acceptance is a
 separate operator step. --report creates a NEW JSON file and never overwrites.
 """
 from __future__ import annotations
@@ -14,13 +15,10 @@ import os
 from pathlib import Path
 import sys
 from urllib.parse import unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+from urllib.request import ProxyHandler, build_opener
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
+from great_agent.runtime.local_probe import NoRedirect, probe_requests
 
 class Assets(HTMLParser):
     def __init__(self):
@@ -109,27 +107,33 @@ def collect_checks(config_path: Path, *, probe: bool = False,
 
     if probe and isolated:
         opener = build_opener(ProxyHandler({}), NoRedirect())
-        base = f'http://127.0.0.1:{settings.port}/api/v1'
-        for code, endpoint in (('api_health', '/health'), ('worker_readiness', '/readiness'),
-                               ('knowledge_executor', '/diagnostics')):
-            try:
-                with opener.open(base + endpoint, timeout=5) as response:
-                    payload = response.read(65537)
-                if len(payload) > 65536:
-                    raise ValueError('oversized response')
-                body = json.loads(payload)
-                if code == 'api_health':
-                    ok = body.get('status') == 'ok'
-                elif code == 'worker_readiness':
-                    ok = body.get('ready') is True
-                else:
-                    knowledge = body.get('knowledge', {})
-                    ok = not settings.knowledge.enabled or (
-                        knowledge.get('configured') is True and knowledge.get('executor_running') is True)
-                add(code, ok, 'Local endpoint reports ready.', 'Local endpoint does not report the required readiness.')
-            except Exception:
-                # Never include URL error reasons or response bodies in reports.
-                add(code, False, '', 'Local probe unavailable, refused, invalid, or not ready; inspect service logs locally.')
+        base = f'http://127.0.0.1:{settings.port}'
+        auth_database = settings.database_path.with_name('web_auth.db') if settings.web_auth_enabled else None
+        try:
+            with probe_requests(base, root if auth_database is not None else None,
+                                auth_database=auth_database) as request:
+                for code, endpoint in (('api_health', '/health'), ('worker_readiness', '/readiness'),
+                                       ('knowledge_executor', '/diagnostics')):
+                    try:
+                        with opener.open(request('/api/v1' + endpoint), timeout=5) as response:
+                            payload = response.read(65537)
+                        if len(payload) > 65536:
+                            raise ValueError('oversized response')
+                        body = json.loads(payload)
+                        if code == 'api_health':
+                            ok = body.get('status') == 'ok'
+                        elif code == 'worker_readiness':
+                            ok = body.get('ready') is True
+                        else:
+                            knowledge = body.get('knowledge', {})
+                            ok = not settings.knowledge.enabled or (
+                                knowledge.get('configured') is True and knowledge.get('executor_running') is True)
+                        add(code, ok, 'Local endpoint reports ready.', 'Local endpoint does not report the required readiness.')
+                    except Exception:
+                        # Never include URL error reasons or response bodies in reports.
+                        add(code, False, '', 'Local probe unavailable, refused, invalid, or not ready; inspect service logs locally.')
+        except RuntimeError:
+            add('live_probe', False, '', 'Local authentication probe session unavailable or could not be revoked.')
     elif probe:
         add('live_probe', False, '', 'Probe refused because trial isolation was not confirmed.')
     else:

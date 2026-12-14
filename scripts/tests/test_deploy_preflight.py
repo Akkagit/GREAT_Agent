@@ -175,3 +175,58 @@ def test_report_refuses_overwriting_runtime_config(trial):
     original = trial.config.read_bytes()
     assert app.main(['--config', str(trial.config), '--report', str(trial.config)]) == 1
     assert trial.config.read_bytes() == original
+
+def test_authenticated_trial_probe_uses_one_revoked_local_session(monkeypatch, trial):
+    from great_agent.web_auth import AuthStore, COOKIE, initialize_web_auth
+
+    trial.values['web_auth_enabled'] = True
+    trial.save()
+    seed = trial.root / 'deploy/local/gateway-owner-credentials.json'
+    seed.parent.mkdir(parents=True)
+    seed.write_text('{"username":"test_owner","password":"initial-test-password"}')
+    initialize_web_auth(trial.root)
+    production = AuthStore(trial.root)
+    auth_database = Path(trial.values['database_path']).with_name('web_auth.db')
+    initialize_web_auth(trial.root, database_path=auth_database)
+    store = AuthStore(trial.root, database_path=auth_database)
+    tokens = []
+
+    def request(probe, *, timeout):
+        assert probe.full_url.startswith('http://127.0.0.1:8766/api/v1/')
+        cookie, token = probe.get_header('Cookie').split('=', 1)
+        assert cookie == COOKIE
+        assert store.session(token) is not None
+        assert production.session(token) is None
+        tokens.append(token)
+        payload = {'status': 'ok', 'ready': True,
+                   'knowledge': {'configured': True, 'executor_running': True}}
+        return io.BytesIO(json.dumps(payload).encode())
+
+    app = preflight()
+    monkeypatch.setattr(app, 'build_opener', lambda *handlers: SimpleNamespace(open=request))
+    checks = app.collect_checks(trial.config, probe=True, environ={})
+    assert all(check['status'] != 'fail' for check in checks)
+    assert len(tokens) == 3 and len(set(tokens)) == 1
+    assert store.session(tokens[0]) is None
+    assert tokens[0] not in json.dumps(checks)
+
+
+
+def test_authenticated_trial_probe_refuses_missing_trial_database(monkeypatch, trial):
+    from great_agent.web_auth import initialize_web_auth
+
+    trial.values['web_auth_enabled'] = True
+    trial.save()
+    seed = trial.root / 'deploy/local/gateway-owner-credentials.json'
+    seed.parent.mkdir(parents=True)
+    seed.write_text('{"username":"test_owner","password":"initial-test-password"}')
+    initialize_web_auth(trial.root)
+
+    app = preflight()
+
+    def open_probe(*args, **kwargs):
+        pytest.fail('production auth database must not be used for the trial probe')
+
+    monkeypatch.setattr(app, 'build_opener', lambda *handlers: SimpleNamespace(open=open_probe))
+    checks = app.collect_checks(trial.config, probe=True, environ={})
+    assert any(check['code'] == 'live_probe' and check['status'] == 'fail' for check in checks)

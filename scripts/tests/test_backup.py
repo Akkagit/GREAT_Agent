@@ -21,7 +21,7 @@ def service():
     return importlib.import_module(name)
 
 
-def source(tmp_path):
+def source(tmp_path, *, database_relative="data/state.sqlite3"):
     root = tmp_path / 'source project'
     runs = root / 'runs'
     knowledge = root / 'data/knowledge'
@@ -31,7 +31,8 @@ def source(tmp_path):
     (runs / 'attempt-1.flt').write_text('solver original')
     (knowledge / 'blobs/ab/original.pdf').write_bytes(b'%PDF-1.7\nreal original')
     (knowledge / 'derived/formulas/review.json').write_text('{"status":"locally_reviewed"}')
-    db = root / 'data/state.sqlite3'
+    db = root / database_relative
+    db.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db) as connection:
         connection.execute('create table attempts(id integer primary key, artifact text)')
         connection.execute('create table documents(id integer primary key, original_relpath text, attempt_id integer references attempts(id))')
@@ -349,3 +350,183 @@ def test_embedded_knowledge_executor_blocks_offline_operation(tmp_path, operatio
     # The failed attempt must also release its solver lock.
     with WorkerLock(settings.database_path):
         pass
+
+def test_auth_snapshot_restores_all_accounts_without_resurrecting_sessions(tmp_path):
+    from great_agent.web_auth import AuthStore, initialize_web_auth
+
+    app = service()
+    settings, config = source(tmp_path, database_relative="data/trial/state.sqlite3")
+    settings.web_auth_enabled = True
+    seed = settings.project_root / 'deploy/local/gateway-owner-credentials.json'
+    seed.parent.mkdir(parents=True)
+    seed.write_text('{"username":"initial_owner","password":"initial-test-password"}')
+    # A trial may share the checkout and still use distinct authentication storage.
+    initialize_web_auth(settings.project_root)
+    auth_db = settings.database_path.with_name('web_auth.db')
+    initialize_web_auth(settings.project_root, database_path=auth_db)
+    auth = AuthStore(settings.project_root, database_path=auth_db)
+    first_token = auth.login('initial_owner', 'initial-test-password')
+    auth.change(first_token, 'current_owner', 'initial-test-password', 'current-test-password')
+    token = auth.login('current_owner', 'current-test-password')
+    auth.create_user(token, 'trial_member', 'member-test-password', 'current-test-password')
+    disabled = auth.create_user(token, 'disabled_member', 'member-test-password', 'current-test-password')
+    auth.update_user(token, disabled['id'], 'disabled_member', '', False, 'current-test-password')
+    users = auth.list_users(token)
+    member_token = auth.login('trial_member', 'member-test-password')
+
+    destination = tmp_path / 'backup'
+    app.backup(settings, config, destination)
+    assert auth.session(token) is not None
+    assert auth.session(member_token) is not None
+    restored = tmp_path / 'restored'
+    assert app.restore(destination, restored)['status'] == 'ok'
+    restored_auth = AuthStore(restored)
+    assert restored_auth.session(token) is None
+    assert restored_auth.session(member_token) is None
+    restored_token = restored_auth.login('current_owner', 'current-test-password')
+    assert restored_auth.login('trial_member', 'member-test-password')
+    assert restored_auth.list_users(restored_token) == users
+    import tomllib
+
+    restored_config = tomllib.loads((restored / 'config.toml').read_text(encoding='utf-8'))
+    assert restored_config['web_auth_enabled'] is True
+    restored_runtime_db = Path(restored_config['database_path'])
+    assert restored_runtime_db.is_file()
+    assert restored_runtime_db.with_name('web_auth.db') == restored_auth.path
+
+    (destination / 'data/web_auth.db').write_bytes(b'corrupted')
+    with pytest.raises(RuntimeError, match='hash|size'):
+        app.verify(destination)
+
+
+def test_legacy_auth_backup_restores_for_explicit_upgrade(tmp_path):
+    from contextlib import closing
+    from great_agent.web_auth import AuthStore, password_hash, token_hash
+
+    app = service()
+    settings, config = source(tmp_path)
+    settings.web_auth_enabled = True
+    auth_db = settings.database_path.with_name('web_auth.db')
+    salt = b'x' * 32
+    with closing(sqlite3.connect(auth_db)) as db, db:
+        db.executescript('''
+            CREATE TABLE account (
+                id INTEGER PRIMARY KEY CHECK(id=1), username TEXT NOT NULL,
+                salt BLOB NOT NULL, password BLOB NOT NULL, version INTEGER NOT NULL
+            );
+            CREATE TABLE session (
+                token TEXT PRIMARY KEY, version INTEGER NOT NULL, expires REAL NOT NULL
+            );
+        ''')
+        db.execute('INSERT INTO account VALUES (1, ?, ?, ?, 3)',
+                   ('legacy_owner', salt, password_hash('old', salt)))
+        db.execute('INSERT INTO session VALUES (?, 3, 4000000000)', (token_hash('legacy-token'),))
+
+    destination = tmp_path / 'backup'
+    app.backup(settings, config, destination)
+    restored = tmp_path / 'restored'
+    assert app.restore(destination, restored)['status'] == 'ok'
+    with closing(sqlite3.connect(restored / 'data/web_auth.db')) as db:
+        assert db.execute('PRAGMA user_version').fetchone() == (0,)
+        assert db.execute('SELECT COUNT(*) FROM session').fetchone() == (0,)
+    with pytest.raises(RuntimeError, match='upgrade'):
+        AuthStore(restored)
+
+    from great_agent.web_auth import upgrade_web_auth
+
+    upgrade_web_auth(restored)
+    auth = AuthStore(restored)
+    assert auth.session('legacy-token') is None
+    assert auth.login('legacy_owner', 'old')
+
+
+def test_enabled_auth_database_absence_blocks_backup(tmp_path):
+    app = service()
+    settings, config = source(tmp_path)
+    settings.web_auth_enabled = True
+    destination = tmp_path / 'backup'
+    with pytest.raises(RuntimeError, match='integrity|authentication'):
+        app.backup(settings, config, destination)
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize('with_auth', [False, True])
+def test_skill_snapshot_keeps_old_versions_and_selections_without_staging(tmp_path, with_auth):
+    from contextlib import closing
+    from io import BytesIO
+    from zipfile import ZipFile
+    from great_agent.skills.library import SkillLibrary
+    from great_agent.web_auth import initialize_web_auth
+
+    settings, config = source(tmp_path)
+    if with_auth:
+        settings.web_auth_enabled = True
+        seed = settings.project_root / 'deploy/local/gateway-owner-credentials.json'
+        seed.parent.mkdir(parents=True)
+        seed.write_text('{"username":"fixture_owner","password":"fixture-password"}')
+        initialize_web_auth(settings.project_root, database_path=settings.database_path.with_name('web_auth.db'))
+    library = SkillLibrary(settings.database_path.parent / 'skills')
+
+    def preview(identity):
+        data = BytesIO()
+        with ZipFile(data, 'w') as archive:
+            archive.writestr('SKILL.md', '---\nname: survey\ndescription: Survey\n---\n' + identity)
+            archive.writestr('reference.md', 'notes for ' + identity)
+        pkg = SimpleNamespace(source='zip', version='1', revision='1', identity=identity,
+                              archive=data.getvalue(), selected_path=None, origin_url='')
+        return library.prepare(pkg, actor='user')['preview_id']
+
+    snapshot = tmp_path / 'backup'
+    with closing(sqlite3.connect(library.root / 'catalog.sqlite3')) as holder:
+        assert holder.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
+        skills = [library.install(preview(i), 'SKILL.md', actor='user') for i in ('old', 'current')]
+        old, current = [skill['id'] for skill in skills]
+        frozen = library.freeze([old])
+        with sqlite3.connect(settings.database_path) as runtime_db:
+            runtime_db.execute('CREATE TABLE research_runs (context_json TEXT)')
+            runtime_db.execute('INSERT INTO research_runs VALUES (?)', (json.dumps({'skills': frozen}),))
+        library.uninstall(old)
+        library.set_selection('conversation:subject', [current])
+        preview('staging-only')
+        (library.root / 'unfinished.tmp').write_bytes(b'STAGING')
+        service().backup(settings, config, snapshot)
+    manifest = json.loads((snapshot / 'manifest.json').read_text())
+    assert manifest['format_version'] == 3
+    assert {p for p in manifest['files'] if p.startswith('skills/')} == {
+        'skills/catalog.sqlite3', *(f"skills/versions/{skill['sha256']}.zip" for skill in skills)}
+    target = tmp_path / 'restored'
+    service().restore(snapshot, target)
+    restored = SkillLibrary((target / 'data' if with_auth else target) / 'skills')
+    assert restored.get_selection('conversation:subject') == [current]
+    assert restored.runtime(frozen).read_reference(old, 'reference.md')['text'] == 'notes for old'
+    with closing(sqlite3.connect(restored.root / 'catalog.sqlite3')) as db:
+        assert db.execute('SELECT COUNT(*) FROM previews').fetchone()[0] == 0
+    # Even a rewritten manifest cannot silently drop a retained, uninstalled version.
+    old_package = f"skills/versions/{skills[0]['sha256']}.zip"
+    (snapshot / old_package).unlink()
+    del manifest['files'][old_package]
+    (snapshot / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='inventory'):
+        service().verify(snapshot)
+    with sqlite3.connect(library.root / 'catalog.sqlite3') as db:
+        db.execute('UPDATE skills SET current_version=? WHERE id=?', (skills[0]['version_id'], current))
+    with pytest.raises(RuntimeError, match='different skill'):
+        service().backup(settings, config, tmp_path / 'invalid-owner')
+
+
+@pytest.mark.parametrize('table,column', [
+    ('conversation_runs', 'input_text'), ('knowledge_retrieval_traces', 'snapshot_json'), ('research_runs', 'context_json')])
+@pytest.mark.parametrize('catalog_exists', [True, False])
+def test_backup_rejects_unrecoverable_frozen_skill(tmp_path, table, column, catalog_exists):
+    from great_agent.skills.library import SkillLibrary
+    settings, config = source(tmp_path)
+    if catalog_exists:
+        SkillLibrary(settings.database_path.parent / 'skills')
+    snapshot = [{'id': 'lost', 'version_id': 'v1', 'sha256': 'a' * 64}]
+    payload = ('\0skills:' + json.dumps(['q', snapshot]) if table == 'conversation_runs'
+               else json.dumps({'skills': snapshot}))
+    with sqlite3.connect(settings.database_path) as db:
+        db.execute(f'CREATE TABLE {table} ({column} TEXT)')
+        db.execute(f'INSERT INTO {table} VALUES (?)', (payload,))
+    with pytest.raises(RuntimeError, match='[Ss]kill'):
+        service().backup(settings, config, tmp_path / 'backup')
