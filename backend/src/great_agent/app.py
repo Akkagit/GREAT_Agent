@@ -72,6 +72,14 @@ def create_app(
     app.include_router(diagnostics_router)
     from great_agent.api.usage import router as usage_router
     app.include_router(usage_router)
+    from great_agent.api.solver_configurations import router as solver_configurations_router
+    from great_agent.solver_config.store import ConfigurationStore
+    limits = settings.solver_configuration
+    app.state.solver_configuration_store = ConfigurationStore(
+        settings.run_root / "_solver_configurations", max_file_bytes=limits.max_file_bytes,
+        max_files=limits.max_files, max_total_bytes=limits.max_total_bytes,
+    )
+    app.include_router(solver_configurations_router)
     if services is not None:
         app.state.services = services
         app.include_router(experiments_router)

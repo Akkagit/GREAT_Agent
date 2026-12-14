@@ -1,0 +1,45 @@
+<?xml version='1.0' encoding='utf-8'?>
+<config>
+  <gen>
+    <beg> 2017-01-01 01:00:00 </beg>
+    <end> 2017-01-01 23:55:00 </end>
+    <sys> GPS </sys>
+    <rec> AUCK </rec>
+    <int> 30 </int>
+    <sat_rm>  </sat_rm>
+  </gen>
+  <inputs>
+    <rinexo> auck0010.17o </rinexo>
+    <rinexn> brdm0010.17p </rinexn>
+    <ambflag> auck0010.17o.log </ambflag>
+    <ambflag13> auck0010.17o.log13 </ambflag13>
+    
+    <biabern> P1C11701.DCB P1P21701.DCB P2C21701.DCB </biabern>
+    <ifcb> ifcb </ifcb>
+  </inputs>
+  <process obs_combination="IONO_FREE" bds_code_bias_corr="true" />
+  <gps>
+    <band> 1 2 5 </band>
+    <freq> 1 2 3 </freq>
+  </gps>
+  <glo>
+    <band> 1 2 </band>
+    <freq> 1 2 </freq>
+  </glo>
+  <gal>
+    <band> 1 5 7 </band>
+    <freq> 1 2 3 </freq>
+  </gal>
+  <bds>
+    <freq> 1 2 3 </freq>
+    <band> 2 7 6 </band>
+  </bds>
+  <outputs append="false" verb="2">
+    <log> LOGRT.log </log>
+    <upd> ewl_2017001_R </upd>
+  </outputs>
+  <ambiguity>
+    <upd> EWL </upd>
+    
+  </ambiguity>
+</config>
