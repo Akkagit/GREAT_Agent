@@ -22,10 +22,14 @@ class Retriever:
 
 class Engine:
     calls = 0
-    async def reply(self, question, history, search_knowledge, read_evidence, on_request, **kwargs):
+    async def reply(self, question, history, search_knowledge, read_evidence, on_request, *, initial_evidence=None, **kwargs):
         self.calls += 1
         await on_request([{'role':'user','content':question}], {'physical_model_requests':1})
-        evidence = await search_knowledge('ambiguity')
+        # The service can prefetch citable evidence before starting the model.
+        if initial_evidence:
+            evidence = {'items': initial_evidence}
+        else:
+            evidence = await search_knowledge('ambiguity')
         assert evidence['items'][0]['source_id']=='S1'
         await read_evidence(['S1'])
         await on_request([{'role':'tool','content':json.dumps(evidence)}], {'physical_model_requests':2})
