@@ -126,3 +126,52 @@ def test_missing_or_unverified_installer_falls_back_to_same_github_release(site,
         response = client.get(EXE)
         assert response.status_code == 307
         assert response.headers['location'] == MIRROR
+
+
+def test_desktop_updates_verify_signature_pin_installer_and_allow_live_withdrawal(site, monkeypatch):
+    from base64 import b64encode
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    from great_agent import public_site
+
+    key = Ed25519PrivateKey.generate()
+    pin = key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    monkeypatch.setattr(public_site, '_UPDATE_KEYS', {'test': b64encode(pin).decode()})
+    directory = site.project_root / 'data/releases'
+    target = directory / public_site.UPDATE_FILE
+    url = '/downloads/' + target.name
+    release = dict(version='0.3.0', bytes=len(PAYLOAD), sha256=DIGEST, prerelease=False)
+    (site.project_root / 'frontend/dist/home/release.json').write_text(json.dumps(release))
+
+    def signed(**changes):
+        info = {**release, 'schema': 1, 'appId': 'com.greatassistant.desktop',
+                'arch': 'x64', 'platform': 'win32', 'channel': 'stable', 'notes': [{'area': 'A', 'text': 'B'}],
+                'publishedAt': '2026-12-22T00:00:00Z', **changes}
+        raw = json.dumps(info).encode()
+        return json.dumps(dict(keyId='test', payload=b64encode(raw).decode(),
+                               signature=b64encode(key.sign(raw)).decode())).encode()
+
+    good = signed()
+    target.write_bytes(good)
+    with client_for(site) as client:
+        assert client.get(url).status_code == 503
+    (directory / NAME).write_bytes(PAYLOAD)
+    with client_for(site) as client:
+        response = client.get(url)
+        assert response.content == good and response.headers['cache-control'] == 'no-store'
+        assert response.headers['content-type'] == 'application/json'
+        assert client.head(url).status_code == 200 and not client.head(url).content
+        assert client.post(url, headers={'Origin': ORIGIN}).status_code == 401
+        assert client.get('/home/release.json').status_code == 401
+        assert client.get(url + '.bak').status_code == 401
+        target.unlink()
+        assert client.get(url).status_code == 503
+        for data in (b'{}', b'x'*65537, signed(version='0.4.0'), signed(prerelease=True),
+                     signed(channel='store'), signed(sha256='a'*64), good.replace(b'test', b'other'),
+                     json.dumps({**json.loads(good), 'signature': 'AA=='}).encode()):
+            target.write_bytes(data)
+            assert client.get(url).status_code == 503
+        target.write_bytes(good)
+        assert client.get(url).status_code == 200
+        (directory / NAME).write_bytes(b'bad')
+        assert client.get(url).status_code == 503

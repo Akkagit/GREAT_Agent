@@ -15,3 +15,13 @@
 - 使用首页主按钮下载 EXE，通过 `/downloads/SHA256SUMS.txt` 校验。文件由本站提供时支持范围请求。安装指南下方另有 GitHub 直链。
 - 如果外层网关仍使用邀请试用的全站 Basic Auth，公网访问会先出现网关验证。核对实际网关配置，保留业务和账号的鉴权。
 - 在需要保留现网构建的环境中，可使用 `npm --prefix frontend run build -- --outDir ../tmp/site-check/frontend/dist` 隔离构建。Vite 开发和预览服务使用 GitHub 下载。只需调试原本的本地实验界面时，使用 `npm --prefix frontend run dev -- --mode workbench`。
+
+
+## 桌面端应用内更新
+
+自带检查功能的正式 EXE 安装版从 `GET /downloads/desktop-stable-win-x64.json` 获取签名清单。微软商店版仅使用商店更新。1.5.0 及更早的普通版需要手动覆盖安装一次。网页服务单独升级时保留原桌面发布记录。
+
+1. 在受控 Windows 发布机完成桌面安装包构建和试装，运行桌面仓库的 `npm run release:manifest`。公钥固定在两端，发布私钥不复制到网站。
+2. 从 `dist/updates/<版本>/` 取 `desktop-release.json` 同步到官网 `frontend/`，构建官网。将匹配的 EXE 放入部署实例的 `data/releases/`。按原流程发布并重启 API。
+3. 验证官网安装包 200 直连、大小和摘要正确，最后将同目录的 `desktop-stable-win-x64.json` 用同盘原子替换放入 `data/releases/`。匿名 GET 应原样返回该文件，HEAD 也应成功。私有的 `/home/release.json` 仍然需要登录。
+4. 移除签名文件可即时撤回更新。无有效签名、预发布、缺包、包被替换或记录不匹配均返回 503，不影响官网和业务 API。更换公钥时先让已有客户端通过原密钥信任新公钥，再轮换发布签名。

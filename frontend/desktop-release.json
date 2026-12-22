@@ -1,6 +1,26 @@
 {
-  "version": "1.5.0",
+  "schema": 1,
+  "appId": "com.greatassistant.desktop",
+  "platform": "win32",
+  "arch": "x64",
+  "channel": "stable",
   "prerelease": false,
-  "bytes": 123934625,
-  "sha256": "172e892d8ea1a0d05fcbb5a0d865efb84ea8610ae46e77dcc5e130ca4866f5a6"
+  "version": "1.5.1",
+  "publishedAt": "2026-12-22T10:00:00Z",
+  "notes": [
+    {
+      "area": "软件更新",
+      "text": "启动时检测新版。点击账号旁的版本号可手动检查、稍后提醒或跳过当前版本。"
+    },
+    {
+      "area": "实验保护",
+      "text": "普通版支持后台下载，解算或编译期间不会退出安装。"
+    },
+    {
+      "area": "微软商店",
+      "text": "商店版通过 Microsoft Store 获取更新。"
+    }
+  ],
+  "bytes": 123940015,
+  "sha256": "de28621a688e529fa139c468c09713a98a4bfa509be1240e840f474e4e4fdaad"
 }

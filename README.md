@@ -1,6 +1,6 @@
-# GREAT Agent 1.5.0
+# GREAT Agent 1.5.1
 
-[官网与桌面版下载](https://great-assistant.com/) · [登录或注册](https://great-assistant.com/login) · [Windows x64 发布说明](https://github.com/Akkagit/GREAT-Assistant-Releases/releases/tag/v1.5.0)
+[官网与桌面版下载](https://great-assistant.com/) · [登录或注册](https://great-assistant.com/login) · [Windows x64 发布说明](https://github.com/Akkagit/GREAT-Assistant-Releases/releases/tag/v1.5.1)
 
 网页版和桌面端共用账号。新用户可在登录页选择「注册账号」，按提示完成短信验证。已有用户继续使用账号和密码登录。部署说明见[账号与短信注册](docs/deployment/web-account-auth.md)和[官网下载配置](docs/deployment/desktop-download.md)。
 
