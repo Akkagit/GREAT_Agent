@@ -102,7 +102,7 @@ function setup(mode, healthStatus=401, fragment=''){
   };
   w.setTimeout=(fn,delay)=>{if(delay<2000)queueMicrotask(fn);return 1};w.clearTimeout=()=>{};
   const script=w.document.querySelector('script').textContent;
-  new w.Function('location',script)({replace:url=>navigations.push(url),origin:w.location.origin,hash:w.location.hash});
+  new w.Function('location',script)({replace:url=>navigations.push(url),origin:w.location.origin,hash:w.location.hash,search:w.location.search});
   const field=name=>w.document.getElementById(name);
   const submit=()=>field('auth-form').dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
   return {dom,w,field,submit,requests,broadcasts,channels,navigations,response,setHealth:n=>healthStatus=n};
@@ -115,6 +115,10 @@ function setup(mode, healthStatus=401, fragment=''){
   assert(f.navigations.includes('/?workspace=research'));assert.equal(f.field('password').value,'');f.dom.window.close();
   // Device pairing survives login only as a bounded allowlisted fragment.
   for(const [fragment,expected] of [
+    ['?workspace=knowledge&knowledge_base=kb-3&knowledge_chat=doc-4&next=https://evil.example',
+      '/?workspace=knowledge&knowledge_base=kb-3&knowledge_chat=doc-4'],
+    ['?experiment=exp-1&view=run', '/?experiment=exp-1'],
+    ['?workspace=research#connector_code=ABCD-2345&token=private', '/?workspace=research#connector_code=ABCD-2345'],
     ['#connector_code=ABCD-2345&next=https://evil.example&token=private', '/#connector_code=ABCD-2345'],
     ['#connector_request=12345678-1234-1234-1234-123456789abc&connector_authorization=87654321-1234-1234-1234-123456789abc',
       '/#connector_request=12345678-1234-1234-1234-123456789abc&connector_authorization=87654321-1234-1234-1234-123456789abc'],

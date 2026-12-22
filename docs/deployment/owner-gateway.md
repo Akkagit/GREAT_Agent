@@ -1,6 +1,6 @@
 # 当前所有者的远程访问网关
 
-2026-11-18 启用；2026-11-30 已切换为应用网页登录。入口为 `https://great-assistant.com/login`，登录后进入现有三个工作区。首次迁移保留原账号；顶栏“账号设置”可修改或随机生成用户名和密码，并支持退出登录。多账号版本保留现有账号为管理员，通过“账号管理”创建和管理成员；所有启用账号共享资料及上传能力。当前账号以本机 `data/web_auth.db` 中的密码哈希为准，原 `deploy/local/gateway-owner-credentials.json` 仅保留首次迁移与回退用途。使用及维护说明见 [网页登录与账号设置](web-account-auth.md)。
+2026-12-18 起，`https://great-assistant.com/` 提供公开产品首页和 [Windows 桌面版下载](desktop-download.md)。登录后可进入科研分析或文献知识库。右上角账号菜单保留了历史实验归档、账号设置和退出登录，管理员还可进入账号管理。使用及维护说明见 [网页登录与账号设置](web-account-auth.md)。
 
 ## 实际部署边界
 
@@ -19,14 +19,14 @@
 ## 服务和凭据
 
 - 云端 Caddy 2.11.9 使用官方 Linux amd64 包，按官方 SHA-512 清单校验；由 `caddy.service` 开机启动，证书由 Caddy 自动管理。
-- HTTP 自动转向 HTTPS；首页、静态资源及健康接口均需应用登录会话，登录页和登录提交除外。网关继续移除 `Authorization`，写请求要求 `Origin: https://great-assistant.com`。正式域名的 Basic Auth 块已移除，staging 导入保持原样。
+- HTTP 自动转向 HTTPS。应用允许匿名读取官网首页、指定的官网资源、当前 EXE 和校验文件。工作区、账号、健康接口与用户文件仍需认证。正式域名沿用应用侧登录，写请求保留来源校验。
 - 反向隧道使用独立 `great-tunnel` 用户和独立本机密钥；只允许远程转发到云端 `127.0.0.1:18765`。`GatewayPorts no`、`MaxSessions 0`、无密码登录、无交互终端，不能用该密钥执行云端命令。
 - 云端配置在 `/etc/caddy/Caddyfile`、`/etc/caddy/great-agent.env`、`/etc/ssh/great-agent-tunnel.conf` 和对应 systemd unit。原网关哈希环境文件保留用于回退，当前应用登录不再依赖它；本机认证库、原凭据和隧道私钥使用受限 Windows ACL。
 - SSH 主配置修改前副本位于 `/var/backups/great-agent-gateway/20261118T124314Z/`。修改 SSH 后已通过 `sshd -t` 并保持原管理入口可用。
 
 ## Windows 启停及维护
 
-Windows Task Scheduler 中注册三个隐藏任务：`GREATAgent-ResearchApi`、`GREATAgent-ResearchWorker`、`GREATAgent-ResearchTunnel`。任务以当前 Windows 用户的 InteractiveToken 和普通权限运行，无保存的登录密码；只在该用户已登录时运行。包装器等待真实子进程，避免退出 Codex 工具调用时连带结束服务。2026-11-30 已按用户要求移除登录触发、失败重试及隧道每分钟重复触发，三个任务均由用户手动启停。断网后隧道退出也需手动启动。
+本机由 [Windows 服务守护](service-supervisor.md) 管理 `GREATAgent-ResearchApi`、`GREATAgent-ResearchWorker` 和 `GREATAgent-ResearchTunnel` 三个计划任务。任务以当前 Windows 用户的 InteractiveToken 和普通权限运行，仅在用户登录后运行。
 
 使用本机私有管理入口查询状态：
 
@@ -40,17 +40,17 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File F:\GREAT
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File F:\GREAT_Agent\deploy\local\manage-research-tasks.ps1 -Action stop
 ```
 
-该入口先禁用全部三个任务再停止，并核对进程创建时间、可执行文件和完整参数，仅清理本次登记的子进程。确认本机 `8765` 端口关闭后再维护。旧的 `scripts/stop.ps1` 不管理这套任务及专用隧道，不能替代该维护入口。
+该入口会先让守护程序进入维护状态，再依次停止隧道、科研 Worker 和 API。确认本机 `8765` 端口关闭后再维护。旧的 `scripts/stop.ps1` 不管理这套任务及专用隧道。
 
-完成维护后，以相同入口执行 `-Action start`。启动入口先启动/核对 Worker 和 API，等待本机 readiness 连续成功，再启动/核对公网隧道，等待公网登录页连续返回200；输出 `local_ready: true` 和 `public_ready: true` 才代表启动完成。超时明确报错，不再把计划任务的启动回执视为网站已经可用。
+完成维护后，以相同入口执行 `-Action start`。守护程序异步启动各组件。查看 [本机状态页](http://127.0.0.1:8767/) 或 `-Action status`，确认心跳已更新且三个组件均为 `healthy`。随后核验公网首页与登录页返回 200，未登录的工作区请求跳转到登录页，未登录的业务 API 返回 401。
 
-`status` 新增 `process_running`，根据保存的PID、创建时间、可执行文件和参数核对真实子进程。计划任务显示 `Ready` 时子进程仍可能在运行，此时以已验证的 `process_running` 和HTTP就绪为准；重复 `start` 会复用它而不另起重复API。
-
-启动包装器检查当前运行时 schema（目前0011）；存在排队/运行中的科研任务或未完成的模型调用记录时拒绝自动启动，须先检查调用结果，避免重复计费。不要通过清库或删除调用记录绕过检查。启动检查不调用模型、不启动解算程序，也不添加开机/失败自动重启规则。
+启动包装器检查运行时数据库版本。存在排队或运行中的科研任务、未完成的模型调用记录时，科研 Worker 会拒绝自动启动，须先检查调用结果，避免重复计费。启动检查不调用模型或解算程序。
 
 **当前可用性依赖 Windows 电脑保持开机、联网且部署用户已登录。** 云服务器可独立运行，但电脑休眠、关机或用户注销后，认证成功的页面可能返回 502。若后续需要全天候访问，应单独规划完整后端迁移或 Windows 系统服务化及计算资源迁移。
 
 ## 核验记录
+
+2026-12-18 官网 B 版已上线。正式入口返回公开首页，首屏提供本站与 GitHub 两条安装包下载链接。安装包版本为 `v0.3.0`，校验文件为 `/downloads/SHA256SUMS.txt`。旧前端和部署核验记录保存在本机 `frontend/.releases/homepage-B-20261218-215332/`。数据库沿用原有结构与数据。
 
 2026-11-30 网页登录切换证据位于 `outputs/web-auth-20261130/`；本机回退副本位于 `data/activations/web-account-auth-20261130/`，云端回退配置位于 `/var/backups/great-agent-gateway/web-auth-20261130T041430Z/Caddyfile.before`。当前本机及公网验证包括原账号登录、会话退出撤销、账号页面和静态资源可达、未登录 API 拒绝访问；实机任务核验确认无自动规则且原进程和权限保持不变。
 

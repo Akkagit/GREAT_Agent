@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from great_agent.research.access import scope
 from great_agent.db.models import (DailyTaskModel, ExperimentModel, PlanRevisionModel,
     ResultFileModel, TaskAttemptModel)
 from great_agent.db.knowledge_models import (KnowledgeBlobModel,
@@ -164,7 +165,8 @@ class ResearchMaterials:
     def _roots(self):
         research=getattr(self.settings,'research',None)
         roots=getattr(research,'code_roots',None)
-        return {'project':Path(self.settings.project_root)} if roots is None else {str(k):Path(v) for k,v in roots.items()}
+        roots = {'project': self.settings.project_root} if roots is None else roots
+        return {str(k):Path(v) for k,v in roots.items() if scope(self.settings, 'code', k)}
 
     def _code_path(self,source_id,path):
         root=self._roots().get(source_id)
@@ -220,6 +222,7 @@ class ResearchMaterials:
         with self.sessions() as session:
             experiments=[]
             for experiment in session.scalars(select(ExperimentModel).order_by(ExperimentModel.created_at)):
+                if not scope(self.settings, 'experiment', experiment.id):continue
                 revision=session.get(PlanRevisionModel,experiment.current_revision_id) if experiment.current_revision_id else None
                 spec=json.loads(revision.spec_json) if revision else {}
                 tasks=[]
@@ -253,6 +256,8 @@ class ResearchMaterials:
             'configured':configured,'capabilities':['read_only_research']}]}
 
     def _capture_experiment(self,selection):
+        if not scope(self.settings,'experiment',selection['experiment_id']):
+            _fail('material_forbidden','无该实验的科研读取权限。')
         with self.sessions() as session:
             task=session.get(DailyTaskModel,selection.get('task_id'))
             attempt=session.get(TaskAttemptModel,selection.get('attempt_id'))
@@ -402,6 +407,10 @@ class ResearchMaterials:
     def _validate_source(self,material):
         locator=material['locator']
         kind=material['kind']
+        if kind=='desktop':
+            if not locator.get('desktop_ref'):
+                _fail('invalid_materials','缺少桌面资料标识。')
+            return
         if kind=='code':
             _check_source_access(self._code_path(locator['source_id'],locator['path']))
             root=self._roots()[locator['source_id']].resolve()
@@ -424,6 +433,8 @@ class ResearchMaterials:
                 _check_source_access(self._knowledge_path(blob.original_relpath))
         else:
             with self.sessions() as session:
+                if not scope(self.settings,'experiment',locator['experiment_id']):
+                    _fail('material_forbidden','无该实验的科研读取权限。')
                 task=session.get(DailyTaskModel,locator['task_id'])
                 attempt=session.get(TaskAttemptModel,locator['attempt_id'])
                 if not task or not attempt or task.experiment_id!=locator['experiment_id'] or task.revision_id!=locator['revision_id'] or attempt.task_id!=task.id:

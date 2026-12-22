@@ -5,6 +5,7 @@ import re
 def document_overview_requested(question: str) -> bool:
     return bool(re.search(
         r'创新点|主要创新|核心创新|创新之处|主要贡献|核心贡献|学术贡献|研究贡献|概括.{0,10}(研究|方法)|'
+        r'(?:提出|有|取得)了?(?:什么|哪些)新的?(?:方法|发现)|'
         r'\b(?:main|key|primary|novel)\s+(?:scientific\s+)?(?:contributions?|innovations?)\b|'
         r'\b(?:summari[sz]e|overview of)\b.{0,36}\b(?:paper|article|study)\b', question, re.I
     ))

@@ -76,7 +76,7 @@ class ZoteroTopicModel:
         self.requests += 1
         payload = {'model': self.settings.name, 'messages': messages, 'stream': False,
             'max_tokens': min(self.settings.max_tokens, 8192), 'response_format': {'type': 'json_object'}}
-        if self.settings.name.lower().startswith('glm-4.7'):
+        if self.settings.is_deepseek or self.settings.name.lower().startswith('glm-4.7'):
             payload['thinking'] = {'type': 'disabled'}
         try:
             async with asyncio.timeout(min(60, self.settings.request_timeout_seconds)):

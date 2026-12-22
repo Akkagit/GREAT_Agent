@@ -1,9 +1,13 @@
 from uuid import uuid4
 import hashlib
+import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from sqlalchemy.exc import OperationalError
 
 from test_knowledge_chat_repository import env  # noqa: F401
 from test_knowledge_chat_service import service
@@ -16,6 +20,120 @@ def api(env):
     s=service(env)
     app.dependency_overrides[chat_service]=lambda:s
     return app,s
+
+
+async def test_approved_desktop_evidence_has_no_server_conversation(api, env, tmp_path):
+    import json
+    from test_shared_skill_library import SkillLibrary, install, package
+    from test_knowledge_chat_engine import engine, completion
+    from great_agent.knowledge.academic_search import SearchBatch
+    app, s = api
+    s.skill_library = SkillLibrary(tmp_path / 'skills')
+    skill = install(s.skill_library, package("approved-method"))
+    requests = []
+
+    def respond(request):
+        data = json.loads(request.content)
+        requests.append(data)
+        answer = {'answer': '仅有摘要 [S1]', 'source_ids': ['S1'], 'answerable': True}
+        return httpx.Response(200, json=completion(json.dumps(answer)))
+
+    s.engine = engine(respond)
+    s.model_settings.alternatives = {"secondary": "alternate-knowledge"}
+    s.external_sources = AsyncMock(return_value=SearchBatch((), ['无匹配'], {'search_queries': {}}))
+    body = dict(message='PPP' * 31, analysis_depth='deep', model_profile_id='secondary', skill_ids=[skill['id']],
+                passages=[dict(title='A', location='Zotero 题录与摘要', text='selected-fragment')],
+                history=[dict(role='user', text='prior-question')], web_search=True, academic_search=True)
+    url = '/api/v1/knowledge/desktop-answer'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:
+        assert (await c.post(url, json=dict(body, model_profile_id='invalid'))).status_code == 422
+        assert (await c.post(url, json=dict(body, paths=['x']))).status_code == 422
+        r = await c.post(url, json=body)
+        assert r.status_code == 200 and r.json()['answer'] == '仅有摘要 [S1]', r.text
+        assert len(requests) == 1 and not requests[0].get('tools')
+        assert requests[0]['model'] == 'alternate-knowledge'
+        assert s.engine.settings.name == 'glm-4.7'
+        assert all(mark in str(requests[0]['messages']) for mark in ('prior-question','approved-method','selected-fragment'))
+        s.external_sources.assert_awaited_once_with(body['message'][:70], True, True)
+        assert len(env[0].list_conversations(env[2]['id'])) == 1
+
+
+async def test_busy_writer_preserves_reads_and_allows_a_single_retry(env, api):
+    repo, _, base, first, _, chat, sessions = env
+    app, service = api
+    root = '/api/v1/knowledge/conversations'
+    path = f"{root}/{chat['id']}"
+    binding = {'base_id': base['id'], 'document_ids': [first['id']]}
+    message = {'message': 'ambiguity?', 'request_id': str(uuid4())}
+    engine = sessions.kw['bind']
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        with engine.connect() as writer:
+            writer.exec_driver_sql('BEGIN IMMEDIATE')
+            # Use a separate connection so the API experiences real SQLite contention.
+            with engine.connect() as waiter:
+                waiter.exec_driver_sql('PRAGMA busy_timeout=10')
+            for target, payload in [(root, binding), (path + '/messages', message)]:
+                response = await client.post(target, json=payload)
+                assert response.status_code == 503
+                assert response.headers['retry-after'] == '2'
+                assert response.json() == {'detail': {
+                    'code': 'knowledge_db_busy', 'message': '文献数据库正忙，请稍后重新发送。'}}
+            assert (await client.get(path)).json()['messages'] == []
+            assert repo.events(chat['id']) == []
+            assert service.engine.calls == 0
+            assert len(repo.list_conversations(base['id'])) == 1
+
+        created = await client.post(root, json=binding)
+        assert created.status_code == 201
+        assert len(repo.list_conversations(base['id'])) == 2
+        for _ in range(2):
+            assert (await client.post(path + '/messages', json=message)).status_code == 200
+        assert service.engine.calls == 1
+        assert len(repo.get_conversation(chat['id'])['messages']) == 2
+
+
+def test_public_error_only_maps_sqlite_busy():
+    from great_agent.api.knowledge_chat import public_error
+
+    busy = sqlite3.OperationalError('private diagnostic')
+    busy.sqlite_errorcode = sqlite3.SQLITE_BUSY_SNAPSHOT
+    assert public_error(busy).status_code == 503
+    assert public_error(OperationalError('statement', {}, busy)).status_code == 503
+    unrelated = sqlite3.OperationalError('database is locked')
+    unrelated.sqlite_errorcode = sqlite3.SQLITE_IOERR
+    assert public_error(OperationalError('statement', {}, unrelated)) is None
+    assert public_error(sqlite3.OperationalError('database is locked')) is None
+
+
+async def test_event_stream_resumes_at_same_cursor_after_busy(env, api):
+    from great_agent.api import knowledge_chat
+    from great_agent.db.conversation_models import ConversationRunModel
+
+    repo, _, _, _, _, chat, sessions = env
+    engine = sessions.kw['bind']
+    run, _, _ = repo.claim_turn(chat['id'], 'question', 'stream-test', 60)
+    request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
+    response = await knowledge_chat.events(chat['id'], request, None, api[1])
+    stream = response.body_iterator
+    try:
+        with engine.connect() as writer:
+            writer.exec_driver_sql('BEGIN IMMEDIATE')
+            assert repo.get_conversation(chat['id'])['active_run_id'] == run.id
+            assert 'event: started' in await anext(stream)
+
+        # An expired turn needs recovery, which can contend with another writer.
+        with sessions.begin() as session:
+            session.get(ConversationRunModel, run.id).lease_until = 0
+        with engine.connect() as writer:
+            writer.exec_driver_sql('BEGIN IMMEDIATE')
+            with engine.connect() as waiter:
+                waiter.exec_driver_sql('PRAGMA busy_timeout=10')
+            assert await anext(stream) == ': keepalive\n\n'
+
+        assert 'event: interrupted' in await anext(stream)
+        assert [row['kind'] for row in repo.events(chat['id'])] == ['started', 'interrupted']
+    finally:
+        await stream.aclose()
 
 
 @pytest.mark.asyncio
@@ -52,7 +170,6 @@ async def test_api_create_bind_send_and_profile_allowlist(env,api):
 async def test_api_page_identity_cannot_cross_document(env,api):
     app,_=api
     from great_agent.api.dependencies import get_services
-    from types import SimpleNamespace
     app.dependency_overrides[get_services]=lambda:SimpleNamespace(knowledge_service=SimpleNamespace(repository=env[1]))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as c:
         path=f"/api/v1/knowledge/documents/{env[3]['id']}/versions/{env[4]['active_version_id']}/pages/0"
@@ -85,7 +202,6 @@ async def test_rename_literature_conversation_and_completed_result(env, api):
 async def test_api_original_corruption_and_disabled_source_are_unavailable(env,api,tmp_path):
     from great_agent.api.dependencies import get_services
     from great_agent.db.knowledge_models import KnowledgeBlobModel,KnowledgeDocumentModel
-    from types import SimpleNamespace
     app,s=api
     original=tmp_path/'paper.pdf'; original.write_bytes(b'%PDF-test-original')
     with env[-1].begin() as session:
@@ -110,7 +226,6 @@ async def test_api_original_corruption_and_disabled_source_are_unavailable(env,a
 
 async def test_real_context_rejection_is_classified_in_http_and_replay(env, valid_config):
     """Exercise transport -> service -> persistence -> public HTTP translation."""
-    from types import SimpleNamespace
     from test_knowledge_chat_engine import engine, completion, call
     from great_agent.api.knowledge_chat import chat_service
     from great_agent.app import create_app

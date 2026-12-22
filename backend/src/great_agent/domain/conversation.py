@@ -52,5 +52,5 @@ class SendMessageRequest(BaseModel):
     message: str = Field(min_length=1, max_length=32000)
     client_request_id: UUID
     execution_preview_id: UUID | None = None
-    model_profile_id: Literal['default'] | None = None
+    model_profile_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r'^[A-Za-z0-9_-]+$')
     analysis_depth: Literal['quick','deep'] | None = None

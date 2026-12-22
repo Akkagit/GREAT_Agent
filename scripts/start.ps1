@@ -16,6 +16,15 @@ if (-not (Test-Path -LiteralPath $python)) {
 if (-not $env:GREAT_AGENT_MODEL_API_KEY) {
     $env:GREAT_AGENT_MODEL_API_KEY = [Environment]::GetEnvironmentVariable('GREAT_AGENT_MODEL_API_KEY', 'User')
 }
+if (-not $env:GREAT_AGENT_DEEPSEEK_API_KEY) {
+    $env:GREAT_AGENT_DEEPSEEK_API_KEY = [Environment]::GetEnvironmentVariable('GREAT_AGENT_DEEPSEEK_API_KEY', 'User')
+}
+if (-not $env:GREAT_AGENT_SEARCH_API_KEY) {
+    $env:GREAT_AGENT_SEARCH_API_KEY = [Environment]::GetEnvironmentVariable('GREAT_AGENT_SEARCH_API_KEY', 'User')
+}
+if (-not $env:GREAT_AGENT_OPENALEX_API_KEY) {
+    $env:GREAT_AGENT_OPENALEX_API_KEY = [Environment]::GetEnvironmentVariable('GREAT_AGENT_OPENALEX_API_KEY', 'User')
+}
 if (-not $env:GREAT_AGENT_RESEARCH_MODEL_API_KEY) {
     $env:GREAT_AGENT_RESEARCH_MODEL_API_KEY = [Environment]::GetEnvironmentVariable('GREAT_AGENT_RESEARCH_MODEL_API_KEY', 'User')
 }

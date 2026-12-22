@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -66,7 +67,6 @@ async def test_rrf_deduplicates_parents_and_preserves_all_segment_spans(tmp_path
 
 
 async def test_real_qdrant_generation_publication_sql_mapping_and_lifecycle(tmp_path):
-    import asyncio
     from hashlib import sha256
     from sqlalchemy import select
     from great_agent.db.engine import create_engine_and_session_factory
@@ -153,3 +153,32 @@ async def test_dense_failure_reports_real_degraded_mode(tmp_path):
     assert result["mode"] == "lexical_degraded" and result["items"]
     assert "SECRET" not in result["warning"]
     await retriever.close()
+
+
+async def test_quick_search_keeps_lexical_results_when_semantic_search_stalls(tmp_path, monkeypatch):
+    from great_agent.knowledge import retrieval
+
+    class SlowDense(Dense):
+        async def search_with_coverage(self, snapshot, query, limit):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(retrieval, 'QUICK_SEMANTIC_TIMEOUT_SECONDS', 0.01)
+    repo = Repository()
+    retriever = retrieval.KnowledgeRetriever(repo, SimpleNamespace(), tmp_path, dense=SlowDense())
+    try:
+        result = await asyncio.wait_for(retriever.search({**SNAPSHOT, 'analysis_depth': 'quick'}, 'PPP'), 2)
+        assert result['mode'] == 'lexical_degraded'
+        assert result['semantic_coverage']['reason'] == 'search_failed'
+        assert [c['id'] for c in result['items']] == ['a']
+        assert repo.validated >= 2
+    finally:
+        await retriever.close()
+
+
+def test_new_methods_and_findings_are_overview_questions():
+    from great_agent.knowledge.turn_intent import document_overview_requested
+
+    assert document_overview_requested('这个文章主要提出了什么新的方法，或者有什么新的发现？')
+    assert document_overview_requested('作者提出了哪些新方法？')
+    assert document_overview_requested('这篇论文有什么新发现？')
+    assert not document_overview_requested('文中提出的新方法在表 3 中的误差是多少？')

@@ -129,7 +129,11 @@ def _source_fingerprint(root):
             paths.update(path for path in base.rglob('*') if path.is_file()
                 and path.suffix in ('.py', '.ps1', '.ts', '.tsx', '.css', '.json', '.xml', '.md', '.yml', '.yaml', '.iss')
                 and '__pycache__' not in path.parts)
+    site = root / 'frontend/public/home'
+    if site.is_dir():
+        paths.update(path for path in site.iterdir() if path.is_file())
     for name in ('pyproject.toml', 'uv.lock', 'connector/pyproject.toml', 'connector/uv.lock',
+                 'frontend/home.html', 'frontend/index.html', 'frontend/desktop-release.json',
                  'packages/connector-contracts/pyproject.toml', 'frontend/package.json', 'frontend/package-lock.json',
                  'frontend/vite.config.ts', 'frontend/tsconfig.json', 'frontend/tsconfig.app.json'):
         if (root / name).is_file():

@@ -16,6 +16,7 @@ from sqlalchemy import func, select, text
 
 from great_agent.db.models import utc_now
 from great_agent.research.errors import ResearchError
+from great_agent.research import access
 from great_agent.research.titles import DEFAULT_TITLE, normalize_title
 from great_agent.research.models import (
     ResearchCheckpointModel as Checkpoint,
@@ -61,6 +62,7 @@ def _summary(snapshot):
 class ResearchRepository:
     def __init__(self, session_factory):
         self.sessions = session_factory
+        access.initialize(session_factory)
 
     @contextmanager
     def _write(self):
@@ -74,6 +76,8 @@ class ResearchRepository:
         row = session.get(model, identity)
         if row is None:
             raise ResearchError('not_found', f'Research {kind} was not found.', 404)
+        if model is ResearchSession or model is Run:
+            access.check(session, row.id if model is ResearchSession else row.session_id)
         return row
 
     @staticmethod
@@ -134,16 +138,28 @@ class ResearchRepository:
         return value
 
     def create_session(self, *, title='', goal='', materials=None, snapshot=None,
-                       model_profile_id='default', mode='deep'):
+                       model_profile_id='default', mode='deep', creation_key=None):
         settings = self._settings(model_profile_id, mode)
         selection = materials or []
         snapshot = snapshot or {'id': str(uuid4()), 'selection': selection, 'materials': [], 'limitations': []}
         with self._write() as session:
+            user = access.actor() or 'local'
+            signature = _hash([title, goal, settings, selection])
+            if creation_key:
+                found = session.execute(text('SELECT session_id,creation_hash FROM research_session_access '
+                    'WHERE actor=:user AND creation_key=:key'), {'user': user, 'key': creation_key}).first()
+                if found:
+                    if found.creation_hash != signature:
+                        raise ResearchError('request_conflict', '创建会话的请求内容不一致。')
+                    return self._session(session, self._required(session, ResearchSession, found.session_id, 'session'), detail=False)
             row = ResearchSession(id=str(uuid4()), title=title or DEFAULT_TITLE, goal=goal or '',
                                   version=1, material_revision=1, settings_revision=1, state_revision=0,
                                   active_run_id=None, next_sequence=1)
             session.add(row)
             session.flush()
+            session.execute(text('INSERT INTO research_session_access(session_id,actor,creation_key,creation_hash) '
+                                 'VALUES(:id,:user,:key,:hash)'),
+                            {'id': row.id, 'user': user, 'key': creation_key, 'hash': signature})
             session.add_all([
                 MaterialRevision(session_id=row.id, revision=1, selection_json=_dump(selection), snapshot_json=_dump(snapshot)),
                 SettingsRevision(session_id=row.id, revision=1, settings_json=_dump(settings)),
@@ -154,8 +170,13 @@ class ResearchRepository:
 
     def list_sessions(self):
         with self.sessions() as session:
+            query = select(ResearchSession)
+            user = access.actor()
+            if user is not None:
+                query = query.where(text("COALESCE((SELECT actor FROM research_session_access WHERE "
+                    "session_id=research_sessions.id),'local')=:actor").bindparams(actor=user))
             return [self._session(session, row, detail=False) for row in session.scalars(
-                select(ResearchSession).order_by(ResearchSession.updated_at.desc(), ResearchSession.id))]
+                query.order_by(ResearchSession.updated_at.desc(), ResearchSession.id))]
 
     def get_session(self, session_id):
         with self.sessions() as session:
@@ -282,13 +303,15 @@ class ResearchRepository:
         self._event(session, row.id, 'queued', {'run_id': run.id, 'version': row.version}, run.id)
         return self._run(run)
 
-    def create_run(self, session_id, *, request_id, expected_version, message, followup_target=None, budget=None, turn_skills=None):
+    def create_run(self, session_id, *, request_id, expected_version, message, followup_target=None, budget=None, turn_skills=None, desktop=None):
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
             raise ResearchError('invalid_request', 'A request ID of at most 128 characters is required.', 422)
         if not isinstance(message, str) or not message.strip():
             raise ResearchError('invalid_request', 'Enter a research question.', 422)
         request = {'request_id': request_id, 'expected_version': expected_version, 'message': message,
                    'followup_target': followup_target, 'budget': budget or {}}
+        if desktop:
+            request['desktop_digest'] = desktop['digest']
         with self._write() as session:
             row = self._required(session, ResearchSession, str(session_id), 'session')
             existing = self._existing_request(session, row.id, request_id, request)
@@ -297,6 +320,19 @@ class ResearchRepository:
                     raise ResearchError('request_conflict', 'This request ID was already used with different skills.')
                 return self._run(existing)
             self._version(row, expected_version)
+            if desktop:
+                # Per-turn only. Never add earlier prompts or unselected excerpts to this packet.
+                snapshot = desktop['snapshot']
+                context = {'messages': [], 'items': [], 'generate_title': row.next_sequence == 1,
+                           'objective': snapshot['desktop'], 'state_revision': row.state_revision}
+                if turn_skills:
+                    frozen = turn_skills.freeze(session)
+                    if frozen:
+                        context['skills'] = frozen
+                return self._new_run(session, row, request_id=request_id, request=request, message=message,
+                    followup_target=None, material_revision=row.material_revision, settings_revision=row.settings_revision,
+                    snapshot_json=_dump(snapshot), settings_json=_dump(self._settings(desktop['model_profile_id'], desktop['mode'])),
+                    budget_json=_dump(budget or {}), context_json=_dump(context))
             followup_target = self._followup(session, row.id, followup_target)
             material = session.get(MaterialRevision, (row.id, row.material_revision))
             settings = session.get(SettingsRevision, (row.id, row.settings_revision))
@@ -334,11 +370,17 @@ class ResearchRepository:
     def claim_next(self, owner_id, *, lease_seconds=60, max_concurrency=1):
         if lease_seconds <= 0 or max_concurrency < 1:
             raise ValueError('positive research lease and concurrency are required')
+        # Empty polls must not contend with chat writes. The transaction below
+        # still decides concurrency and ownership when there is work to do.
+        queued = select(Run).where(Run.status == 'queued')
+        with self.sessions() as session:
+            if not session.scalar(select(queued.exists())):
+                return None
         with self._write() as session:
             active = session.scalar(select(func.count()).select_from(Run).where(Run.status == 'running'))
             if active >= max_concurrency:
                 return None
-            row = session.scalar(select(Run).where(Run.status == 'queued').order_by(Run.created_at, Run.id).limit(1))
+            row = session.scalar(queued.order_by(Run.created_at, Run.id).limit(1))
             if row is None:
                 return None
             row.status, row.stage, row.owner_id = 'running', 'preparing', str(owner_id)
@@ -349,6 +391,7 @@ class ResearchRepository:
             return {**self._run(row), 'owner_id': row.owner_id, 'fencing_token': row.fencing_token,
                     'lease_expires_at': _utc(row.lease_expires_at).isoformat(),
                     'snapshot': _load(row.snapshot_json), 'context': _load(row.context_json),
+                    'actor': access.owner(session, row.session_id),
                     'budget': _load(row.budget_json)}
 
     def heartbeat(self, run_id, owner_id, fencing_token, *, lease_seconds=60):
@@ -394,7 +437,7 @@ class ResearchRepository:
             values = []
             for value in evidence:
                 alias = value.get('alias', '')
-                if re.fullmatch(r'[ECL][1-9][0-9]*', alias) is None or not value.get('id'):
+                if re.fullmatch(r'[ECLH][1-9][0-9]*', alias) is None or not value.get('id'):
                     raise ResearchError('invalid_evidence', 'Evidence needs a stable ID and a valid run alias.', 422)
                 payload = {key: item for key, item in value.items() if key != 'alias'}
                 stored = session.get(Evidence, str(value['id']))
@@ -432,6 +475,12 @@ class ResearchRepository:
 
     def get_evidence_by_id(self, evidence_id):
         with self.sessions() as session:
+            user = access.actor()
+            if user is not None:
+                parents = session.scalars(select(Run.session_id).join(RunEvidence, RunEvidence.run_id == Run.id)
+                    .where(RunEvidence.evidence_id == str(evidence_id)))
+                if not any(access.owner(session, sid) == user for sid in parents):
+                    raise ResearchError('not_found', '找不到该证据。', 404)
             return _load(self._required(session, Evidence, str(evidence_id), 'evidence').payload_json)
 
     @staticmethod
@@ -603,8 +652,13 @@ class ResearchRepository:
 
     def recover_expired(self, *, now=None):
         now = _utc(now or utc_now())
+        expired = select(Run).where(Run.status == 'running', Run.lease_expires_at <= now)
+        with self.sessions() as session:
+            if not session.scalar(select(expired.exists())):
+                return 0
         with self._write() as session:
-            rows = list(session.scalars(select(Run).where(Run.status == 'running', Run.lease_expires_at <= now)))
+            # Recheck the lease after acquiring the lock, in case it was renewed.
+            rows = list(session.scalars(expired))
             for row in rows:
                 uncertain = list(session.scalars(select(ModelCall).where(ModelCall.run_id == row.id,
                                              ModelCall.status.in_(('pending', 'sent')))))

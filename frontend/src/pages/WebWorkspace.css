@@ -1,0 +1,69 @@
+.web-application .research-workspace, .web-application .kw-page { background: #fff; color: var(--ink); }
+.web-application .research-workspace .workbench-frame, .web-application .kw-page { padding: 0; gap: 0; }
+.web-application .research-workspace .workbench-pane,
+.web-application .kw-page :is(.kw-library, .kw-source, .kw-center) { border: 0; border-radius: 0; }
+.web-application :is(.workbench-history, .kw-page .kw-library) {
+  background: #f8f8fb;
+  border-right: 1px solid var(--line);
+}
+.web-application .workbench-chat, .web-application .kw-page .kw-source { border-left: 1px solid var(--line); }
+.web-application .workbench-separator::before { width: 3px; background: #e8e3ee; }
+.web-application .workbench-separator:is(:hover,:focus-visible)::before { background: var(--blue); }
+.web-application .sidebar-split-divider { background: transparent; border-color: transparent; }
+.web-application .sidebar-split-divider::before { background: var(--line); }
+.web-application .sidebar-split-grip { background: #f5f3f9; color: #857992; border-color: var(--line); }
+.web-application .sidebar-split-divider:hover .sidebar-split-grip { background: var(--blue-soft); color: var(--blue); }
+.web-application .research-sidebar > header { display: grid; gap: 12px; padding: 22px 16px 12px; border: 0; }
+.web-application .research-sidebar > header :is(.ant-btn, .ant-input-affix-wrapper) { height: 39px; font-size: 14px; }
+.web-application .research-sidebar-pane { padding-inline: 16px; }
+.web-application :is(.research-hint, .research-evidence-empty) { font-size: 13px; line-height: 1.85; }
+.web-application .research-evidence { padding: 22px; }
+.web-application .kw-tabs button[aria-selected=true] { border-color: var(--blue); color: var(--blue); }
+.web-application .kw-page :is(.kw-scope button[aria-pressed=true], .kw-library-link, .kw-history button[aria-current]) { color: var(--blue); }
+.web-application :is(.kw-history button[aria-current], .kw-context strong) { border-color: var(--line); background: var(--blue-soft); }
+.web-application .kw-messages .research-welcome { margin-block: auto; }
+.web-application .kw-composer:focus-within { border-color: #c7a8de; box-shadow: 0 4px 32px #501e620a; }
+.research-welcome, .research-examples { display: none; }
+.web-application .research-start { overflow-y: auto; }
+.web-application .research-start .research-main-header { border: 0; }
+.web-application .research-start .research-main-header h1 { font-size: 14px; color: var(--muted); }
+.web-application .research-chat-new { flex: none; margin-top: auto; padding: 25px 12px 0; }
+.web-application .research-welcome { display: grid; justify-items: center; gap: 12px; text-align: center; }
+.web-application .research-welcome .great-mark { font-size: 16px; margin-bottom: 8px; }
+.web-application .research-welcome h2 { margin: 0; font-size: clamp(23px, 2.25vw, 34px); letter-spacing: -.04em; }
+.web-application .research-welcome p { margin: 0; font-size: 15px; line-height: 1.65; color: var(--muted); }
+.web-application .research-start .research-composer {
+  width: min(89%, 760px);
+  box-sizing: border-box;
+  padding: 18px;
+  border-color: #d8c7e6;
+  margin: 32px auto 24px;
+  box-shadow: 0 6px 29px #3619420d;
+}
+.web-application .research-start .research-composer:focus-within { border-color: #c7a8de; }
+.web-application .research-start textarea.ant-input { font-size: 15px; margin-bottom: 20px; }
+.web-application .research-examples { display: grid; gap: 4px; width: min(86%, 736px); margin: 0 auto auto; padding-bottom: 32px; }
+.web-application .research-examples h3 { font: 500 13px var(--app-font); margin: 0 9px 6px; color: var(--muted); }
+.research-examples button {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: #52485e;
+  cursor: pointer;
+  padding: 9px;
+  font-size: 14px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+}
+.research-examples button:hover { background: var(--blue-soft); color: var(--blue); }
+@media (max-height: 660px), (max-width: 700px) {
+  .web-application .workbench-tools-mobile-only { padding-inline: 10px; }
+  .web-application .research-chat-new { padding-top: 8px; }
+  .web-application .research-welcome p { font-size: 13px; }
+  .web-application .research-welcome .great-mark { display: none; }
+  .web-application .research-start .research-composer { margin: 18px auto; padding: 10px; width: 94%; }
+  .web-application .research-start textarea.ant-input { margin: 0; }
+  .research-examples button { font-size: 13px; padding: 7px; }
+}

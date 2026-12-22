@@ -1,9 +1,47 @@
-.application-header .skills-launch { margin-left:auto; font-size:12px; }
+.application-header .skills-launch { margin-left:auto; padding-inline:12px; font-size:13px; font-weight:500; }
+.application-header .skills-launch[aria-expanded=true] { color:var(--blue); background:var(--blue-soft); font-weight:600; }
 .application-header .skills-launch ~ .application-account { margin-left:0; }
-.skills-manager { display:grid; gap:16px; align-content:start; color:var(--ink); }
-.skills-manager > nav { display:flex; gap:24px; border-bottom:1px solid var(--line); }
-.skills-manager > nav button { background:none; border:0; border-bottom:2px solid transparent; padding:0 0 12px; font:inherit; cursor:pointer; }
+.skill-icon { display:block; flex-shrink:0; }
+.great-skills-drawer { --drawer-inset:36px; --skill-gap:26px; --skill-nav:53px; }
+.great-skills-drawer .ant-drawer-header { padding:24px var(--drawer-inset) 12px; border-bottom:0; }
+.great-skills-drawer .ant-drawer-title { font-size:22px; font-weight:650; }
+.great-skills-drawer .ant-drawer-body { padding:0 var(--drawer-inset) 28px; }
+.great-skills-drawer .ant-drawer-close { font-size:18px; margin-inline-end:-6px; }
+.great-skills-drawer .ant-drawer-mask { background:transparent; }
+/* Keep the primary tabs visible. The mask still catches clicks above the drawer. */
+.great-skills-drawer .ant-drawer-mask::before { content:""; position:absolute; inset:0; background:rgb(28 46 78 / 28%); backdrop-filter:blur(1.35px); }
+@media(min-width:881px) {
+  .great-skills-drawer .ant-drawer-mask::before, .great-skills-drawer.ant-drawer-right > .ant-drawer-content-wrapper { top:64px; }
+}
+.skills-manager { position:relative; display:grid; grid-template-columns:minmax(0,1fr); gap:var(--skill-gap); align-content:start; color:var(--ink); }
+.skills-manager > nav { display:flex; gap:36px; height:var(--skill-nav); box-shadow:inset 0 -1px var(--line); }
+.skills-manager > nav button { display:inline-flex; align-items:center; gap:8px; color:#506079; background:none; border:0; border-bottom:3px solid transparent; padding:0; font-size:15px; font-weight:500; cursor:pointer; }
+.skills-manager > nav button:hover { color:var(--blue); }
 .skills-manager > nav button[aria-pressed=true] { color:var(--blue); border-color:currentColor; font-weight:600; }
+.skills-manager > nav button:focus-visible { outline:2px solid var(--blue); outline-offset:-2px; }
+@media(max-height:890px) {
+  .great-skills-drawer { --skill-gap:20px; --skill-nav:49px; }
+  .great-skills-drawer .ant-drawer-header { padding-block:16px 8px; }
+}
+@media(max-width:880px) {
+  .great-skills-drawer { --drawer-inset:22px; }
+  .great-skills-drawer .ant-drawer-content-wrapper { max-width:100%; }
+}
+@media(max-width:680px) {
+  .great-skills-drawer { --drawer-inset:16px; --skill-gap:18px; --skill-nav:45px; }
+  .great-skills-drawer .ant-drawer-title { font-size:20px; }
+  .skills-manager > nav { gap:clamp(12px,4vw,22px); }
+  .skills-manager > nav button { font-size:14px; gap:5px; }
+  .skills-manager > nav .skill-icon { width:16px; height:16px; }
+  .application-header .skills-launch { padding-inline:6px; font-size:12px; }
+}
+@media(max-height:810px) and (min-width:681px) {
+  .great-skills-drawer { --skill-gap:16px; --skill-nav:46px; }
+  .great-skills-drawer .ant-drawer-body { padding-bottom:12px; }
+}
+@media(max-width:380px) {
+  .skills-manager > nav .skill-icon, .skills-launch .skill-icon { display:none; }
+}
 .skills-manager > button:not(.skill-row), .skill-preview > button { justify-self:start; }
 .skills-manager label:not(.ant-radio-wrapper) { display:grid; gap:8px; }
 .skills-manager h2,.skills-manager h3,.skills-manager p,.skill-picker p { margin:0; }

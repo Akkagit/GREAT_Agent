@@ -47,6 +47,19 @@ def list_services(s=Depends(store),account=Depends(identity)):
     return {'items':[{**dict(r),'allowed':json.loads(r['allowed'])} for r in rows],'can_manage':account.can_manage}
 
 
+@router.post('/preview')
+def preview(body: Create, request: Request, account=Depends(identity)):
+    """Check a new endpoint without saving credentials or granting tools."""
+    require_admin(account)
+    try:
+        validate_endpoint(body.endpoint, False)
+    except ValueError as error:
+        raise ToolError(str(error)) from None
+    factory = getattr(request.app.state, 'mcp_factory', MCPHTTP)
+    with factory(body.endpoint, body.token.get_secret_value(), False) as api:
+        return {'count': len(api.discover())}
+
+
 @router.post('',status_code=201)
 def create(body:Create,s=Depends(store),account=Depends(identity)):
     require_admin(account)

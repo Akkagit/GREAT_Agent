@@ -15,7 +15,7 @@ def normalize_title(value: object) -> str:
     """An optional title must never invalidate a useful, grounded answer."""
     if not isinstance(value, str):
         return ''
-    value = re.sub(r'\[S\d+\]', '', value)
+    value = re.sub(r'\[[SWA]\d+\]', '', value)
     value = ''.join(char for char in value if char.isprintable() or char.isspace())
     value = ' '.join(value.split()).strip(' \"\'“”‘’`#*')
     return value[:15].rstrip()

@@ -1,14 +1,50 @@
-"""Administrator-only statistics over physical calls; missing usage stays unknown."""
+"""Administrator-only statistics. Desktop members may submit only their own local counts."""
 import asyncio
 import csv
 from datetime import date, datetime, timedelta, timezone
 import io
 import math
+from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, UUID4
 
-router = APIRouter(prefix='/api/v1/admin/usage', tags=['usage'])
+router = APIRouter(tags=['usage'])
 LOCAL = timezone(timedelta(hours=8))
+SOURCES = {'desktop': '桌面版', 'web': '网页版'}
+
+# No content fields, user identity, remote provider or client-selected module.
+Count = Annotated[int, Field(strict=True, ge=0, le=100_000_000)]
+Millis = Annotated[int, Field(strict=True, ge=0, le=86_400_000)]
+
+
+class LocalCall(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: UUID4
+    started: AwareDatetime
+    model: str = Field(min_length=1, max_length=200, pattern=r'^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$')
+    status: Literal['succeeded', 'truncated', 'cancelled', 'timeout', 'failed']
+    input_tokens: Count | None
+    output_tokens: Count | None
+    first_ms: Millis | None
+    elapsed_ms: Millis
+
+
+@router.post('/api/v1/usage/desktop/research')
+@router.post('/api/v1/usage/desktop')
+async def record_local_call(request: Request, call: LocalCall):
+    state = request.state
+    if (not request.app.state.settings.web_auth_enabled
+            or not getattr(state, 'web_auth_user_id', None)
+            or not getattr(state, 'web_auth_username', '')
+            or request.headers.getlist('x-great-client') != ['desktop']):
+        raise HTTPException(403, '请登录桌面版。')
+    if call.first_ms is not None and call.first_ms > call.elapsed_ms:
+        raise HTTPException(422, '首字耗时超过总耗时。')
+    await asyncio.to_thread(request.app.state.usage_store.record_local,
+                            state.web_auth_user_id, state.web_auth_username, call,
+                            'research' if request.url.path.endswith('/research') else 'knowledge')
+    return {'ok': True}
 
 
 def administrator(request: Request):
@@ -35,7 +71,7 @@ def summary(rows):
             'success_rate':sum(r['status']=='succeeded' for r in finished)/len(finished) if finished else None}
 
 
-@router.get('')
+@router.get('/api/v1/admin/usage')
 async def overview(request:Request, start:date|None=None, end:date|None=None,
                    module:str=Query('',max_length=30), account:str=Query('',max_length=100),
                    model:str=Query('',max_length=200), skill:str=Query('',max_length=100),
@@ -51,12 +87,12 @@ async def overview(request:Request, start:date|None=None, end:date|None=None,
     rows = await asyncio.to_thread(store.rows, low, high, module, account, model, skill)
     if export:
         stream = io.StringIO(); writer = csv.writer(stream)
-        writer.writerow(['时间','账号','模块','模型','技能','输入tokens','输出tokens','缓存tokens','首字ms','总耗时ms','请求状态','轮次ID'])
+        writer.writerow(['时间','账号','来源','模块','模型','技能','输入tokens','输出tokens','缓存tokens','首字ms','总耗时ms','请求状态','轮次ID'])
         def safe(value):
             text = '未知' if value is None else str(value)
             return "'"+text if text.startswith(('=','+','-','@','\t','\r')) else text
         for r in rows:
-            writer.writerow([safe(v) for v in [r['started'],r['account'],r['module'],r['model'],
+            writer.writerow([safe(v) for v in [r['started'],r['account'],SOURCES.get(r.get('source'),'未知'),r['module'],r['model'],
                 ','.join(s['name'] for s in r['skills']),r['input_tokens'],r['output_tokens'],r['cached_tokens'],r['first_ms'],r['elapsed_ms'],r['status'],r['run_id']]])
         return Response('\ufeff'+stream.getvalue(), media_type='text/csv',headers={'Content-Disposition':'attachment; filename="model-usage.csv"','Cache-Control':'no-store'})
     buckets = {}

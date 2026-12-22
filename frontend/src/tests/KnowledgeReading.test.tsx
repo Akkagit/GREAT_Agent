@@ -264,6 +264,42 @@ it('refreshes a failed request and displays its persisted messages without repla
   expect(screen.queryByText(/命中 7/)).toBeNull()
 })
 
+it('shows the persisted retrieval timeout once and resends the restored question with a new request ID', async () => {
+  const question = '这篇论文有什么新发现？'
+  const message = '文献检索超时，请稍后重试或切换深入模式。'
+  const requestIds: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit = {}) => {
+    if (input.endsWith('/events')) return new Response(new ReadableStream(), { headers: { 'Content-Type': 'text/event-stream' } })
+    if (input.endsWith('/messages')) {
+      const { request_id } = JSON.parse(String(init.body))
+      requestIds.push(request_id)
+      if (requestIds.length === 1) return new Response(JSON.stringify({
+        error: { code: 'model_proposal_error', category: 'retrieval_timeout', message, request_id },
+      }), { status: 502, headers: { 'Content-Type': 'application/json' } })
+      return json({ conversation_id: chat.id, request_id, status: 'completed',
+        user_message: { id: 'retry-user', request_id, role: 'user', status: 'completed', blocks: [{ type: 'text', text: question }] },
+        assistant_message: { id: 'retry-answer', request_id, role: 'assistant', status: 'completed', blocks: [{ type: 'text', text: '重新检索成功' }] },
+        retrieval_summary: { ...retrieval, request_id } })
+    }
+    return json({ ...chat, messages: requestIds.length ? [
+      { id: 'user', request_id: requestIds[0], role: 'user', status: 'completed', blocks: [{ type: 'text', text: question }] },
+      { id: 'failure', request_id: requestIds[0], role: 'assistant', status: 'failed', blocks: [{ type: 'text', text: message }] },
+    ] : [] })
+  }))
+  render(<KnowledgeChat {...props} />)
+  await waitFor(() => expect(screen.getByRole('button', { name: '回答模型' })).toBeEnabled())
+  const input = screen.getByRole('textbox', { name: '文献问题' })
+  fireEvent.change(input, { target: { value: question } })
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(message)
+  expect(screen.getAllByText(/文献检索超时/)).toHaveLength(1)
+  expect(input).toHaveValue(question)
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  await screen.findByText('重新检索成功')
+  expect(new Set(requestIds).size).toBe(2)
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
 it('keeps current retrieval events when terminal refresh returns a summary belonging to an older request', async () => {
   let requestId = ''
   const streams: ReadableStreamDefaultController<Uint8Array>[] = []

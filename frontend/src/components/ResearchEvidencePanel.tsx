@@ -37,7 +37,7 @@ export function ResearchEvidencePanel({ selection, summary, documents, documentT
   const locations = Array.isArray(locator.locations) ? locator.locations.filter((value): value is { page_index: number; page_label?: string } => value && typeof value === 'object' && Number.isInteger(value.page_index) && value.page_index >= 0) : []
   const pageIndex = typeof locator.page_index === 'number' ? locator.page_index : locations[0]?.page_index
   return <section className="research-evidence"><header><h2>证据查看器</h2></header>
-    {!selection ? <div className="research-evidence-empty">{summary.length ? <><h3>当前材料摘要</h3>{summary.map((material, index) => <pre key={index}>{JSON.stringify(material, null, 2)}</pre>)}</> : <p>暂无证据</p>}</div> : <>
+    {!selection ? <div className="research-evidence-empty">{summary.length ? <><h3>当前材料摘要</h3>{summary.map((material, index) => <pre key={index}>{JSON.stringify(material, null, 2)}</pre>)}</> : <p>开始分析后，点击回答中的引用，在这里核对原始证据。</p>}</div> : <>
       <p className="research-hint">轮次 {selection.runId} · [{selection.alias}]</p>
       {error && <Alert type="error" role="alert" title={error} />}
       {!evidence && !error && <p role="status">正在核对证据…</p>}

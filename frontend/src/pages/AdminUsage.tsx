@@ -4,7 +4,7 @@ import './AdminUsage.css'
 
 type Summary = { requests:number; input_tokens:number|null; output_tokens:number|null; cache_ratio:number|null; p95_ms:number|null; p95_first_ms:number|null; avg_first_ms:number|null; success_rate:number|null; usage_known:number }
 type Point = Summary & {date:string}
-type Call = {id:string;started:string;account:string|null;module:string;model:string;skills:{id:string;name:string}[];input_tokens:number|null;output_tokens:number|null;cached_tokens:number|null;first_ms:number|null;elapsed_ms:number|null;status:string;run_id:string|null;conversation_id:string|null;provider:string}
+type Call = {id:string;started:string;account:string|null;source?:'web'|'desktop'|null;module:string;model:string;skills:{id:string;name:string}[];input_tokens:number|null;output_tokens:number|null;cached_tokens:number|null;first_ms:number|null;elapsed_ms:number|null;status:string;run_id:string|null;conversation_id:string|null;provider:string}
 type Data = {summary:Summary;trend:Point[];items:Call[];total:number;options:{accounts:string[];models:string[];skills:{id:string;name:string}[]};groups:Record<'account'|'model',(Summary & {name:string})[]>}
 const modules:Record<string,string> = {workbench:'实验工作台',knowledge:'文献知识库',research:'科研分析'}
 const labels:Record<string,string> = {running:'进行中',succeeded:'成功',timeout:'超时',cancelled:'已取消',failed:'失败',truncated:'输出截断',historical:'历史记录',unknown:'结果未知'}
@@ -53,6 +53,7 @@ export function AdminUsage({onBack}:{onBack:()=>void}) {
   const columns=[
     {title:'时间',dataIndex:'started',render:(v:string)=>new Date(v).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})},
     {title:'账号',dataIndex:'account',render:(v:string|null)=>v||'未知'},
+    {title:'来源',dataIndex:'source',width:96,render:(v:Call['source'])=>v==='desktop'?<Tag color="purple">桌面版</Tag>:v==='web'?<Tag color="cyan">网页版</Tag>:'未知'},
     {title:'模块',dataIndex:'module',render:(v:string)=>modules[v]||v},
     {title:'模型 / 技能',render:(_:unknown,r:Call)=><>{r.model}<small>{r.skills.map(s=>s.name).join(' · ')}</small></>},
     {title:'输入 / 输出',render:(_:unknown,r:Call)=>`${number(r.input_tokens)} / ${number(r.output_tokens)}`},

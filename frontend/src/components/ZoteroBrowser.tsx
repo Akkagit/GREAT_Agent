@@ -27,7 +27,7 @@ export function ZoteroBrowser({ baseId, onImported, parsers = [], onMetadataChan
     <div className="zotero-actions"><Select aria-label="Zotero 连接" virtual={false} value={connection || undefined} placeholder="选择 Zotero 连接" onChange={setConnection} options={connections.map(x => ({ value: x.id, label: x.name }))} />
       <Button onClick={() => setRefresh(x => x + 1)}>刷新连接</Button></div>
     {error && <Alert type="error" title={error} role="alert" />}
-    {!ready ? <Spin size="small" /> : !connections.length && <p>请先在右上角“技能管理 → 工具服务”中添加 Zotero 连接。</p>}
+    {!ready ? <Spin size="small" /> : !connections.length && <p>请先在右上角“技能管理 → 连接中心”中添加 Zotero 连接。</p>}
     {connection && <Library key={`${baseId}:${connection}:${refresh}`} connection={connection} sourceId={sourceId || connections.find(row => row.id === connection)?.source_id} device={connections.find(row => row.id === connection)} baseId={baseId} onMetadataChanged={onMetadataChanged} canManage={canManage} privateLibrary={privateLibrary} parsers={parsers} onImported={onImported} />}
   </section>
 }

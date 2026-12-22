@@ -23,7 +23,7 @@ export function ZoteroReportSave({ text }: { text: string }) {
       <div className="zotero-tools">{error && <Alert type="error" title={error} role="alert" />}{notice && <p role="status">{notice}</p>}
         {preview ? <><p>目标：{preview.title} · {preview.library_type === 'groups' ? '群组库' : '个人库'} {preview.library_id}</p><pre style={{ maxHeight: 350, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{preview.text}</pre>
           <p>将在该条目下创建新笔记，Zotero 同步后可见。</p><Button type="primary" disabled={!!notice} loading={busy} onClick={() => void run(async () => { await toolsApi.confirmNote(preview.id); setNotice('报告笔记已保存。') })}>确认保存到 Zotero 云端库</Button><Button disabled={busy} onClick={() => setPreview(null)}>返回</Button></> : <>
-          {!connections.length && <p>请先在“技能管理 → 工具服务”为云端连接启用报告写回，密钥需具备写入权限。</p>}
+          {!connections.length && <p>请先在“技能管理 → 连接中心 → 其他连接方式 → 管理现有连接”为云端连接启用报告写回，密钥需具备写入权限。</p>}
           <Select virtual={false} aria-label="报告写回连接" placeholder="选择云端写回连接" value={connection || undefined} disabled={busy} options={connections.map(c => ({ value: c.id, label: c.name }))} onChange={v => { setConnection(v); setItems([]); setItem('') }} />
           <Input aria-label="写回目标检索" placeholder="查找目标文献" value={query} onChange={e => setQuery(e.target.value)} maxLength={300} disabled={busy} />
           <Button disabled={!connection || busy} onClick={() => void run(async () => { const result = await toolsApi.items(connection, { q: query, tag: '', collection: '', start: 0 }); setItems(result.items.filter(i => !['attachment', 'note', 'annotation'].includes(i.item_type))); setItem('') })}>查找目标</Button>

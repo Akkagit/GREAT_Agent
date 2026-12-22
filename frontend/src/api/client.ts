@@ -5,8 +5,8 @@ export const browserConfig = Object.freeze({
   apiBaseUrl: import.meta.env.VITE_API_BASE_URL ?? '/api/v1',
 })
 
-export type ModelProposalErrorCategory = 'schema' | 'invalid_json' | 'timeout' | 'provider' | 'context_budget' | 'answer_validation' | 'output_truncated'
-const proposalErrorCategories:readonly string[]=['schema','invalid_json','timeout','provider','context_budget','answer_validation','output_truncated']
+const proposalErrorCategories = ['schema', 'invalid_json', 'timeout', 'retrieval_timeout', 'provider', 'context_budget', 'answer_validation', 'output_truncated'] as const
+export type ModelProposalErrorCategory = typeof proposalErrorCategories[number]
 
 export class ApiError extends Error {
   readonly code: string
@@ -20,7 +20,7 @@ export class ApiError extends Error {
     this.code = code
     this.status = status
     if(status===502 && code==='model_proposal_error'){
-      if(typeof diagnostics?.category==='string' && proposalErrorCategories.includes(diagnostics.category))this.category=diagnostics.category as ModelProposalErrorCategory
+      this.category = proposalErrorCategories.find(category => category === diagnostics?.category)
       const requestId=diagnostics?.request_id
       if(typeof requestId==='string' && requestId.length===36 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId))this.requestId=requestId
     }

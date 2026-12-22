@@ -53,6 +53,8 @@ def test_account_permissions_scope_checks_and_export(tmp_path):
                          json=create).status_code == 404
         installed = http.post(root + "/install", json=create).json()
         sid = installed["id"]
+        local = http.post(root + "/desktop-instructions", json={"skill_ids": [sid]})
+        assert local.json()["items"] == [{"id": sid, "name": installed["name"], "instructions": "# Inspect observations"}]
         assert installed["installed_by"] == "bob" and installed["source"] == "zip"
         assert http.get(root).json()["can_manage"] is False
         assert http.get(root + "/" + sid + "/download").content.startswith(b"PK")
@@ -66,6 +68,7 @@ def test_account_permissions_scope_checks_and_export(tmp_path):
         assert http.get(root).json() == {"items": [installed], "can_manage": True}
         assert http.patch(root + "/" + sid, json={"enabled": False}).json()["enabled"] is False
         assert http.get(key + str(valid_id)).json() == {"skill_ids": []}
+        assert http.post(root + "/desktop-instructions", json={"skill_ids": [sid]}).status_code == 409
         assert http.delete(root + "/" + sid).json()["installed"] is False
     with closing(sqlite3.connect(tmp_path / "catalog.sqlite3")) as db:
         assert db.execute("SELECT action,actor FROM skill_events ORDER BY id").fetchall() == [

@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack
 
 import httpx
 from agentscope.credential import OpenAICredential
+from agentscope.formatter import DeepSeekChatFormatter
 from agentscope.message import Msg, TextBlock, ThinkingBlock
 from agentscope.model import ChatResponse, FinishedReason, OpenAIChatModel
 from openai import APIError, APITimeoutError
@@ -30,6 +31,25 @@ from great_agent.domain.plans import ExperimentSpec
 # stage/timing loggers and HTTP connection diagnostics independently available.
 for _logger_name in ("as", "openai", "openai._base_client", "openai._response", "openai._legacy_response"):
     logging.getLogger(_logger_name).disabled = True
+
+
+def chat_model(settings: ModelSettings, client: httpx.AsyncClient, timeout: httpx.Timeout, *,
+               max_tokens: int, depth: str | None, glm_thinking: str | None = None) -> OpenAIChatModel:
+    """Use the selected provider's credential, formatter and supported thinking fields."""
+    glm = settings.name.lower().startswith("glm")
+    extra = {"max_tokens": max_tokens}
+    if settings.is_deepseek:
+        extra["thinking"] = {"type": "disabled" if depth == "quick" else "enabled"}
+    elif glm:
+        extra["thinking"] = {"type": glm_thinking or settings.thinking or "enabled", "clear_thinking": True}
+    return OpenAIChatModel(
+        credential=OpenAICredential(api_key=settings.api_key, base_url=str(settings.base_url)),
+        # Reasoning attached to a tool call must survive the next model request.
+        formatter=DeepSeekChatFormatter() if glm or settings.is_deepseek else None,
+        model=settings.name, parameters=OpenAIChatModel.Parameters(max_tokens=None), stream=False,
+        max_retries=0, client_kwargs={"http_client": client, "max_retries": 0, "timeout": timeout},
+        extra_body=extra,
+    )
 
 
 class _ClientTransport(httpx.AsyncBaseTransport):

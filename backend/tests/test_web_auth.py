@@ -197,6 +197,71 @@ def test_password_change_persists_without_reimporting_original_credentials(clien
     assert restarted.session(restarted.login("renamed", "replacement-fixture-password!")) is not None
 
 
+DESKTOP = {"Origin": ORIGIN, "X-GREAT-Client": "desktop"}
+
+
+def desktop_login(client):
+    response = client.post("/api/v1/auth/login", headers=DESKTOP,
+                           json={"username": "owner", "password": PASSWORD})
+    assert response.json() == {"ok": True}
+    assert "Max-Age=86400" in response.headers["set-cookie"]
+    return client.cookies.get(COOKIE)
+
+
+def test_desktop_only_user_activity_slides_deadline(client, store, monkeypatch):
+    # Keep HTTP cookie handling on the real clock. Advance only the auth store.
+    now = 2_000_000_000
+    monkeypatch.setattr(web_auth, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    token = desktop_login(client)
+    assert token.startswith("desk.")
+    assert store.session(token[5:]) is None
+    assert client.get("/api/v1/auth/me").json()["remaining_ms"] == 86_400_000
+    now += 8 * 3600
+    assert client.get("/api/v1/private", headers=DESKTOP).status_code == 200
+    assert client.get("/api/v1/auth/me", headers=DESKTOP).json()["remaining_ms"] == 57_600_000
+    now += 16 * 3600 - 1
+    assert client.post("/api/v1/auth/touch", headers={"Origin": ORIGIN}).status_code == 403
+    assert client.post("/api/v1/auth/touch", headers={"X-GREAT-Client": "desktop"}).status_code == 403
+    assert client.get("/api/v1/auth/me").json()["remaining_ms"] == 1000
+    assert client.post("/api/v1/auth/touch", headers=DESKTOP).json() == {"ok": True}
+    now += 7
+    assert client.post("/api/v1/auth/touch", headers=DESKTOP).status_code == 200
+    now += 86_399
+    assert client.get("/api/v1/auth/me").json()["remaining_ms"] == 1000
+    now += 1
+    assert client.post("/api/v1/auth/touch", headers=DESKTOP).status_code == 401
+    assert not store.touch_desktop(token)
+    assert client.get("/api/v1/auth/me").status_code == 401
+
+
+def test_web_and_maintenance_sessions_cannot_be_extended(client, store):
+    assert login(client).is_success
+    token = client.cookies.get(COOKIE)
+    before = store.session(token)["session_expires"]
+    assert before <= time.time() + 28_800
+    assert store.session("desk." + token) is None
+    assert "remaining_ms" not in client.get("/api/v1/auth/me", headers=DESKTOP).json()
+    assert client.post("/api/v1/auth/touch", headers=DESKTOP).status_code == 403
+    assert not store.touch_desktop(token)
+    assert store.session(token)["session_expires"] == before
+    probe = store.create_probe_session()
+    assert not store.touch_desktop(probe)
+    assert store.session(probe)["session_expires"] <= time.time() + 60
+    desktop = desktop_login(client)
+    assert client.post("/api/v1/auth/logout", headers=DESKTOP).status_code == 303
+    assert not store.touch_desktop(desktop)
+    assert store.session(token)["session_expires"] == before
+
+
+@pytest.mark.parametrize("change", ["version=version+1", "enabled=0"])
+def test_desktop_touch_rechecks_account_in_transaction(client, store, change):
+    token = desktop_login(client)
+    with store.connect() as db:
+        db.execute(f"UPDATE account SET {change} WHERE id=1")
+    assert not store.touch_desktop(token)
+    assert client.post("/api/v1/auth/touch", headers=DESKTOP).status_code == 401
+
+
 def test_expiry_and_short_lived_local_probe_sessions(store):
     before = time.time()
     token = store.create_probe_session(ttl=30)

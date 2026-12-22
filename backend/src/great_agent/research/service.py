@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
+from copy import copy, deepcopy
 import hashlib
 import json
 import logging
@@ -54,26 +54,26 @@ class ResearchService:
         self.engine = engine or ResearchEngine(self.model_settings)
 
     def model_profiles(self):
-        return [{'id': 'default', 'name': self.model_settings.name,
-                 'configured': bool(self.model_settings.api_key.get_secret_value().strip()),
+        return [{**profile,
                  'capabilities': ['tool_calling', 'citations', 'multi_turn_research', 'read_only'],
-                 'modes': list(MODES)}]
+                 'modes': list(MODES)} for profile in self.model_settings.public_profiles()]
 
     def _profile(self, profile):
-        if profile != 'default':
+        if profile not in self.model_settings.profile_names():
             raise ResearchError('invalid_model_profile', '请选择已配置的科研模型。', 422)
+        return self.model_settings.profile(profile)
 
     def catalog(self):
         result = self.materials.catalog()
         result['profiles'] = self.model_profiles()
         return result
 
-    def create_session(self, *, title='', goal='', materials=None, model_profile_id='default', mode='deep'):
+    def create_session(self, *, title='', goal='', materials=None, model_profile_id='default', mode='deep', creation_key=None):
         self._profile(model_profile_id)
         snapshot = self.materials.capture(materials or [])
         return self.repository.create_session(title=title.strip() or goal.strip()[:40] or DEFAULT_TITLE,
             goal=goal, materials=snapshot.get('selection', materials or []), snapshot=snapshot,
-            model_profile_id=model_profile_id, mode=mode)
+            model_profile_id=model_profile_id, mode=mode, creation_key=creation_key)
 
     def get_session(self, session_id):
         session = self.repository.get_session(session_id)
@@ -149,25 +149,43 @@ class ResearchService:
             model_profile_id=model_profile_id, mode=mode)
         return self.get_session(session_id)
 
-    def submit(self, session_id, *, request_id, expected_version, message, followup_target=None, skill_ids=None):
+    def submit(self, session_id, *, request_id, expected_version, message, followup_target=None, skill_ids=None, desktop=None):
         if not message.strip() or len(message) > 8000:
             raise ResearchError('invalid_request', '请输入 1–8000 字的研究问题。', 422)
         # Server-generated budgets must not change the identity of an already
         # accepted browser request when next-turn settings have since changed.
         existing = self.repository.find_request(session_id, request_id)
+        packet = None
+        if desktop:
+            from great_agent.research.desktop import capture
+            from great_agent.research.materials import canonical, digest
+            profile = desktop.get('model_profile_id', 'default')
+            # Preserve the identity of requests accepted before profile selection was exposed.
+            digest_fields = dict(desktop)
+            if profile == 'default':
+                digest_fields.pop('model_profile_id', None)
+            packet = {'mode': desktop['mode'], 'model_profile_id': profile, 'digest': digest(canonical(digest_fields)),
+                      'snapshot': None if existing else capture(self.materials, desktop)}
         if existing:
             budget = existing['budget']
         else:
             current = self.get_session(session_id)
-            self._profile(current['settings']['model_profile_id'])
-            if not self.model_profiles()[0]['configured']:
+            selected = self._profile(packet['model_profile_id'] if packet else current['settings']['model_profile_id'])
+            if not selected.configured:
                 raise ResearchError('model_not_configured', '服务端尚未配置科研分析模型密钥。', 503)
             from great_agent.monitoring.usage import context as usage_context
-            budget = {**MODES[current['settings']['mode']], 'usage_account': (usage_context.get() or {}).get('account'), 'model_fingerprint': model_fingerprint(self.model_settings),
-                      'model_config': self.model_settings.model_dump(mode='json', exclude={'api_key'})}
+            # 研究任务可能在 HTTP 请求结束后由后台工作线程恢复。
+            usage = usage_context.get() or {}
+            budget = {**MODES[desktop['mode'] if desktop else current['settings']['mode']], 'usage_account': usage.get('account'),
+                      'usage_source': usage.get('source'), 'model_fingerprint': model_fingerprint(selected),
+                      'model_config': selected.model_dump(mode='json', exclude={'api_key'})}
+            if desktop:
+                # Keep the original prompt for recovery of pre-upgrade runs.
+                budget['desktop_context'] = 2
         return self.repository.create_run(session_id, request_id=request_id, expected_version=expected_version,
             message=message, followup_target=followup_target, budget=budget,
-            turn_skills=TurnSkills(self.skill_library, f'research:{session_id}', skill_ids))
+            turn_skills=TurnSkills(self.skill_library, f'research:{session_id}', [] if desktop and skill_ids is None else skill_ids),
+            **({'desktop':packet} if desktop else {}))
 
     def cancel(self, run_id):
         return self.repository.cancel(run_id)
@@ -390,11 +408,24 @@ class ResearchService:
         """Execute a claimed run. The caller maintains its lease and cancellation."""
         args = (run['id'], run['owner_id'], run['fencing_token'])
         toolset = None
+        from great_agent.research.access import principal, admin_role, worker_role
+        identity = run.get('actor', 'local')
+        token = principal.set(identity)
+        role = admin_role.set(False)
+
+        async def authorize():
+            admin_role.set(await asyncio.to_thread(worker_role, self.settings, identity))
         try:
+            await authorize()
             snapshot = run['snapshot']
             await asyncio.to_thread(self.materials.validate, snapshot)
             budget = run.get('budget') or {}
-            if budget.get('model_fingerprint') and budget['model_fingerprint'] != model_fingerprint(self.model_settings):
+            selected = self._profile(run['model_profile_id'])
+            engine = self.engine
+            if selected is not self.model_settings:
+                engine = copy(engine)
+                engine.settings = selected
+            if budget.get('model_fingerprint') and budget['model_fingerprint'] != model_fingerprint(selected):
                 raise ResearchError('model_profile_changed', '模型配置已变化；请基于当前配置发起新一轮。')
             context = await asyncio.to_thread(self._authorized_context, run['context'])
             authorized_base = deepcopy(context)
@@ -402,6 +433,17 @@ class ResearchService:
             prior = await asyncio.to_thread(self._prior_evidence, context)
             toolset = ResearchToolset(self.materials, snapshot, prior_evidence=prior)
             context = self._context_for_question(context, run['message'], self.materials.summary(snapshot), prior)
+            if snapshot.get('desktop'):
+                from great_agent.research.desktop import seed
+                context['desktop_evidence'] = seed(toolset)
+                if budget.get('desktop_context') == 2:
+                    # Each desktop extract already has an alias. Keep its hash, ref
+                    # and full locator in the evidence store, not twice in the prompt.
+                    context['material_summary'] = toolset.scope_to_cloud(context['material_summary'])
+                    context['desktop_evidence'] = [
+                        {**{key: e[key] for key in ('alias', 'kind', 'title', 'text')},
+                         **{key: e['locator'][key] for key in ('format', 'role', 'location') if e['locator'].get(key)}}
+                        for e in context['desktop_evidence']]
             previous_calls = await asyncio.to_thread(self.repository.list_model_calls, run['id'])
             if any(call['status'] != 'completed' for call in previous_calls):
                 raise ResearchError('uncertain_model_call', '前次模型请求结果未知，请明确重试。')
@@ -415,13 +457,14 @@ class ResearchService:
                 await self._persist(self.repository.set_stage, *args, stage)
 
             async def before(messages, metrics):
+                await authorize()
                 await asyncio.to_thread(self.materials.validate, snapshot)
                 if await asyncio.to_thread(self._authorized_context, run['context']) != authorized_base:
                     raise ResearchError('history_access_changed', '历史材料权限已变化；已停止后续外发，请重新确认研究范围。', 403)
                 await store_evidence()
                 call = await self._persist(self.repository.start_model_call, *args,
                     request={'messages': messages, 'metrics': metrics}, evidence_ids=[e['id'] for e in toolset.evidence],
-                    model_fingerprint=model_fingerprint(self.model_settings), call_id=str(uuid4()))
+                    model_fingerprint=model_fingerprint(selected), call_id=str(uuid4()))
                 return call['id']
 
             async def emit_model_stream(payload):
@@ -455,8 +498,10 @@ class ResearchService:
             else:
                 from great_agent.monitoring.usage import UsageStore, usage_scope
                 usage_store = UsageStore(self.repository.sessions.kw['bind'].url.database)
-                with usage_scope(store=usage_store, module='research', account=budget.get('usage_account'), run_id=run['id'], conversation_id=run['session_id'], skills=[{k:s[k] for k in ('id','name','version_id')} for s in run['context'].get('skills', [])]), model_preview(emit_model_stream, format='json'):
-                    result = await self.engine.reply(run['message'], context=context, toolset=toolset,
+                with usage_scope(store=usage_store, module='research', account=budget.get('usage_account'),
+                                 source=budget.get('usage_source'), run_id=run['id'], conversation_id=run['session_id'],
+                                 skills=[{k:s[k] for k in ('id','name','version_id')} for s in run['context'].get('skills', [])]), model_preview(emit_model_stream, format='json'):
+                    result = await engine.reply(run['message'], context=context, toolset=toolset,
                         mode=run['mode'], budget=budget, on_request=before, on_response=after, on_progress=progress,
                         replay_calls=previous_calls, on_tool_result=tool_result,
                         **runtime_options(self.skill_library, run['context'].get('skills', [])))
@@ -468,6 +513,8 @@ class ResearchService:
                 changes = self._state_changes(result, context, toolset.evidence, run['id'])
                 await self._persist(self.repository.save_checkpoint, *args, key='validated-result',
                                     payload={'result': result, 'items': changes})
+            await authorize()
+            await asyncio.to_thread(self.materials.validate, snapshot)
             await self._persist(self.repository.finish, *args, result=result, items=changes, usage=result.get('metrics', {}))
         except asyncio.CancelledError:
             try:
@@ -493,3 +540,6 @@ class ResearchService:
             except ResearchError:
                 # Explicit cancellation or a newer fenced owner already won.
                 pass
+        finally:
+            admin_role.reset(role)
+            principal.reset(token)

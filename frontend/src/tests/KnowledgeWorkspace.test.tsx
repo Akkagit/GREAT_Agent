@@ -347,6 +347,67 @@ it('starts private unbound model chat with no libraries and reads only unbound h
   await waitFor(() => expect(calls.find(call => call.path === '/conversations' && call.method === 'POST')?.body).toMatchObject({ base_id:null, document_ids:[],scope_mode:'selected' }))
   expect(calls.some(call => call.path === '/conversations?unbound=true')).toBe(true)
   expect(calls.some(call => call.path === '/bases' && call.method === 'POST')).toBe(false)
+  expect(calls.find(c => c.path.endsWith('/messages'))?.body).not.toHaveProperty('web_search')
+})
+
+it('explicitly searches in a private general conversation and renders only safe source links', async () => {
+  const chat = { ...emptyChat, binding: { ...binding, base_id: null, document_ids: [] } }
+  const source = { type: 'web_citation', source_id: 'W1', url: 'https://igs.org/news', host: 'igs.org',
+    title: 'IGS 公告', published_at: '2026-05-01', retrieved_at: '2026-05-04T00:00:00Z', snippet: '网页摘要测试' }
+  override = (path, method, init) => {
+    if (path === '/bases') return json({ items: [] })
+    if (path === '/model-profiles') return json({ items: [{ id: 'default', name: 'GLM', configured: true, capabilities: ['web_search'] }] })
+    if (path === '/conversations' && method === 'POST') return json(chat)
+    if (path.endsWith('/messages')) return json({ conversation_id: chat.id, request_id: JSON.parse(String(init.body)).request_id,
+      status: 'completed', assistant_message: { ...answer, blocks: [{ type: 'text', text: '网页回答[W1] [模型链接](https://bad.test) ![像素](https://bad.test/image)' }, source,
+        { ...source, url: 'javascript:bad()', title: '伪造来源' }] } })
+  }
+  const user = userEvent.setup()
+  render(<KnowledgeWorkspace onLocationChange={() => {}} />)
+  const toggle = await screen.findByRole('button', { name:'联网搜索' })
+  await waitFor(() => expect(toggle).toBeEnabled())
+  expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await user.click(toggle)
+  fireEvent.change(screen.getByRole('textbox', { name:'文献问题' }), { target: { value: '最新 IGS 公告' } })
+  await user.click(screen.getByRole('button', { name:'发送' }))
+  const link = await screen.findByRole('link', { name:/IGS 公告/ })
+  expect(link).toHaveAttribute('href', source.url)
+  expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  expect(screen.queryByRole('link', { name:'模型链接' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('img', { name:'像素' })).not.toBeInTheDocument()
+  expect(screen.queryByText(/伪造来源/)).not.toBeInTheDocument()
+  expect(calls.find(c => c.path.endsWith('/messages'))?.body).toMatchObject({ web_search: true })
+  expect(calls.find(c => c.path.endsWith('/messages'))?.body).not.toHaveProperty('academic_search')
+})
+
+it('combines selected documents with independent web and OpenAlex sources in a private chat', async () => {
+  const paper = { type:'academic_citation', source_id:'A1', url:'https://doi.org/10.1000/example', host:'doi.org',
+    title:'PPP convergence', authors:'J. Test', venue:'Journal', doi:'10.1000/example',
+    published_at:'2025', retrieved_at:'2026-05-04T00:00:00Z', snippet:'Test abstract' }
+  override = (path, _method, init) => {
+    if (path === '/model-profiles') return json({ items:[{ id:'default', name:'GLM', configured:true, capabilities:['web_search','academic_search','joint_search'] }] })
+    if (path.endsWith('/messages')) return json({ conversation_id:'chat-a', request_id:JSON.parse(String(init.body)).request_id,
+      status:'completed', assistant_message:{ ...answer, blocks:[
+        {type:'text',text:'结论[S1][A1] [伪链接](https://bad.test)',search_info:{queries:{academic:'precise point positioning'},notices:['网页超时']}},
+        citation, paper, {...paper, source_id:'A2',title:'伪造论文',url:'https://bad.test/',host:'bad.test'} ] } })
+  }
+  const user=userEvent.setup()
+  render(<KnowledgeWorkspace baseId="base-a" chatId="chat-a" onLocationChange={vi.fn()} />)
+  const web=await screen.findByRole('button',{name:'联网搜索'})
+  const academic=screen.getByRole('button',{name:'学术搜索'})
+  await waitFor(()=>expect(academic).toBeEnabled())
+  expect(academic).toHaveAttribute('aria-pressed','false')
+  await user.click(academic)
+  expect(web).toHaveAttribute('aria-pressed','false')
+  await user.click(web)
+  fireEvent.change(screen.getByRole('textbox',{ name:'文献问题' }), {target:{value:'比较 PPP'}})
+  await user.click(screen.getByRole('button',{name:'发送'}))
+  expect(await screen.findByRole('link',{name:/PPP convergence/})).toHaveAttribute('href',paper.url)
+  expect(screen.getByText(/查看原文证据/)).toBeInTheDocument()
+  expect(screen.getByText('网页超时')).toBeInTheDocument()
+  expect(screen.queryByText(/伪造论文/)).not.toBeInTheDocument()
+  expect(screen.queryByRole('link',{name:'伪链接'})).not.toBeInTheDocument()
+  expect(calls.find(c => c.path.endsWith('/messages'))?.body).toMatchObject({web_search:true,academic_search:true})
 })
 
 it('preserves the historic selection through roster failure and waits for confirmation when the retried roster omits it', async () => {

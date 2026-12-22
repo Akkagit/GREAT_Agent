@@ -98,7 +98,7 @@ async def send_with_preview(client, request):
     emit, format = binding
     payload = json.loads(request.content)
     payload["stream"] = True
-    if request.url.host in {'api.openai.com', 'open.bigmodel.cn'}:
+    if request.url.host in {'api.openai.com', 'open.bigmodel.cn', 'api.deepseek.com'}:
         payload['stream_options'] = {'include_usage': True}
     # Do not retry unsupported streaming options: physical requests are budgeted.
     wire = httpx.Request(

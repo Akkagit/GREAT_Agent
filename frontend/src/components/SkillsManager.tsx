@@ -3,7 +3,9 @@ import { Alert, Button, Drawer, Input, Popconfirm, Radio, Select, Tag } from 'an
 import { skillsApi, skillError, type Skill, type SearchHit, type SkillPreview, type SkillSource } from '../api/skills'
 import { notifySkillsChanged, watchSkills } from './skillChanges'
 import './SharedSkills.css'
-import { ToolServicesHome as ToolServices } from './ToolServicesHome'
+import { ToolServicesHome } from './ToolServicesHome'
+import { clearConnectionLink } from './connectionLink'
+import { SkillIcon } from './SkillIcon'
 
 const sources = { github: 'GitHub', skillhub: '腾讯 SkillHub', clawhub: 'ClawHub', zip: '本地 ZIP' }
 function sourceName(source: SkillSource) { return sources[source] ?? source }
@@ -11,15 +13,31 @@ function isReference(source: SkillSource, value: string) {
   return source === 'github' || /^https:\/\//i.test(value) || /^@?[^\s/]+\/[^\s/]+$/.test(value)
 }
 
-export function SkillsManager({ onOpenConnections }: { onOpenConnections?: () => void }) {
-  const [open, setOpen] = useState(false)
-  return <><Button className="skills-launch" type="text" size="small" onClick={() => setOpen(true)}>技能管理</Button>
-    <Drawer open={open} title="技能管理" size="min(620px, 100vw)" onClose={() => setOpen(false)}>
-      {open && <Catalog onOpenConnections={onOpenConnections ? () => { setOpen(false); onOpenConnections() } : undefined} />}
-    </Drawer></>
+const views = [['installed', '已安装'], ['discover', '发现技能'], ['connections', '连接中心']] as const
+type View = typeof views[number][0]
+
+interface SkillsManagerProps { initialConnections?: boolean; onClose?: () => void; label?: string }
+
+export function SkillsManager({ initialConnections = false, onClose, label = '技能管理' }: SkillsManagerProps) {
+  const [start, setStart] = useState<View | null>(initialConnections ? 'connections' : null)
+
+  function close() {
+    clearConnectionLink()
+    setStart(null)
+    onClose?.()
+  }
+  return <>
+    <Button className="skills-launch" type="text" aria-label={label} icon={<SkillIcon name="skills" />}
+      aria-expanded={!!start} aria-haspopup="dialog" onClick={() => start ? close() : setStart('installed')}>{label}</Button>
+    <Drawer rootClassName="great-skills-drawer" open={!!start} title="技能管理"
+      closable={{ placement: 'end' }} size="min(100vw, clamp(740px, 56vw, 880px))" onClose={close} destroyOnHidden>
+      {start && <Catalog initialTab={start} />}
+    </Drawer>
+  </>
 }
-function Catalog({ onOpenConnections }: { onOpenConnections?: () => void }) {
-  const [tab, setTab] = useState<'installed' | 'discover' | 'tools'>('installed')
+function Catalog({ initialTab }: { initialTab: View }) {
+  const [tab, setTab] = useState<View>(initialTab)
+  const connecting = tab === 'connections'
   const [items, setItems] = useState<Skill[]>([]), [admin, setAdmin] = useState(false)
   const [source, setSource] = useState<SkillSource>('github'), [query, setQuery] = useState('')
   const [hits, setHits] = useState<SearchHit[] | null>(null), [preview, setPreview] = useState<SkillPreview | null>(null)
@@ -33,13 +51,14 @@ function Catalog({ onOpenConnections }: { onOpenConnections?: () => void }) {
     setItems(value.items); setAdmin(value.can_manage); setReady(true)
   }
   useEffect(() => {
+    if (connecting) return
     let active = true
     const ticket = ++catalogTicket.current
     skillsApi.list().then(value => { if (active && ticket === catalogTicket.current) { setItems(value.items); setAdmin(value.can_manage); setReady(true) } })
       .catch(e => { if (active && ticket === catalogTicket.current) setError(skillError(e)) })
     const stop = watchSkills('catalog', () => { void refresh().catch(e => { if (active) setError(skillError(e)) }) })
     return () => { active = false; stop() }
-  }, [])
+  }, [connecting])
   async function run(action: () => Promise<void>) {
     if (lock.current) return
     lock.current = true; setBusy(true); setError('')
@@ -65,10 +84,15 @@ function Catalog({ onOpenConnections }: { onOpenConnections?: () => void }) {
     if (skill.source !== 'zip') void run(async () => inspect(await skillsApi.preview(skill.source, skill.reference)))
   }
   return <section className="skills-manager" aria-busy={busy}>
-    <nav aria-label="技能管理视图">{([['installed', '已安装'], ['discover', '发现技能'], ['tools', '工具服务']] as const).map(([key, label]) =>
-      <button key={key} type="button" disabled={busy} aria-pressed={tab === key} onClick={() => { if (key === 'tools' && onOpenConnections) { onOpenConnections(); return } clear(); setTab(key) }}>{label}</button>)}</nav>
-    {error && <Alert type="error" role="alert" title={error} />}
-    {tab === 'tools' ? <ToolServices /> : tab === 'installed' ? detail ? <>
+    <nav aria-label="技能管理视图">{views.map(([key, label]) =>
+      <button key={key} type="button" disabled={busy} aria-pressed={tab === key} onClick={() => {
+        if (tab === key) return
+        if (connecting) clearConnectionLink()
+        clear()
+        setTab(key)
+      }}><SkillIcon name={key} />{label}</button>)}</nav>
+    {!connecting && error && <Alert type="error" role="alert" title={error} />}
+    {connecting ? <ToolServicesHome /> : tab === 'installed' ? detail ? <>
       <Button size="small" disabled={busy} onClick={() => setDetail(null)}>返回列表</Button>
       <header><h2>{detail.name}</h2><p>{detail.description}</p></header>
       <dl className="skill-metadata">{[['来源', sourceName(detail.source)], ['发布标识', detail.reference], ['版本', detail.version], ['许可证', detail.license || '未声明'], ['安装者', detail.installed_by], ['内容摘要', detail.sha256]].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>

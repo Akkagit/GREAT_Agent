@@ -51,10 +51,23 @@ class ResearchToolset:
         prior=prior_evidence or []
         self._prior={e['id']:deepcopy(e) for e in (prior.values() if isinstance(prior,dict) else prior)}
 
+    def scope_to_cloud(self, summary):
+        """Desktop evidence is preloaded. Only advertise reads with a selected cloud target."""
+        self._cloud_summary = [m for m in summary if m['kind'] != 'desktop']
+        kinds = {m['kind'] for m in self._cloud_summary}
+        self._scoped_tools = {'list_research_materials'} if kinds else set()
+        if 'literature' in kinds:
+            self._scoped_tools.update(('search_literature', 'read_literature_evidence'))
+        if 'experiment' in kinds:
+            self._scoped_tools.update(('read_experiment_summary', 'read_artifact_excerpt',
+                                       'read_log_excerpt', 'compare_existing_metrics'))
+        return self._cloud_summary
+
     def definitions(self)->list[dict]:
+        names = getattr(self, '_scoped_tools', _SCHEMAS)
         return [{'type':'function','function':{'name':name,'description':description,
             'parameters':{'type':'object','properties':deepcopy(props),'required':list(required),'additionalProperties':False}}}
-            for name,(props,required,description) in _SCHEMAS.items()]
+            for name,(props,required,description) in _SCHEMAS.items() if name in names]
 
     @staticmethod
     def _validate_arguments(name,arguments):
@@ -98,7 +111,7 @@ class ResearchToolset:
             if evidence!=existing:
                 _error('immutable evidence identity has conflicting metadata','evidence_unavailable')
             return deepcopy(self._by_id[ident])
-        prefix='C' if evidence['kind']=='code' else 'L' if evidence['kind']=='literature' else 'E'
+        prefix={'code':'C','literature':'L','history_summary':'H'}.get(evidence['kind'],'E')
         evidence['alias']=prefix+str(1+sum(e['alias'].startswith(prefix) for e in self.evidence))
         self.evidence.append(evidence)
         self._by_id[ident]=evidence
@@ -129,7 +142,8 @@ class ResearchToolset:
         self.materials.validate(self.snapshot)
         args=arguments
         if name=='list_research_materials':
-            return {'items':self.materials.summary(self.snapshot),'limitations':self.snapshot.get('limitations',[])}
+            items = self._cloud_summary if hasattr(self, '_cloud_summary') else self.materials.summary(self.snapshot)
+            return {'items':items,'limitations':self.snapshot.get('limitations',[])}
         if name=='read_experiment_summary':
             material=self._material(args['material_id'],{'experiment'})
             return {'evidence':self._evidence(material,material['content'][:20000],

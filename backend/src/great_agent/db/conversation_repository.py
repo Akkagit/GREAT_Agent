@@ -46,11 +46,22 @@ class ConversationRepository:
             ([{'type':'proposal_ref','id':run.proposal_id}] if run.proposal_id else []))
         conversation.active_run_id = None
         self.event(session,run,'interrupted')
+
+    @staticmethod
+    def expired_run(session, conversation):
+        if not conversation.active_run_id:
+            return None
+        run = session.get(ConversationRunModel, conversation.active_run_id)
+        if run and run.status == 'started' and (
+                run.lease_until <= time.time() or not psutil.pid_exists(run.owner_pid)):
+            return run
+        return None
+
     def recover(self, session, conversation):
-        if conversation.active_run_id:
-            run = session.get(ConversationRunModel, conversation.active_run_id)
-            if run and (run.lease_until <= time.time() or not psutil.pid_exists(run.owner_pid)):
-                self.interrupt(session,conversation,run)
+        run = self.expired_run(session, conversation)
+        if run is not None:
+            self.interrupt(session, conversation, run)
+
     @staticmethod
     def assert_owner(session, run_id):
         run = session.get(ConversationRunModel, run_id)

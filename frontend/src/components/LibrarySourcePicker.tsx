@@ -17,7 +17,7 @@ export function LibrarySourcePicker(props: Props) {
       if (c.signal.aborted) return
       const options = result.items.filter(row => row.enabled && (row.backend === 'bridge' || row.backend === 'connector' || (row.backend === 'local' && result.can_manage_local)))
       setConnections(options); setId(options[0]?.id ?? '')
-      setError(options.length ? '' : '暂无本地 Zotero 连接，请在技能管理的工具服务中连接设备。')
+      setError(options.length ? '' : '暂无本地 Zotero 连接，请在“技能管理 → 连接中心”绑定电脑并添加 Zotero。')
     }).catch(e => { if (!c.signal.aborted) setError(toolError(e)) })
     return () => c.abort()
   }, [revision])

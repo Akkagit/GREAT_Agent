@@ -1,4 +1,6 @@
 mode = 'local'
+# 仅在启用账号认证且允许访客直接加入共享工作区时开启。
+web_registration_enabled = false
 project_root = 'F:\GREAT_Agent'
 run_root = 'F:\GREAT_Agent\runs'
 database_path = 'F:\GREAT_Agent\data\great_agent.db'
@@ -6,6 +8,14 @@ host = '127.0.0.1'
 port = 8765
 max_concurrency = 2
 convergence_hold_seconds = 600
+
+[registration_sms]
+# 仅影响自助注册。先用 scripts/set-registration-sms.cmd 配置本机凭据。
+# 启用后若需暂停注册，请关闭顶层 web_registration_enabled，保留 required。
+required = false
+monthly_limit = 500
+daily_per_phone = 5
+hourly_per_ip = 10
 
 [knowledge]
 enabled = true
@@ -25,6 +35,11 @@ embedding_min_available_mb = 384
 [model]
 base_url = 'https://open.bigmodel.cn/api/paas/v4'
 name = 'glm-4.7'
+# To add DeepSeek Flash and V4 Pro alongside this default, set GREAT_AGENT_DEEPSEEK_API_KEY
+# on the API and research worker. Their endpoint and credential are independent of [model].
+# Optional extra chat models served by this same endpoint and API key.
+# Use only enabled model names. An explicit [research.model] has its own alternatives.
+# alternatives = { fast = 'provider-fast-model', reasoning = 'provider-reasoning-model' }
 response_format = 'json_object'
 thinking = 'disabled'
 max_tokens = 2048
@@ -53,6 +68,10 @@ planetary_template = 'models\de430.bsp'
 [research]
 enabled = true
 poll_interval_seconds = 0.5
+# With account login enabled, only listed server experiments and code roots are readable
+# by ordinary members in Research. Use experiment IDs and keys from research.code_roots.
+shared_experiments = []
+shared_code_roots = []
 # Without an override, research inherits the main endpoint/key and has its own reasoning/output budgets.
 # Registered code roots are read-only. Files must be selected explicitly in the UI.
 [research.code_roots]

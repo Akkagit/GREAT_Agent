@@ -170,6 +170,19 @@ def test_missing_frontend_asset_is_a_failure(trial):
     assert any(c['code'] == 'frontend' and c['status'] == 'fail' for c in checks)
 
 
+def test_landing_page_build_needs_the_complete_public_asset_set(trial):
+    app = preflight()
+    dist = trial.root / 'frontend/dist'
+    (dist / 'home').mkdir()
+    (dist / 'home.html').write_text('<script src="/home/site.js"></script>', encoding='utf-8')
+    assert not app.frontend_ready(dist)
+    for name in (*app.HOME_ASSETS, 'release.json'):
+        (dist / 'home' / name).write_bytes(b'asset')
+    assert app.frontend_ready(dist)
+    (dist / 'home/cdf.png').unlink()
+    assert not app.frontend_ready(dist)
+
+
 def test_report_refuses_overwriting_runtime_config(trial):
     app = preflight()
     original = trial.config.read_bytes()

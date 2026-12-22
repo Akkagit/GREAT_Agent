@@ -111,6 +111,8 @@ def build_app(
             from great_agent.db.knowledge_chat_repository import KnowledgeChatRepository
             from great_agent.knowledge.retrieval import KnowledgeRetriever
             from great_agent.runtime.knowledge_chat_engine import KnowledgeChatEngine
+            from great_agent.knowledge.web_search import WebSearch
+            from great_agent.knowledge.academic_search import OpenAlexSearch
             from great_agent.services.knowledge_chat_service import KnowledgeChatService
             from great_agent.knowledge.formula_recognition import FormulaRecognitionService
             knowledge_repository = KnowledgeChatRepository(session_factory)
@@ -121,6 +123,8 @@ def build_app(
                 KnowledgeRetriever(knowledge_repository, settings.knowledge, settings.knowledge.root),
                 KnowledgeChatEngine(settings.model),
                 settings.model,
+                web_search=WebSearch.from_settings(settings),
+                academic_search=OpenAlexSearch(settings.knowledge.openalex_api_key),
                 skill_library=skill_library,
                 formula_service=FormulaRecognitionService(
                     knowledge_repository, knowledge_service.storage, formula_model, allow_remote=False),

@@ -19,6 +19,7 @@ from urllib.request import ProxyHandler, build_opener
 
 
 from great_agent.runtime.local_probe import NoRedirect, probe_requests
+from great_agent.public_site import HOME_ASSETS
 
 class Assets(HTMLParser):
     def __init__(self):
@@ -38,6 +39,12 @@ def frontend_ready(dist: Path) -> bool:
         parser.feed((dist / 'index.html').read_text(encoding='utf-8'))
         if not parser.paths:
             return False
+        if (dist / 'home.html').exists() or (dist / 'home/release.json').exists():
+            home = (dist / 'home.html').read_text(encoding='utf-8')
+            if not home.strip() or '{{desktop.' in home:
+                return False
+            parser.feed(home)
+            parser.paths.extend('/home/' + name for name in (*HOME_ASSETS, 'release.json'))
         for value in parser.paths:
             url = urlsplit(value)
             if url.scheme or url.netloc:

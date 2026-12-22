@@ -5,7 +5,7 @@ import { answerPrefix } from './modelStreamText'
 import './ModelStream.css'
 
 type Piece = { call_id: string; format: 'text' | 'json'; reasoning: string; content: string }
-type Props = { url: string; requestId?: string; runId?: string; active: boolean }
+type Props = { url: string; requestId?: string; runId?: string; active: boolean; sourcesOnly?: boolean }
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const terminal = new Set(['completed', 'failed', 'interrupted', 'cancelled', 'timed_out'])
 
@@ -14,7 +14,7 @@ export function ModelStream(props: Props) {
   return <StreamSession key={JSON.stringify([props.url, props.requestId, props.runId])} {...props} />
 }
 
-function StreamSession({ url, requestId, runId, active }: Props) {
+function StreamSession({ url, requestId, runId, active, sourcesOnly }: Props) {
   const [pieces, setPieces] = useState<Piece[]>([])
   const [notice, setNotice] = useState('')
   const [failed, setFailed] = useState(false)
@@ -86,7 +86,11 @@ function StreamSession({ url, requestId, runId, active }: Props) {
           }
           if (terminal.has(event.event)) {
             if (event.event === 'completed') setNotice('')
-            else { setFailed(true); setNotice('本轮输出未完成，请查看对话状态后重试。') }
+            else {
+              setFailed(true)
+              // No model output was started. The turn itself explains this failure.
+              setNotice(data.category === 'retrieval_timeout' ? '' : '本轮输出未完成，请查看对话状态后重试。')
+            }
             close()
           }
         })
@@ -133,7 +137,7 @@ function StreamSession({ url, requestId, runId, active }: Props) {
     </details>}
     {active && draft && !failed && <div className="model-stream-answer">
       <small>回答生成中 · 最终结果待校验</small>
-      <MarkdownContent>{draft}</MarkdownContent>
+      <MarkdownContent sourcesOnly={sourcesOnly}>{draft}</MarkdownContent>
     </div>}
     {notice && <small aria-live="polite">{notice}</small>}
   </section>

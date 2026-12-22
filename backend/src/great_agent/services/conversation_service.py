@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 from contextlib import contextmanager
+from copy import copy
 from time import perf_counter
 from uuid import UUID, uuid4
 from sqlalchemy import select, text
@@ -95,13 +96,15 @@ class ConversationService:
             settings = state.get('settings', {}) if isinstance(state, dict) else {}
         except (ValueError, TypeError):
             settings = {}
-        return {'model_profile_id':'default', 'analysis_depth':'quick' if settings.get('analysis_depth') == 'quick' else 'deep'}
+        return {'model_profile_id':settings.get('model_profile_id', 'default'),
+                'analysis_depth':'quick' if settings.get('analysis_depth') == 'quick' else 'deep'}
 
     def model_profiles(self):
         settings = getattr(self.engine, 'settings', None)
-        return [{'id':'default', 'name':getattr(settings, 'name', '默认模型'),
-            'configured':bool(settings and settings.api_key.get_secret_value().strip()),
-            'location':'cloud', 'provider':'OpenAI-compatible'}]
+        if settings is None:
+            return [{'id':'default', 'name':'默认模型', 'configured':False,
+                     'location':'cloud', 'provider':'OpenAI-compatible'}]
+        return list(settings.public_profiles())
 
     @staticmethod
     def _scope_query(experiment_id):
@@ -174,11 +177,19 @@ class ConversationService:
                 'tasks':[{'id':t.id,'status':t.status,'year':t.year,'doy':t.doy} for t in tasks]}
     async def send_message(self, conversation_id, message, client_request_id, *, execution_preview_id=None,
                            model_profile_id=None, analysis_depth=None, skill_ids=None):
-        if model_profile_id not in (None, 'default') or analysis_depth not in (None, 'quick', 'deep'):
+        if analysis_depth not in (None, 'quick', 'deep'):
             raise ConversationConflict('unknown model profile or analysis depth')
         detail=self.get_conversation(conversation_id)  # Commit recovery even on replay conflict.
         settings={**detail['settings'], **({'model_profile_id':model_profile_id} if model_profile_id else {}),
                   **({'analysis_depth':analysis_depth} if analysis_depth else {})}
+        profile = settings['model_profile_id']
+        engine = self.engine
+        if profile != 'default':
+            # Never silently send a saved conversation to another provider after a key is removed.
+            if not hasattr(engine, 'settings') or profile not in engine.settings.profile_names():
+                raise ConversationConflict('unknown model profile')
+            engine = copy(engine)
+            engine.settings = self.engine.settings.profile(profile)
         timeout_seconds=min(self.timeout_seconds,45) if settings['analysis_depth']=='quick' else self.timeout_seconds
         requested={k:v for k,v in {'model_profile_id':model_profile_id,'analysis_depth':analysis_depth}.items() if v is not None}
         turn_skills = TurnSkills(self.skill_library, f'conversation:{conversation_id}', skill_ids)
@@ -259,7 +270,7 @@ class ConversationService:
                 # Child generation inherits the binding; other concurrent turns do not.
                 from great_agent.monitoring.usage import usage_scope
                 with usage_scope(run_id=run.id, skills=[{k:s[k] for k in ('id','name','version_id')} for s in turn_skills.snapshot]), model_preview(emit_model_stream, format='json' if generate_title else 'text'):
-                    generation=asyncio.create_task(self.engine.reply(message,history=history,context=context,state=state,propose=propose,
+                    generation=asyncio.create_task(engine.reply(message,history=history,context=context,state=state,propose=propose,
                         analysis_depth=settings['analysis_depth'],generate_title=generate_title,**creation_options, **turn_skills.engine_options()))
                 done,_=await asyncio.wait((generation,),timeout=timeout_seconds)
                 if not done: raise TimeoutError()

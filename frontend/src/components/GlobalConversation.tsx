@@ -23,7 +23,9 @@ function receipts(items:ConversationMessage[]):Record<string,ExperimentCreatedRe
   return Object.fromEntries(items.flatMap(item=>item.blocks.filter(block=>block.type==='experiment_created').map(block=>[`created-${item.id}`,block])))
 }
 
-export function GlobalConversation({onOpenExperiment,onExperimentCreated}:{onOpenExperiment?:(id:string)=>void;onExperimentCreated?:()=>void}){
+export function GlobalConversation({onOpenExperiment,onExperimentCreated,deferStart=false}:{
+  onOpenExperiment?:(id:string)=>void; onExperimentCreated?:()=>void; deferStart?:boolean
+}){
   const controls=useConversationControls(),restoreSettings=controls.restore
   const { titles, rememberTitle } = useTitleEdits()
   const [title,setTitle]=useState('新对话'),[items,setItems]=useState<ConversationSummary[]>([])
@@ -34,6 +36,8 @@ export function GlobalConversation({onOpenExperiment,onExperimentCreated}:{onOpe
   const [stream,setStream]=useState<{conversationId:string;requestId:string}|null>(null)
   const conversation=useRef<string|null>(null),request=useRef<AbortController|null>(null),owner=useRef<object|null>(null),started=useRef(0)
   useEffect(()=>{
+    // 从连接助手直达时只展示工作台外观，关闭抽屉后再创建或恢复对话。
+    if (deferStart) return
     const token={};owner.current=token
     api.ensureConversation(null).then(detail => {
       if (owner.current !== token) return
@@ -44,7 +48,7 @@ export function GlobalConversation({onOpenExperiment,onExperimentCreated}:{onOpe
     }).catch(()=>{if(owner.current===token)setProgress({status:'failed',elapsedMs:0,errorMessage:'对话记录读取失败，请检查本地服务。'})}).finally(()=>{if(owner.current===token)setBusy(false)})
     api.listConversations(null).then(result=>{if(owner.current===token)setItems(current=>[...current,...(Array.isArray(result)?result:[]).filter(item=>!current.some(saved=>saved.id===item.id))])}).catch(()=>{})
     return()=>{owner.current=null;request.current?.abort()}
-  },[restoreSettings])
+  },[restoreSettings,deferStart])
   async function open(id?:string){
     if(busy || request.current)return
     const token=owner.current

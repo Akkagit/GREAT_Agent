@@ -47,11 +47,12 @@ export function ResearchMaterials({ catalog, value, onChange, historyRuns = [], 
       {material.kind === 'experiment' && <><small>task {material.task_id} · attempt {material.attempt_id}</small><Select aria-label={`实验角色 ${material.attempt_id}`} size="small" virtual={false} value={material.role} onChange={role => onChange(value.map((row, i) => i === index ? { ...material, role } : row))} options={[{ value: 'baseline', label: '基准' }, { value: 'comparison', label: '对照' }]} /></>}
       <Button type="text" size="small" aria-label={`移除材料 ${index + 1}`} onClick={() => onChange(value.filter((_, i) => i !== index))}>移除</Button>
     </article>})}</div>
-    <details open><summary>添加实验</summary><div className="research-material-options">{catalog?.experiments.flatMap(experiment => experiment.tasks.flatMap(task => task.attempts.map(attempt => {
+    {!!catalog?.experiments.some(item => item.tasks.some(task => task.attempts.length)) &&
+    <details open><summary>引用历史实验结果</summary><div className="research-material-options">{catalog.experiments.flatMap(experiment => experiment.tasks.flatMap(task => task.attempts.map(attempt => {
       const existing = value.find(material => material.kind === 'experiment' && material.attempt_id === attempt.id)
       const material: ResearchMaterial = { kind: 'experiment', experiment_id: experiment.id, task_id: task.id, attempt_id: attempt.id, role: value.some(row => row.kind === 'experiment') ? 'comparison' : 'baseline' }
       return <Checkbox key={attempt.id} checked={!!existing} onChange={event => existing ? onChange(value.filter(row => row !== existing)) : toggle(material, event.target.checked)}>{experiment.title} · {task.year}/{task.doy} · #{attempt.number}</Checkbox>
-    }))) ?? null}{catalog && !catalog.experiments.length && <p className="research-hint">暂无实验材料</p>}</div></details>
+    })))}</div></details>}
     <details open><summary>添加代码范围</summary><div className="research-material-options"><label>注册源码<Select aria-label="代码来源" virtual={false} value={source || catalog?.sources[0]?.id} onChange={setSource} options={catalog?.sources.map(row => ({ value: row.id, label: row.name }))} /></label><Input.TextArea aria-label="代码路径" value={paths} rows={2} onChange={event => setPaths(event.target.value)} placeholder="源内相对路径，每行一个" /><Button size="small" disabled={!paths.trim() || !catalog?.sources.length} onClick={addCode}>添加代码范围</Button></div></details>
     <details open><summary>添加文献版本</summary><div className="research-material-options">{catalog?.documents.map(document => {
       const material: ResearchMaterial = { kind: 'literature', document_id: document.id, version_id: document.version_id }

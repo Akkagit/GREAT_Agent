@@ -34,7 +34,13 @@ export function installAuthClient({
         if (value && (key === 'connector_code' ? /^[A-Z0-9]{4}-?[A-Z0-9]{4}$/i.test(value) : /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value))) continuation.set(key, value)
       }
     }
-    navigate('/login' + (continuation.size ? '#' + continuation.toString() : ''))
+    const current = new URLSearchParams(window.location.search)
+    const route = new URLSearchParams()
+    for (const key of ['workspace', 'research_session', 'knowledge_base', 'knowledge_chat', 'experiment', 'configuration', 'admin', 'request_id']) {
+      const value = current.get(key)
+      if (value && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) route.set(key, value)
+    }
+    navigate('/login' + (route.size ? '?' + route : '') + (continuation.size ? '#' + continuation : ''))
   }
 
   function isOwnApi(input: RequestInfo | URL) {

@@ -10,6 +10,8 @@ from great_agent.knowledge.embedding import OnnxE5Embedding
 from great_agent.knowledge.vector_index import QdrantVectorIndex
 
 
+# Quick turns share 60 seconds between up to two searches and answer generation.
+QUICK_SEMANTIC_TIMEOUT_SECONDS = 8
 SEMANTIC_WARNINGS = {
     "resources_unconfigured": "Embedding resources are not configured.",
     "index_building": "Some semantic indices are still building.",
@@ -67,14 +69,16 @@ class KnowledgeRetriever:
                     "pending_count": 0, "failed_count": 0, "reason": "disabled"}
         matches = []
         if self.dense is not None:
+            timeout = QUICK_SEMANTIC_TIMEOUT_SECONDS if snapshot.get("analysis_depth") == "quick" else None
             try:
-                search_with_coverage = getattr(self.dense, "search_with_coverage", None)
-                if search_with_coverage is not None:
-                    matches, coverage = await search_with_coverage(snapshot, query, limit=20)
-                else:
-                    matches = await self.dense.search(snapshot, query, limit=20)
-                    coverage = {**coverage, "ready_count": total, "searched_count": total}
-                    coverage.pop("reason")
+                async with asyncio.timeout(timeout):
+                    search_with_coverage = getattr(self.dense, "search_with_coverage", None)
+                    if search_with_coverage is not None:
+                        matches, coverage = await search_with_coverage(snapshot, query, limit=20)
+                    else:
+                        matches = await self.dense.search(snapshot, query, limit=20)
+                        coverage = {**coverage, "ready_count": total, "searched_count": total}
+                        coverage.pop("reason")
             except KnowledgeChatScopeChanged:
                 raise
             except Exception:

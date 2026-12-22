@@ -359,7 +359,7 @@ class MCPHTTP:
     def call(self, name, arguments, allowed):
         if name not in allowed:
             raise ValueError('此工具未获管理员允许。')
-        if re.search(r'(^|_)(delete|remove|create|write|update|merge|execute|run|install|save|set|patch)(_|$)', name.lower()):
+        if re.search(r'(^|[_.-])(delete|remove|create|write|update|merge|execute|run|install|save|set|patch)([_.-]|$)', name.lower()):
             raise ValueError('此入口只允许读取工具，写入工具不可调用。')
         if not isinstance(arguments, dict) or len(json.dumps(arguments, ensure_ascii=False)) > 12000:
             raise ValueError('工具参数超过限制或格式无效。')
@@ -368,6 +368,9 @@ class MCPHTTP:
         tool = self.tools.get(name)
         if tool is None:
             raise ToolError('MCP 工具未被服务声明或其定义无效。', 502, code='MCP_TOOL_UNAVAILABLE')
+        hints = tool.get('annotations', {})
+        if hints.get('destructiveHint') is True or hints.get('readOnlyHint') is False:
+            raise ValueError('此入口只允许读取工具，请重新核对工具权限。')
         _validate_schema(tool['inputSchema'], arguments)
         headers = {}
         if self.protocol_version == MODERN_VERSION:

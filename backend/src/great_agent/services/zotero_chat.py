@@ -25,7 +25,8 @@ async def run_topic_turn(service, live, cid, run, snapshot, message, *, on_reque
     if state and state.get('binding_revision') != snapshot.get('binding_revision'):
         return {'text': '对话范围已变化，请重新描述主题开始检索。', 'answerable': False}
     question = state['question'] if state else message
-    model = ZoteroTopicModel(service.model_settings, transport=getattr(service.engine, 'transport', None), on_request=on_request)
+    selected = service.model_settings.profile(snapshot['model_profile_id'])
+    model = ZoteroTopicModel(selected, transport=getattr(service.engine, 'transport', None), on_request=on_request)
 
     async def guard():
         await asyncio.to_thread(service.repository.revalidate_snapshot, snapshot)

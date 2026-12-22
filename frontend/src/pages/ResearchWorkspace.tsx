@@ -348,16 +348,25 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
   const runsById = new Map(detail?.runs?.map(historical => [historical.id, historical]) ?? [])
   if (run) runsById.set(run.id, run)
   const profiles = catalog?.profiles ?? [{ id: 'default', name: '默认模型', configured: true }]
+  const [historySearch, setHistorySearch] = useState('')
+  const keyword = historySearch.trim().toLocaleLowerCase()
+  const visibleSessions = keyword
+    ? sessions.filter(session => (displayTitle(session) || '新对话').toLocaleLowerCase().includes(keyword))
+    : sessions
   const history = <div className="research-sidebar">
-    <header><div className="research-title-row"><h2>对话与材料</h2><Button size="small" onClick={onNew}>新建对话</Button></div></header>
+    <header>
+      <Button type="primary" block onClick={onNew}>新建对话</Button>
+      <Input aria-label="搜索科研对话" placeholder="搜索对话" allowClear value={historySearch}
+        onChange={event => setHistorySearch(event.target.value)} />
+    </header>
     <SidebarSplit storageKey="great:research:history-percent" topLabel="科研对话历史" bottomLabel="材料范围"
       topClassName="research-sidebar-pane" bottomClassName="research-sidebar-pane"
-      top={sessions.length > 0 ? <nav className="research-history" aria-label="科研对话历史">
-        {sessions.map(session => <button type="button" key={session.id} aria-current={session.id === sessionId ? 'page' : undefined}
+      top={visibleSessions.length > 0 ? <nav className="research-history" aria-label="科研对话历史">
+        {visibleSessions.map(session => <button type="button" key={session.id} aria-current={session.id === sessionId ? 'page' : undefined}
           onClick={() => onLocationChange(session.id)}>
           <strong>{displayTitle(session) || '新对话'}</strong>{session.active_run_id && <small>分析进行中</small>}
         </button>)}
-      </nav> : <p className="research-hint">暂无科研对话</p>}
+      </nav> : <p className="research-hint">{keyword ? '未找到匹配的对话' : '暂无科研对话'}</p>}
       bottom={<div className="research-material-section">
         <div className="research-title-row"><h3>材料范围</h3><Button type="link" size="small" onClick={onRefreshCatalog}>刷新目录</Button></div>
         <ResearchMaterials catalog={catalog} value={materials} onChange={stageMaterials} historyRuns={detail?.runs}
@@ -366,7 +375,8 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
           onClick={() => void update('materials')}>更新材料</Button>}
       </div>} />
   </div>
-  const center = <div className="research-main">
+  const isNew = !loading && !sessionId && !detail
+  const center = <div className={isNew ? 'research-main research-start' : 'research-main'}>
     {(error || discoveryError) && <Alert type="error" role="alert" title={error ?? discoveryError} closable onClose={() => setError(null)} />}
     {loading ? <p className="research-empty" role="status">正在恢复对话…</p> : sessionId && !detail ? <div className="research-empty"><p>对话无法读取。</p><Button onClick={() => void reload().catch(error => setError(errorText(error)))}>重新读取</Button></div> : <>
       <header className="research-main-header rename-title-row">
@@ -374,7 +384,13 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
         {detail && <RenameTitleButton key={detail.id} label="科研对话" title={sessionTitle}
           onSave={async value => rememberTitle(await researchApi.renameSession(detail.id, value))} />}
       </header>
-      {!detail && <div className="research-chat-body research-chat-new" />}
+      {!detail && <div className="research-chat-body research-chat-new">
+        <div className="research-welcome">
+          <span className="great-mark" aria-hidden="true" />
+          <h2>想研究什么问题？</h2>
+          <p>从选定的材料中查找证据，梳理思路和待验证的假设。</p>
+        </div>
+      </div>}
       {detail && <><nav className="research-tabs" role="tablist" aria-label="科研视图"><button id="research-chat-tab" role="tab" aria-controls="research-chat-panel" aria-selected={view === 'chat'} onClick={() => setView('chat')}>研究对话</button><button id="research-reports-tab" role="tab" aria-controls="research-reports-panel" aria-selected={view === 'reports'} onClick={() => setView('reports')}>报告 ({reports.length})</button><Button size="small" disabled={busy || !!activeRunId || !detail.messages.some(message => message.role === 'assistant' && ['completed', 'partial', 'needs_input'].includes(message.status))} onClick={() => void saveReport()}>保存分析报告</Button></nav>
         <section id="research-chat-panel" className="research-chat-body" role="tabpanel" aria-labelledby="research-chat-tab" hidden={view !== 'chat'}>
           <div className="research-messages" aria-live="polite">{detail.messages.map(message => <article className={`research-message research-message-${message.role}`} aria-label={`科研消息 ${message.id}`} key={message.id}><div className="research-message-heading"><strong>{message.role === 'user' ? '你' : '科研分析'}</strong><small>{message.role === 'assistant' ? stages[message.status] ?? message.status : ''}</small></div>{message.blocks?.length ? message.blocks.map(block => <div className="research-answer-block" key={block.id}><MarkdownContent>{block.text}</MarkdownContent><div className="research-block-actions">{block.evidence_ids?.map(alias => <Button key={alias} size="small" aria-label={`查看证据 ${alias}`} onClick={() => { setSource({ sessionId: detail.id, runId: message.run_id, alias }); setMobilePane('chat') }}>[{alias}]</Button>)}{message.role === 'assistant' && <Button type="link" size="small" aria-label={`追问回答 ${block.id}`} onClick={() => followup({ run_id: message.run_id, message_id: message.id, block_id: block.id }, block.text)}>对此追问</Button>}</div></div>) : <MarkdownContent>{message.text}</MarkdownContent>}{message.role === 'assistant' && detail.runs && runsById.get(message.run_id) && <ResearchMessageResult run={runsById.get(message.run_id)!} />}</article>)}</div>
@@ -393,7 +409,7 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
       </>}
       <form className="research-composer" onSubmit={event => { event.preventDefault(); void send() }}>
         {draft.target && <div className="research-followup"><strong>对此追问</strong><p>{draft.targetText}</p><Button type="text" size="small" onClick={() => updateDraft({ ...draftRef.current, target: undefined, targetText: undefined })}>取消追问目标</Button></div>}
-        <Input.TextArea aria-label="科研问题" autoFocus={!sessionId} value={draft.text} onChange={event => updateDraft({ ...draftRef.current, text: event.target.value })} onKeyDown={event => handleChatKeyDown(event, text => updateDraft({ ...draftRef.current, text }))} autoSize={{ minRows: 2, maxRows: 6 }} placeholder="输入问题…" />
+        <Input.TextArea aria-label="科研问题" autoFocus={!sessionId} value={draft.text} onChange={event => updateDraft({ ...draftRef.current, text: event.target.value })} onKeyDown={event => handleChatKeyDown(event, text => updateDraft({ ...draftRef.current, text }))} autoSize={{ minRows: 2, maxRows: 6 }} placeholder={isNew ? '输入研究问题，或选用下方的提问示例…' : '输入问题…'} />
         <div className="research-composer-actions">
           <div className="research-recovery-actions">
             {draft.pending && <Button size="small" disabled={busy || !!activeRunId} onClick={() => void send(true)}>恢复提交</Button>}
@@ -413,6 +429,15 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
           </div>
         </div>
       </form>
+      {isNew && <section className="research-examples" aria-label="提问示例">
+        <h3>可以这样问</h3>
+        {['两篇文献如何定义 PPP 收敛时间？', '对比双频与三频方案，哪些差异还需要验证？', '把现有的观察和假设整理成报告提纲。'].map(question =>
+          <button key={question} type="button" disabled={busy || !!draft.pending} onClick={event => {
+            const text = draftRef.current.text
+            updateDraft({ ...draftRef.current, text: text.trim() ? text + '\n' + question : question })
+            event.currentTarget.closest('.research-main')?.querySelector('textarea')?.focus()
+          }}><span>{question}</span><span aria-hidden="true">↖</span></button>)}
+      </section>}
     </>}
   </div>
   return <ResizableWorkbench hideLayoutTools idPrefix="research" layoutKey="great-agent-research-layout-v1" labels={{ history: '材料', center: '对话', chat: '证据' }} mobilePane={mobilePane} onMobilePaneChange={setMobilePane} history={history} center={center} chat={<ResearchEvidencePanel selection={source} summary={detail?.material_summary ?? []} documents={catalog?.documents}

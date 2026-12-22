@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from great_agent.api.dependencies import get_services
 from great_agent.api.title_models import RenamedTitle, RenameTitleRequest
 from great_agent.research.errors import ResearchError
+from great_agent.research.mcp_plan import PlanRequest, suggest_call
 
 router = APIRouter(prefix='/api/v1/research', tags=['research'])
 
@@ -47,17 +48,40 @@ class LiteratureMaterial(Input):
 Material = Annotated[ExperimentMaterial | CodeMaterial | LiteratureMaterial, Field(discriminator='kind')]
 
 
+class DesktopExtract(Input):
+    ref_id: str = Field(pattern=r'^[A-Za-z0-9_-]{1,96}$')
+    title: str = Field(min_length=1, max_length=220)
+    kind: Literal['code', 'experiment', 'literature', 'history_summary']
+    form: Literal['summary', 'excerpt']
+    text: str = Field(min_length=1, max_length=10000)
+    location: str = Field(default='', max_length=150)
+    role: Literal['baseline', 'comparison', ''] = ''
+
+
+class DesktopTurn(Input):
+    model_profile_id: str = Field(default='default', min_length=1, max_length=100)
+    skill_ids: list[str] = Field(default_factory=list, max_length=5)
+    request_id: str = Field(min_length=1, max_length=128)
+    expected_version: int = Field(ge=1, strict=True)
+    message: str = Field(min_length=1, max_length=8000)
+    objective: Literal['analysis', 'paper', 'experiment_plan']
+    mode: Literal['quick', 'deep']
+    local_extracts: list[DesktopExtract] = Field(default_factory=list, max_length=50)
+    cloud_refs: list[ExperimentMaterial | LiteratureMaterial] = Field(default_factory=list, max_length=50)
+
+
 class CreateSession(Input):
+    creation_key: str | None = Field(default=None, min_length=1, max_length=128)
     title: str = Field(default='', max_length=200)
     goal: str = Field(default='', max_length=8000)
-    materials: list[Material] = Field(default_factory=list, max_length=100)
+    materials: list[Material] = Field(default_factory=list, max_length=50)
     model_profile_id: str = 'default'
     mode: Literal['quick', 'deep'] = 'deep'
 
 
 class MaterialUpdate(Input):
     expected_version: int = Field(ge=1, strict=True)
-    materials: list[Material] = Field(default_factory=list, max_length=100)
+    materials: list[Material] = Field(default_factory=list, max_length=50)
 
 
 class SettingsUpdate(Input):
@@ -107,6 +131,34 @@ async def call(function, *args, **kwargs):
         if isinstance(error, ValueError):
             raise ResearchError('invalid_research_request', '研究问题或材料范围无效。', 422) from None
         raise
+
+
+@router.get('/capabilities')
+async def capabilities(s=Depends(service)):
+    return {'private_sessions': True, 'desktop_runs': 1, 'desktop_options': 1, 'max_items': 50,
+            'desktop_context': 2, 'desktop_mcp_plan': 1,
+            'profiles': s.model_profiles(), 'retention': '云端会持久保存获准摘录、问题、回答和运行记录。'}
+
+
+@router.post('/desktop-mcp-plan')
+async def desktop_mcp_plan(body: PlanRequest, s=Depends(service)):
+    """An editable suggestion only. No tool execution or server conversation."""
+    return await suggest_call(s._profile(body.model_profile_id), body,
+                              transport=getattr(s.engine, 'transport', None))
+
+
+@router.post('/desktop-preview')
+async def desktop_preview(body: ExperimentMaterial | LiteratureMaterial, s=Depends(service)):
+    from great_agent.research.desktop import preview
+    return await call(preview, s.materials, body.model_dump(mode='json'))
+
+
+@router.post('/sessions/{session_id}/desktop-runs', status_code=202)
+async def desktop_run(session_id: UUID, body: DesktopTurn, s=Depends(service)):
+    data = body.model_dump(mode='json')
+    return await call(s.submit, str(session_id), request_id=data.pop('request_id'),
+                      expected_version=data.pop('expected_version'), message=data.pop('message'),
+                      skill_ids=data.pop('skill_ids'), desktop=data)
 
 
 @router.get('/catalog')

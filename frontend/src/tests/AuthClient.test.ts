@@ -51,6 +51,14 @@ describe('browser authentication lifecycle', () => {
     expect(sessionStorage.getItem('unrelated')).toBe('keep')
   })
 
+  it('returns to a selected library on expiry without retaining an arbitrary destination', async () => {
+    window.history.replaceState({}, '', '/?workspace=knowledge&knowledge_base=base-2&next=https://invalid.test/')
+    nativeFetch.mockResolvedValue(new Response('{}', { status: 401 }))
+    cleanup = installAuthClient({ navigate, reload })
+    await window.fetch('/api/v1/health')
+    await vi.waitFor(() => expect(navigate).toHaveBeenCalledExactlyOnceWith('/login?workspace=knowledge&knowledge_base=base-2'))
+  })
+
   it('preserves only a valid connector continuation in the login fragment', async () => {
     window.history.replaceState({}, '', '/?next=https://untrusted.example/#connector_code=ABCD-EFGH&command=run')
     nativeFetch.mockResolvedValue(new Response('{}', { status: 401 }))

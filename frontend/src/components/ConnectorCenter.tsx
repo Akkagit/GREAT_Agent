@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, Button, Checkbox, Input, Modal, Popconfirm, Select, Tag } from 'antd'
+import { Alert, Button, Checkbox, Dropdown, Input, Modal, Select } from 'antd'
 import { connectorLaunchUrl, connectorLocationParams, connectorsApi, type ConnectorAuthorization, type ConnectorDevice, type ConnectorInstaller, type ConnectorJob, type ConnectorRequest, type ConnectorService, type ServiceProvider } from '../api/connectors'
 import { knowledgeApi, type KnowledgeBase, type KnowledgeParserDefinition } from '../api/knowledge'
 import { toolsApi, toolError, type ToolConnection } from '../api/tools'
@@ -8,14 +8,22 @@ import { ZoteroConnectionSetup } from './ZoteroConnectionSetup'
 import { ToolServices } from './ToolServices'
 import { BridgeManager } from './BridgeManager'
 import { MCPServices } from './MCPServices'
+import { SkillIcon } from './SkillIcon'
 import './ConnectorCenter.css'
 
-type Tab = 'services' | 'devices' | 'advanced'
 type BrowseSource = { id: string; name: string; sourceId?: string }
 const terminalJobs = new Set(['succeeded', 'failed', 'cancelled', 'expired'])
 const jobState = (job: ConnectorJob) => job.state || job.status || 'queued'
 const dateText = (value?: number | string | null) => value ? new Date(typeof value === 'number' ? value * 1000 : value).toLocaleString('zh-CN') : '尚未检测'
 const codeText = (value: string) => value.replace(/[\s-]/g, '').toUpperCase()
+
+function shortDate(value: number | string | null | undefined, now: number) {
+  if (!value) return '尚未检测'
+  const time = new Date(typeof value === 'number' ? value * 1000 : value)
+  return time.toDateString() === new Date(now).toDateString()
+    ? time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    : time.toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })
+}
 
 function rememberQuery(key: string, value: string) {
   const url = new URL(window.location.href)
@@ -53,7 +61,10 @@ function serviceHealth(service: ConnectorService, device?: ConnectorDevice, now 
 
 export function ConnectorCenter() {
   const [initialParams] = useState(() => connectorLocationParams())
-  const [tab, setTab] = useState<Tab>('services')
+  const [expanded, setExpanded] = useState(false)
+  const [revoking, setRevoking] = useState<ConnectorDevice | null>(null)
+  const otherPanel = useRef<HTMLElement>(null)
+  const bindingPanel = useRef<HTMLElement>(null)
   const [devices, setDevices] = useState<ConnectorDevice[]>([]), [services, setServices] = useState<ConnectorService[]>([])
   const [providers, setProviders] = useState<ServiceProvider[]>([]), [legacy, setLegacy] = useState<ToolConnection[]>([])
   const [installer, setInstaller] = useState<ConnectorInstaller | null>(null), [localAllowed, setLocalAllowed] = useState(false)
@@ -172,6 +183,13 @@ export function ConnectorCenter() {
     return () => clearInterval(timer)
   }, [authorizationId, launchId])
 
+  useEffect(() => {
+    if (expanded) otherPanel.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [expanded, advanced])
+  useEffect(() => {
+    if (binding) bindingPanel.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [binding, authorizationId])
+
   function wake() {
     void run(async signal => {
       const request = launch && launch.expires_at * 1000 > Date.now() && !['expired', 'rejected'].includes(launch.status) ? launch : await connectorsApi.launch(signal)
@@ -227,33 +245,183 @@ export function ConnectorCenter() {
   const oldConnections = legacy.filter(c => !serviceConnections.has(c.id) && (c.backend !== 'local' || localAllowed))
   const authorizationExpired = authorization && (authorization.status === 'expired' || (['pending', 'approved'].includes(authorization.status) && authorization.expires_at * 1000 <= now))
   return <section className="connector-center" aria-label="连接中心">
-    <header className="connector-header"><div><span className="connector-eyebrow">GREAT / CONNECTIONS</span><h2>连接中心</h2><p>连接你的电脑和资料来源，让文献进入研究工作流。</p></div><Button disabled={loading || busy} onClick={() => { if (life.current) void refresh(life.current.signal) }}>{loading ? '正在检测…' : '刷新状态'}</Button></header>
-    <nav className="connector-tabs" aria-label="连接中心视图">{([['services', '资料与服务'], ['devices', '我的设备'], ['advanced', '其他连接方式']] as const).map(([key, label]) => <button type="button" key={key} aria-pressed={tab === key} onClick={() => setTab(key)}>{label}{key === 'devices' && loaded && <span>{availableDevices.length}</span>}</button>)}</nav>
-    {error && <Alert role="alert" type="error" title={error} />}{refreshError && <Alert role="status" type="warning" title={refreshError} />}{notice && <Alert role="status" type="info" title={notice} />}
+    <Button className="connector-refresh" type="text" aria-label="刷新状态" disabled={loading || busy}
+      icon={<SkillIcon name="refresh" />} onClick={() => { if (life.current) void refresh(life.current.signal) }}>
+      <span>{loading ? '正在检测…' : '刷新状态'}</span>
+    </Button>
+    {error && <Alert role="alert" type="error" title={error} />}
+    {refreshError && <Alert role="status" type="warning" title={refreshError} />}
+    {notice && <Alert role="status" type="info" title={notice} />}
     {!loaded && <p role="status">正在检查已有设备与服务…</p>}
 
-    {tab !== 'advanced' && <section className="connector-assistant" aria-label="GREAT 连接助手"><div><h3>一台助手，连接多个来源</h3><p>已有绑定会保留。离线时打开助手即可恢复；新设备只需授权一次。</p></div><div className="connector-actions"><Button onClick={wake} disabled={busy}>打开 GREAT 连接助手</Button><Button onClick={() => { setBinding(value => !value); setConfirmed(false) }}>手动绑定电脑</Button></div>
-      {installer?.available ? <><a href={connectorsApi.installerUrl} download="GREAT-Connector-Setup.exe" aria-describedby="connector-installer-notice">下载 Windows 助手（首次安装）{installer.version ? ` · ${installer.version}` : ''}</a><p id="connector-installer-notice" className="connector-muted">{installerNotice(installer)}</p></> : loaded && <p className="connector-muted">{installer ? 'Windows 安装程序暂未发布。已有助手可继续使用，也可连接云端或远程服务。' : '暂时无法确认安装程序状态，请刷新后重试。'}</p>}
-      <details><summary>旧版连接包提示“已过期”</summary><p>窗口标题为“GREAT Zotero 连接助手”时，你打开的是旧版连接包。首次授权码只有五分钟有效期，下载或打开过晚就会失效。</p><ol><li>使用上方 Windows 助手安装程序。安装包本身没有五分钟期限，下载完成后可正常安装。</li><li>安装后从开始菜单打开“GREAT Connector”，再回到本页点击“打开 GREAT 连接助手”并核对设备授权。</li><li>如果新版助手的配对码过期，在助手中获取新码即可，无需重新下载或安装。</li></ol><p>旧版已经成功绑定的授权仍可使用；已导入网站的文献会保留。</p></details>
-    </section>}
+    <section className="connector-assistant" aria-label="GREAT 连接助手">
+      <div><h3>GREAT 连接助手</h3><p>浏览和导入已授权的本地 Zotero 文献。</p></div>
+      <div className="connector-actions">
+        {installer?.available && <a href={connectorsApi.installerUrl} download="GREAT-Connector-Setup.exe"
+          aria-describedby="connector-installer-notice" title={installer.version ? `Windows 助手 ${installer.version}` : '首次安装'}>
+          <SkillIcon name="download" />下载 Windows 版
+        </a>}
+        <Button type="primary" aria-label="打开 GREAT 连接助手" disabled={busy} onClick={wake}>
+          打开连接助手<SkillIcon name="open" />
+        </Button>
+      </div>
+      {installer?.available
+        ? <p id="connector-installer-notice" className="connector-muted">{installerNotice(installer)}</p>
+        : loaded && <p className="connector-muted">{installer ? 'Windows 安装程序暂未发布。已有助手可继续使用，也可连接云端或远程服务。' : '暂时无法确认安装程序状态，请刷新后重试。'}</p>}
+    </section>
 
-    {binding && <section className="connector-binding" aria-label="绑定电脑"><div className="connector-section-heading"><h3>绑定电脑</h3><Button size="small" onClick={() => setBinding(false)}>收起</Button></div>
+    {binding && <section ref={bindingPanel} className="connector-binding" aria-label="绑定电脑"><div className="connector-section-heading"><h3>绑定电脑</h3><Button size="small" onClick={() => setBinding(false)}>收起</Button></div>
       {launch && <div role="status" className="connector-launch-status"><p>{launch.device_id ? '助手已响应。绑定设备不一定是当前浏览器所在电脑，请核对设备名称。' : launch.expires_at * 1000 <= now ? '唤起请求已过期，可再次打开助手。' : '等待助手响应… 浏览器可能需要你确认打开应用。'}</p><p>没有弹出窗口时，可从开始菜单手动打开 GREAT 连接助手，再输入它显示的短码。无需重新安装。</p></div>}
       <form className="connector-code-form" onSubmit={event => { event.preventDefault(); lookup() }}><label htmlFor="connector-short-code">助手显示的配对码</label><div><Input id="connector-short-code" aria-label="助手配对码" autoComplete="off" spellCheck={false} placeholder="XXXX-XXXX" maxLength={12} value={shortCode} disabled={busy} onChange={event => { setShortCode(event.target.value.toUpperCase()); setConfirmed(false) }} /><Button htmlType="submit" disabled={busy || !/^[A-Z0-9]{8}$/.test(codeText(shortCode))}>核对设备</Button></div><p>短码由助手生成。过期后在助手中获取新码即可。</p></form>
       {authorization && <div className="connector-authorization" aria-label="设备授权确认"><dl><div><dt>绑定账号</dt><dd>{accountName || '当前登录账号'}</dd></div><div><dt>设备名称</dt><dd>{authorization.name}</dd></div>{authorization.user_code && <div><dt>配对码</dt><dd><code>{authorization.user_code}</code></dd></div>}<div><dt>授权有效期</dt><dd>{dateText(authorization.expires_at)}</dd></div></dl>
         {authorizationExpired ? <p role="status">配对码已过期。请在助手中获取新码，安装程序可以继续使用。</p> : authorization.status === 'pending' ? <><p>确认后将这台设备绑定到当前登录账号。资料目录和服务读取范围将在助手中另行确认。</p><Checkbox checked={confirmed} disabled={busy} onChange={event => setConfirmed(event.target.checked)}>这是我发起的连接，设备信息正确</Checkbox><div className="connector-actions"><Button type="primary" disabled={busy || !confirmed} onClick={() => decide('approve')}>确认绑定</Button><Button disabled={busy} onClick={() => decide('reject')}>拒绝请求</Button></div></> : <p role="status">{authorization.status === 'approved' ? '网页已批准，等待助手完成绑定。' : authorization.status === 'activated' ? '设备绑定已完成。现在可以为该设备添加 Zotero 服务。' : '已拒绝此次绑定。'}</p>}
       </div>}
+      <details>
+        <summary>旧版连接包提示“已过期”</summary>
+        <p>若窗口标题为“GREAT Zotero 连接助手”，旧版的首次授权码只有五分钟有效期。使用上方的 Windows 安装程序，在开始菜单打开 GREAT Connector，再核对设备授权。</p>
+        <p>新版配对码过期后，在助手中获取新码即可，无需重装。已绑定的设备和已导入的文献会保留。</p>
+      </details>
     </section>}
 
-    {tab === 'services' && <section className="connector-services" aria-label="资料与服务"><div className="connector-section-heading"><h3>资料与服务</h3><Button type="primary" disabled={!loaded || busy || !providers.some(p => p.provider_id === 'great-zotero')} onClick={() => { setAdd(true); setSelectedDevice(availableDevices.length === 1 ? availableDevices[0].device_id : '') }}>添加 Zotero</Button></div>
-      {loaded && !services.length && !oldConnections.length && <div className="connector-empty"><span aria-hidden="true">↗</span><h3>先连接设备，再添加资料来源</h3><p>已有助手可以直接打开。首次使用时安装一次，之后不再通过下载包恢复连接。</p></div>}
-      {services.map(service => { const device = devices.find(d => d.device_id === service.device_id); const health = serviceHealth(service, device, now); return <article className="connector-service" key={service.id}><div className="connector-service-mark" aria-hidden="true">Z</div><div className="connector-service-main"><div className="connector-service-title"><h4>{service.name}</h4><Tag color={health.ready ? 'green' : undefined}>{health.label}</Tag></div><p>{device?.name ?? '设备名称待确认'} · {service.scope.library_type === 'groups' ? '群组库' : '个人库'}</p><p className="connector-muted">{health.detail}</p><div className="connector-actions"><Button type="primary" size="small" disabled={!health.ready || !service.legacy_connection_id} onClick={() => setBrowse({ id: service.legacy_connection_id, name: `${service.name} · ${device?.name ?? '已绑定设备'}`, sourceId: service.source_id })}>浏览资料</Button><Button size="small" disabled={busy || !!jobs[service.id] || !device?.online || device.status !== 'active' || !service.enabled || service.status === 'pending_local'} onClick={() => testService(service.id)}>{jobs[service.id] ? '正在检测…' : '检测服务'}</Button><Button size="small" disabled={busy || device?.status === 'revoked'} onClick={() => void run(async signal => { await connectorsApi.serviceState(service.id, !service.enabled, signal); await refresh(signal) })}>{service.enabled ? '停用服务' : '启用服务'}</Button></div></div></article> })}
-      {oldConnections.map(connection => <article className="connector-service" key={connection.id}><div className="connector-service-mark is-legacy" aria-hidden="true">Z</div><div className="connector-service-main"><div className="connector-service-title"><h4>{connection.name}</h4><Tag>{!connection.enabled ? '已停用' : connection.status === 'connected' ? '最近检测通过' : '需要检测'}</Tag></div><p>{connection.backend === 'web' ? 'Zotero 云端' : connection.backend === 'local' ? '运行网站后台的主机（管理员配置）' : '已配对电脑（旧版助手）'}</p><p className="connector-muted">最近检测：{dateText(connection.checked_at)}</p><div className="connector-actions"><Button size="small" disabled={!connection.enabled} onClick={() => setBrowse({ id: connection.id, name: connection.name })}>浏览资料</Button><Button size="small" onClick={() => { setTab('advanced'); setAdvanced('connections') }}>管理连接</Button></div></div></article>)}
-    </section>}
+    <section aria-label="资料与服务">
+      <div className="connector-section-heading">
+        <h3>资料与服务</h3>
+        <Button type="link" icon={<SkillIcon name="add" />}
+          disabled={!loaded || busy || !providers.some(p => p.provider_id === 'great-zotero')}
+          onClick={() => { setAdd(true); setSelectedDevice(availableDevices.length === 1 ? availableDevices[0].device_id : '') }}>
+          添加 Zotero
+        </Button>
+      </div>
+      {loaded && !services.length && !oldConnections.length &&
+        <p className="connector-empty">{availableDevices.length ? '已绑定电脑，可以添加 Zotero 服务。' : '先绑定电脑，再添加 Zotero。也可以在下方连接云端资料库。'}</p>}
+      <div className="connector-list">
+        {services.map(service => {
+          const device = devices.find(d => d.device_id === service.device_id)
+          const health = serviceHealth(service, device, now)
+          const library = service.scope.library_type === 'groups' ? '群组库' : '个人库'
+          const checking = !!jobs[service.id]
+          return <article className="connector-row" key={service.id}>
+            <span className="connection-mark zotero" aria-hidden="true">Z</span>
+            <div className="connection-info">
+              <div className="connection-name">
+                <h4>{service.name} {library}</h4>
+                <span className={health.ready ? 'connection-state ready' : 'connection-state'}>{health.label}</span>
+              </div>
+              <p>{device?.name ?? '设备名称待确认'}
+                {health.ready && <span title={health.detail}>最近检测 {shortDate(service.checked_at, now)}</span>}
+              </p>
+              {!health.ready && <p className="connection-recovery">{health.detail}</p>}
+              {checking && <p role="status">正在检测…</p>}
+            </div>
+            <div className="connection-controls">
+              <Button disabled={!health.ready || !service.legacy_connection_id} onClick={() => setBrowse({
+                id: service.legacy_connection_id, name: `${service.name} · ${device?.name ?? '已绑定设备'}`, sourceId: service.source_id,
+              })}>浏览资料</Button>
+              <Dropdown trigger={['click']} menu={{ items: [
+                { key: 'test', label: checking ? '正在检测…' : '检测服务',
+                  disabled: busy || checking || !device?.online || device.status !== 'active' || !service.enabled || service.status === 'pending_local',
+                  onClick: () => testService(service.id) },
+                { key: 'state', label: service.enabled ? '停用服务' : '启用服务', disabled: busy || device?.status === 'revoked',
+                  onClick: () => void run(async signal => {
+                    await connectorsApi.serviceState(service.id, !service.enabled, signal)
+                    await refresh(signal)
+                  }) },
+              ] }}>
+                <Button type="text" aria-label={`管理服务 ${service.name} ${device?.name ?? ''}`} icon={<SkillIcon name="more" />} />
+              </Dropdown>
+            </div>
+          </article>
+        })}
+        {oldConnections.map(connection => <article className="connector-row" key={connection.id}>
+          <span className="connection-mark" aria-hidden="true">Z</span>
+          <div className="connection-info">
+            <div className="connection-name"><h4>{connection.name}</h4>
+              <span className="connection-state">{!connection.enabled ? '已停用' : connection.status === 'connected' ? '最近检测通过' : '需要检测'}</span>
+            </div>
+            <p>{connection.backend === 'web' ? 'Zotero 云端' : connection.backend === 'local' ? '后台主机（管理员配置）' : '已配对电脑（旧版助手）'}
+              <span>最近检测 {dateText(connection.checked_at)}</span>
+            </p>
+          </div>
+          <div className="connection-controls">
+            <Button disabled={!connection.enabled} onClick={() => setBrowse({ id: connection.id, name: connection.name })}>浏览资料</Button>
+            <Button type="text" onClick={() => { setExpanded(true); setAdvanced('connections') }}>管理连接</Button>
+          </div>
+        </article>)}
+      </div>
+    </section>
 
-    {tab === 'devices' && <section aria-label="我的设备"><div className="connector-section-heading"><h3>我的设备</h3><span className="connector-muted">以设备名称识别电脑</span></div>{loaded && !devices.length && <p className="connector-empty">还没有绑定电脑。打开助手或输入助手中的短码。</p>}{devices.map(device => <article className="connector-device" key={device.device_id}><div><h4>{device.name} <Tag color={device.status === 'active' && (device.online && !!device.last_seen && now - device.last_seen * 1000 < 45000) ? 'green' : undefined}>{device.status === 'revoked' ? '授权已撤销' : device.status === 'paused' ? '已暂停' : (device.online && !!device.last_seen && now - device.last_seen * 1000 < 45000) ? '设备在线' : '设备离线'}</Tag></h4><p>{device.platform} · 助手 {device.version || '版本待确认'} · 最近在线：{dateText(device.last_seen)}</p></div><div className="connector-actions">{device.status !== 'revoked' && <><Button size="small" disabled={busy} onClick={() => void run(async signal => { await connectorsApi.deviceState(device.device_id, device.status === 'paused' ? 'active' : 'paused', signal); await refresh(signal) })}>{device.status === 'paused' ? '恢复设备' : '暂停设备'}</Button><Popconfirm title={`撤销“${device.name}”的授权？`} description="已导入文献会保留。以后读取该电脑需要重新授权。" okText="撤销授权" cancelText="取消" onConfirm={() => run(async signal => { await connectorsApi.revoke(device.device_id, signal); await refresh(signal) })}><Button size="small" danger disabled={busy}>撤销授权</Button></Popconfirm></>}</div></article>)}</section>}
+    <section aria-label="我的设备">
+      <div className="connector-section-heading">
+        <h3>我的设备{loaded && <span className="connector-count">{availableDevices.length}</span>}</h3>
+        <Button type="link" icon={<SkillIcon name="add" />} aria-expanded={binding} aria-label="手动绑定电脑"
+          onClick={() => { setBinding(value => !value); setConfirmed(false) }}>绑定电脑</Button>
+      </div>
+      {loaded && !devices.length && <p className="connector-empty">还没有绑定电脑。打开连接助手，或输入助手显示的配对码。</p>}
+      <div className="connector-list">
+        {devices.map(device => {
+          const revoked = device.status === 'revoked'
+          const paused = device.status === 'paused'
+          const online = device.status === 'active' && device.online && !!device.last_seen && now - device.last_seen * 1000 < 45000
+          return <article className="connector-row" key={device.device_id}>
+            <span className={online ? 'connection-mark online' : 'connection-mark'}><SkillIcon name="device" /></span>
+            <div className="connection-info">
+              <div className="connection-name">
+                <h4>{device.name}</h4>
+                <span className={online ? 'connection-state ready' : 'connection-state'}>
+                  {revoked ? '授权已撤销' : paused ? '已暂停' : online ? '在线' : '离线'}
+                </span>
+              </div>
+              <p>{device.platform}<span title={`连接助手 ${device.version || '版本待确认'} · 最近在线 ${dateText(device.last_seen)}`}>
+                {online ? `连接助手 ${device.version || '版本待确认'}` : device.last_seen ? `最近在线 ${shortDate(device.last_seen, now)}` : '尚未检测到设备'}
+              </span></p>
+            </div>
+            {!revoked && <Dropdown trigger={['click']} menu={{ items: [
+              { key: 'pause', label: paused ? '恢复设备' : '暂停设备', disabled: busy,
+                onClick: () => void run(async signal => {
+                  await connectorsApi.deviceState(device.device_id, paused ? 'active' : 'paused', signal)
+                  await refresh(signal)
+                }) },
+              { key: 'revoke', label: '撤销授权', danger: true, disabled: busy, onClick: () => setRevoking(device) },
+            ] }}>
+              <Button type="text" aria-label={`管理设备 ${device.name}`} className="device-actions">管理<SkillIcon name="down" /></Button>
+            </Dropdown>}
+          </article>
+        })}
+      </div>
+    </section>
 
-    {tab === 'advanced' && <section className="connector-advanced" aria-label="其他连接方式"><p>云端和远程服务不需要本机助手。后台主机来源仅供获准管理员配置。</p><div className="connector-actions"><Button onClick={() => setAdvanced('cloud')}>Zotero 云端</Button>{localAllowed && <Button onClick={() => setAdvanced('host')}>后台主机来源</Button>}<Button onClick={() => setAdvanced('mcp')}>远程 MCP 服务</Button><Button onClick={() => setAdvanced('connections')}>管理现有连接</Button><Button onClick={() => setAdvanced('legacy')}>旧版设备管理</Button></div>{advanced === 'cloud' || advanced === 'host' ? <ZoteroConnectionSetup key={advanced} backend={advanced === 'cloud' ? 'web' : 'local'} onCancel={() => setAdvanced(null)} onComplete={() => { setAdvanced(null); if (life.current) void refresh(life.current.signal) }} /> : advanced === 'connections' ? <ToolServices advancedOnly /> : advanced === 'legacy' ? <BridgeManager existingOnly /> : advanced === 'mcp' ? <MCPServices manage /> : null}</section>}
+    <section className="connector-other" ref={otherPanel} aria-label="其他连接方式">
+      <button type="button" aria-label="其他连接方式" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
+        其他连接方式<small>Zotero 云端、远程 MCP 服务等</small><SkillIcon name="down" />
+      </button>
+      {expanded && <div className="connector-advanced">
+        <p>云端和远程服务不需要本机助手。后台主机来源仅供获准管理员配置。</p>
+        <div className="connector-actions">
+          <Button onClick={() => setAdvanced('cloud')}>Zotero 云端</Button>
+          {localAllowed && <Button onClick={() => setAdvanced('host')}>后台主机来源</Button>}
+          <Button onClick={() => setAdvanced('mcp')}>远程 MCP 服务</Button>
+          <Button onClick={() => setAdvanced('connections')}>管理现有连接</Button>
+          <Button onClick={() => setAdvanced('legacy')}>旧版设备管理</Button>
+        </div>
+        {advanced === 'cloud' || advanced === 'host'
+          ? <ZoteroConnectionSetup key={advanced} backend={advanced === 'cloud' ? 'web' : 'local'}
+              onCancel={() => setAdvanced(null)} onComplete={() => { setAdvanced(null); if (life.current) void refresh(life.current.signal) }} />
+          : advanced === 'connections' ? <ToolServices advancedOnly />
+          : advanced === 'legacy' ? <BridgeManager existingOnly />
+          : advanced === 'mcp' ? <MCPServices manage /> : null}
+      </div>}
+    </section>
+
+    <Modal open={!!revoking} title={`撤销“${revoking?.name}”的授权？`} okText="撤销授权" cancelText="取消"
+      okButtonProps={{ danger: true }} confirmLoading={busy} onCancel={() => { if (!busy) setRevoking(null) }}
+      onOk={() => {
+        if (!revoking) return
+        const id = revoking.device_id
+        setRevoking(null)
+        void run(async signal => { await connectorsApi.revoke(id, signal); await refresh(signal) })
+      }}>
+      已导入文献会保留。以后读取该电脑需要重新授权。
+    </Modal>
 
     <Modal open={add} title="添加 Zotero 服务" footer={null} onCancel={() => { if (!busy) setAdd(false) }} destroyOnHidden><form className="connector-add-form" onSubmit={event => { event.preventDefault(); addZotero() }}><p>Zotero 服务已包含在 GREAT 助手中。添加后，请到所选电脑确认允许读取的目录。</p><label>选择设备<Select aria-label="Zotero 服务设备" virtual={false} value={selectedDevice || undefined} disabled={busy} placeholder="请选择已绑定电脑" onChange={setSelectedDevice} options={availableDevices.map(d => ({ value: d.device_id, label: `${d.name}${d.status === 'paused' ? '（已暂停）' : d.online ? '' : '（离线）'}`, disabled: d.status !== 'active' }))} /></label>{!availableDevices.length && <p>请先绑定电脑。无需在本步骤下载程序。</p>}<details><summary>库与分类范围（可选）</summary><label>文献库类型<Select aria-label="服务文献库类型" virtual={false} value={libraryType} onChange={value => { setLibraryType(value); setLibraryId(value === 'users' ? '0' : '') }} options={[{ value: 'users', label: '个人库' }, { value: 'groups', label: '群组库' }]} /></label><label>文献库 ID<Input aria-label="服务文献库 ID" value={libraryId} maxLength={20} onChange={event => setLibraryId(event.target.value)} /></label><label>限定分类<Input aria-label="服务限定分类" value={collection} maxLength={8} placeholder="留空读取整个库" onChange={event => setCollection(event.target.value.toUpperCase())} /></label></details><div className="connector-actions"><Button type="primary" htmlType="submit" disabled={busy || !selectedDevice || !/^\d{1,20}$/.test(libraryId) || !/^(?:[A-Z0-9]{8})?$/.test(collection)}>添加并等待本机确认</Button><Button disabled={busy} onClick={() => setAdd(false)}>取消</Button></div></form></Modal>
     <Modal open={!!browse} title={browse?.name ?? '浏览资料'} footer={null} onCancel={() => setBrowse(null)} width="min(1100px, 96vw)" destroyOnHidden>{browse && <ConnectorLibrary key={browse.id} source={browse} />}</Modal>

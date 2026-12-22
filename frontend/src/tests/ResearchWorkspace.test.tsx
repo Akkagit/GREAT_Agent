@@ -80,6 +80,30 @@ it('renames a research conversation and one saved report while showing the origi
   expect(reports[0]).toMatchObject({ title: '原报告', custom_title: '固定解报告', version: 1 })
 })
 
+it('offers research questions without losing a draft or submitting it', async () => {
+  window.history.replaceState({}, '', '/?workspace=research')
+  const user = userEvent.setup()
+  render(<App />)
+  const input = await screen.findByRole('textbox', { name: '科研问题' })
+  await user.type(input, '保留研究思路')
+  await user.click(screen.getByRole('button', { name: /两篇文献如何定义 PPP 收敛时间/ }))
+  expect(input).toHaveValue('保留研究思路\n两篇文献如何定义 PPP 收敛时间？')
+  expect(posts).toHaveLength(0)
+})
+
+it('filters the visible research history and labels old results as materials', async () => {
+  const user = userEvent.setup()
+  render(<App />)
+  const search = await screen.findByRole('textbox', { name: '搜索科研对话' })
+  expect(await screen.findByText('引用历史实验结果')).toBeVisible()
+  expect(screen.queryByText('添加实验')).not.toBeInTheDocument()
+  await user.type(search, '未命中的课题')
+  expect(screen.getByText('未找到匹配的对话')).toBeVisible()
+  await user.clear(search)
+  expect(within(screen.getByRole('navigation', { name: '科研对话历史' })).getByText('收敛课题')).toBeVisible()
+  expect(window.location.search).toContain('research_session=s1')
+})
+
 it('recovers a failed first send in the created conversation without creating it twice', async () => {
   window.history.replaceState({}, '', '/?workspace=research'); transportFails = true
   const user = userEvent.setup(); render(<App />)
@@ -262,7 +286,7 @@ it('targets a precise prior answer and selects evidence using its originating ru
 
 it('restores an active run after leaving and reloading without implicit cancellation', async () => {
   session.active_run_id = 'r1'; run.status = 'running'; run.stage = 'reading_materials'
-  const user = userEvent.setup(), page = render(<App />)
+  const user = userEvent.setup(), page = render(<App localWorkbench />)
   expect(await screen.findByRole('button', { name: '停止分析' })).toBeInTheDocument()
   await user.type(screen.getByRole('textbox', { name: '科研问题' }), '保留的下一轮草稿')
   await user.click(screen.getByRole('tab', { name: '实验工作台' }))
@@ -623,7 +647,7 @@ it('renames a literature material without changing its selected version', async 
 })
 
 it('stores the research and experiment sidebar heights independently', async () => {
-  render(<App />)
+  render(<App localWorkbench />)
   const research = await screen.findByRole('separator', { name: '调整科研对话历史与材料范围高度' })
   fireEvent.keyDown(research, { key: 'End' })
   expect(research).toHaveAttribute('aria-valuenow', '85')

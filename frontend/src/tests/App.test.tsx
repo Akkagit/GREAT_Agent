@@ -1,8 +1,9 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App from '../App'
+import release from '../../desktop-release.json'
 import entryHtml from '../../index.html?raw'
 import type { ReactNode } from 'react'
 import type { ExecutionPreview } from '../api/types'
@@ -13,9 +14,14 @@ const apiMock = vi.hoisted(() => ({
   conversationModels: vi.fn(), listConversations: vi.fn(), ensureConversation: vi.fn(), sendConversationMessage: vi.fn(),
   createExperiment: vi.fn(),
   listExperiments: vi.fn(),
+  getExperimentMonitor: vi.fn(),
+  getTaskResults: vi.fn(),
+  getTaskXml: vi.fn(),
 }))
 
-vi.mock('../api/skills', async original => ({ ...await original<typeof import('../api/skills')>(), skillsApi: { selection: async () => ({ skill_ids: [] }) } }))
+vi.mock('../api/skills', async original => ({ ...await original<typeof import('../api/skills')>(), skillsApi: {
+  selection: async () => ({ skill_ids: [] }), list: async () => ({ items: [], can_manage: false }),
+} }))
 vi.mock('../api/client', async (importOriginal) => {
   const original = await importOriginal<typeof import('../api/client')>()
   return { ...original, api: { ...original.api, ...apiMock } }
@@ -57,7 +63,7 @@ describe('App entry', () => {
   })
 
   it('provides account settings and a POST logout form in the shared header', () => {
-    render(<App />)
+    render(<App localWorkbench />)
     expect(screen.getByRole('link', { name: '账号设置' })).toHaveAttribute('href', '/account')
     const logout = screen.getByRole('button', { name: '退出登录' })
     expect(logout).toHaveAttribute('type', 'submit')
@@ -71,7 +77,7 @@ describe('App entry', () => {
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     ))
     try {
-      render(<App />)
+      render(<App localWorkbench />)
       expect(await screen.findByRole('link', { name: '账号管理' })).toHaveAttribute('href', '/admin/accounts')
     } finally {
       identityFetch.mockRestore()
@@ -81,7 +87,7 @@ describe('App entry', () => {
   it('supports durable global GNSS consultation without creating an experiment',async()=>{
     apiMock.sendConversationMessage.mockResolvedValue({conversation_id:'global-conversation',run_id:'run',request_id:'request',status:'completed',timings:{},user_message:{id:'u',role:'user',status:'completed',blocks:[{type:'text',text:'解释 PPP'}]},assistant_message:{id:'a',role:'assistant',status:'completed',blocks:[{type:'text',text:'PPP 使用精密轨道和钟差。'}]}})
     const user=userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
     await user.type(await screen.findByRole('textbox',{name:/message/i}),'解释 PPP')
     await user.click(screen.getByRole('button',{name:'发送'}))
     expect(await screen.findByText('PPP 使用精密轨道和钟差。')).toBeInTheDocument()
@@ -89,7 +95,52 @@ describe('App entry', () => {
     expect(apiMock.createExperiment).not.toHaveBeenCalled()
   })
 
-  it('opens the durable research workspace as a third independent route', async () => {
+  it('shows two web tabs without polling experiments and keeps drafts when opening downloads', async () => {
+    const user = userEvent.setup()
+    window.history.replaceState({}, '', '/?workspace=knowledge')
+    render(<App />)
+    expect(within(screen.getByRole('tablist', { name: '工作空间' })).getAllByRole('tab').map(el => el.textContent))
+      .toEqual(['科研分析', '文献知识库'])
+    expect(screen.getByRole('link', { name: 'GREAT Assistant 官网' })).toHaveAttribute('href', '/')
+    expect(screen.getByRole('button', { name: '工具与技能' })).toBeVisible()
+    const draft = screen.getByLabelText('知识页草稿')
+    await user.type(draft, '未发送的草稿')
+    await user.click(screen.getByRole('button', { name: '下载桌面版' }))
+    const modal = await screen.findByRole('dialog')
+    const dialog = within(modal)
+    expect(dialog.getByRole('link', { name: '下载 Windows 版' })).toHaveAttribute('href', '/downloads/GREAT-Assistant-Setup-' + release.version + '-x64.exe')
+    expect(dialog.getByRole('link', { name: 'GitHub 版本说明' })).toHaveAttribute('href', 'https://github.com/Akkagit/GREAT-Assistant-Releases/releases/tag/v' + release.version)
+    const label = 'v' + release.version + (release.prerelease ? ' 预发布版' : ' 正式版')
+    expect(modal).toHaveTextContent(label)
+    expect(dialog.getByRole('link', { name: 'SHA-256 校验' })).toHaveAttribute('href', '/downloads/SHA256SUMS.txt')
+    await user.keyboard('{Escape}')
+    expect(draft).toHaveValue('未发送的草稿')
+    expect(apiMock.listExperiments).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: '账号菜单' }))
+    await user.click(await screen.findByRole('button', { name: '历史实验归档' }))
+    expect(await screen.findByText('暂无历史实验。')).toBeVisible()
+    await user.click(screen.getByRole('tab', { name: '文献知识库' }))
+    expect(draft).toHaveValue('未发送的草稿')
+    expect(window.location.search).toBe('?workspace=knowledge')
+  })
+
+  it('opens a legacy experiment link as an archive with file access and no solver controls', async () => {
+    const { executionPreview } = await import('./executionFixture')
+    window.history.replaceState({}, '', '/?experiment=historic-350&view=run')
+    apiMock.listExperiments.mockResolvedValue([{ id: 'historic-350', spec: executionPreview.spec, task_count: 1, succeeded_count: 1 }])
+    apiMock.getExperimentMonitor.mockResolvedValue({ tasks: [{ id: 'task', year: 2024, doy: 350, attempts: [{ id: 'run1', number: 1 }] }] })
+    apiMock.getTaskResults.mockResolvedValue([{ filename: 'position.flt', size_bytes: 1024, url: '/api/v1/tasks/result' }])
+    apiMock.getTaskXml.mockRejectedValue(new Error('missing'))
+    render(<App />)
+    expect(screen.getByRole('heading', { name: '历史实验归档' })).toBeVisible()
+    expect(await screen.findByRole('link', { name: 'position.flt' })).toHaveAttribute('download', 'position.flt')
+    expect(screen.queryByRole('tab', { name: '实验工作台' })).not.toBeInTheDocument()
+    expect(screen.queryByText('新建实验')).not.toBeInTheDocument()
+    expect(apiMock.createExperiment).not.toHaveBeenCalled()
+    expect(workspaceMock.callbacks).toHaveLength(0)
+  })
+
+  it('opens the durable research workspace from a direct URL', async () => {
     window.history.replaceState({}, '', '/?workspace=research&research_session=research-1')
     render(<App />)
     expect(screen.getByRole('tab', { name: '科研分析' })).toHaveAttribute('aria-selected', 'true')
@@ -97,29 +148,75 @@ describe('App entry', () => {
     expect(screen.queryByRole('heading', { name: '新建实验' })).not.toBeInTheDocument()
   })
 
-  it.each(['/?workspace=connectors', '/#connector_code=ABCD-EFGH', '/?connector_authorization=22222222-2222-4222-8222-222222222222'])('opens connector links directly as a full workspace: %s', location => {
+  it.each(['/?workspace=connectors', '/#connector_code=ABCD-EFGH', '/?connector_authorization=22222222-2222-4222-8222-222222222222', '/#connector_request=demo'])('opens connector links inside the skill drawer: %s', async location => {
     window.history.replaceState({}, '', location)
     render(<App />)
-    expect(screen.getByRole('tab', { name: '连接中心' })).toHaveAttribute('aria-selected', 'true')
-    expect(screen.getByRole('region', { name: '连接中心页面测试' })).toBeVisible()
-    expect(screen.queryByRole('heading', { name: '新建实验' })).not.toBeInTheDocument()
+    const drawer = within(await screen.findByRole('dialog'))
+    expect(drawer.getByRole('button', { name: '连接中心' })).toHaveAttribute('aria-pressed', 'true')
+    expect(drawer.getByRole('region', { name: '连接中心页面测试' })).toBeVisible()
+    expect(screen.queryByRole('tab', { name: '连接中心' })).not.toBeInTheDocument()
+    expect(apiMock.ensureConversation).not.toHaveBeenCalled()
   })
 
-  it('keeps the experiment route intact while visiting the top-level connection center', async () => {
+  it('ignores a delayed hashchange after the assistant has consumed the pairing code', async () => {
+    window.history.replaceState({}, '', '/?experiment=exp-A')
+    render(<App />)
+    const url = window.location.href + '#connector_code=ABCD-EFGH'
+    window.history.pushState({}, '', url)
+    fireEvent(window, new PopStateEvent('popstate'))
+    const panel = await screen.findByRole('region', { name: '连接中心页面测试' })
+    window.history.replaceState({}, '', '/?experiment=exp-A')
+    fireEvent(window, new HashChangeEvent('hashchange', { newURL: url }))
+    expect(panel).toBeVisible()
+  })
+
+  it('loads the underlying conversation only after closing a cold connection link', async () => {
+    const user = userEvent.setup()
+    window.history.replaceState({}, '', '/?workspace=connectors&request_id=demo&keep=1#notes')
+    render(<App localWorkbench />)
+    await screen.findByRole('region', { name: '连接中心页面测试' })
+    expect(apiMock.ensureConversation).not.toHaveBeenCalled()
+    await user.keyboard('{Escape}')
+    expect(window.location.search + window.location.hash).toBe('?keep=1#notes')
+    expect(apiMock.ensureConversation).toHaveBeenCalledWith(null)
+  })
+
+  it('keeps the experiment and its review URL intact while opening and closing connections', async () => {
     window.history.replaceState({}, '', '/?experiment=exp-A&view=review&preview=preview-A')
-    const user = userEvent.setup(); render(<App />)
-    await user.click(screen.getByRole('tab', { name: '连接中心' }))
+    const user = userEvent.setup(); render(<App localWorkbench />)
+    expect(within(screen.getByRole('tablist', { name: '工作空间' })).getAllByRole('tab').map(el => el.textContent))
+      .toEqual(['实验工作台', '文献知识库', '科研分析'])
+    await user.click(screen.getByRole('button', { name: '技能管理' }))
+    await user.click(await screen.findByRole('button', { name: '连接中心' }))
     expect(screen.getByRole('region', { name: '连接中心页面测试' })).toBeVisible()
     expect(new URLSearchParams(window.location.search).get('experiment')).toBe('exp-A')
-    await user.click(screen.getByRole('tab', { name: '实验工作台' }))
+    await user.keyboard('{Escape}')
     expect(window.location.search).toBe('?experiment=exp-A&view=review&preview=preview-A')
     expect(screen.getByText('实验工作区 exp-A')).toBeVisible()
     expect(screen.queryByRole('region', { name: '连接中心页面测试' })).not.toBeInTheDocument()
   })
 
+  it('restores connector callbacks on history navigation without clearing a knowledge draft', async () => {
+    const user = userEvent.setup()
+    const base = '/?workspace=knowledge&knowledge_base=base-A&knowledge_chat=chat-A'
+    window.history.replaceState({}, '', base)
+    render(<App />)
+    const draft = screen.getByLabelText('知识页草稿')
+    await user.type(draft, '未发送的草稿')
+    window.history.pushState({}, '', base + '#connector_code=ABCD-EFGH&section=refs')
+    fireEvent(window, new HashChangeEvent('hashchange'))
+    expect(await screen.findByRole('region', { name: '连接中心页面测试' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '已安装' }))
+    expect(window.location.search + window.location.hash).toBe(base.slice(1) + '#section=refs')
+    window.history.replaceState({}, '', base)
+    fireEvent(window, new PopStateEvent('popstate'))
+    expect(screen.queryByRole('region', { name: '连接中心页面测试' })).toBeNull()
+    expect(screen.getByLabelText('知识页草稿')).toHaveValue('未发送的草稿')
+  })
+
   it('creates the first experiment instead of opening a fake local id', async () => {
     const user = userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
 
     expect(screen.getByRole('heading', { name: '新建实验' })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '创建实验并进入规划台' }))
@@ -134,7 +231,7 @@ describe('App entry', () => {
       id:'created',role:'assistant',status:'completed',blocks:[{type:'experiment_created',experiment_id:'chat-created',status:'draft',current_revision:1,spec:executionPreview.spec}],
     }]})
     const user=userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
     await user.click(await screen.findByRole('button',{name:'进入实验'}))
     expect(await screen.findByText('实验工作区 chat-created')).toBeInTheDocument()
     expect(window.location.search).toBe('?experiment=chat-created')
@@ -162,7 +259,7 @@ describe('App entry', () => {
     const { executionPreview } = await import('./executionFixture')
     apiMock.listExperiments.mockResolvedValue([{ id: 'historic-350', status: 'ready', current_revision: 1, spec: { ...executionPreview.spec, date_segments: [{ year: 2024, start_doy: 350, end_doy: 350 }] }, task_count: 1, succeeded_count: 1, run_status: 'succeeded' }])
     const user = userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
     await user.click(await screen.findByRole('button', { name: /查看实验.*350/ }))
     expect(await screen.findByText('运行看板 historic-350')).toBeInTheDocument()
     expect(apiMock.createExperiment).not.toHaveBeenCalled()
@@ -176,7 +273,7 @@ describe('App entry', () => {
     window.history.replaceState({},'', '/?experiment=exp-A')
     apiMock.listExperiments.mockResolvedValue(['exp-A','exp-B'].map(id=>({id,status:'draft',current_revision:1,spec:executionPreview.spec,task_count:0,succeeded_count:0,run_status:'not_started'})))
     const user=userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
     const old=workspaceMock.callbacks.find(item=>item.id==='exp-A')!
     await user.click(await screen.findByRole('button',{name:/查看实验.*exp-B$/}))
     await user.click(await screen.findByRole('button',{name:/查看实验.*exp-A$/}))
@@ -191,7 +288,7 @@ describe('App entry', () => {
   it('opens the knowledge workspace as a full page and keeps experiment URL state while switching tabs', async () => {
     window.history.replaceState({}, '', '/?experiment=exp-A&view=review&preview=preview-A')
     const user = userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
     await user.click(screen.getByRole('tab', { name: '文献知识库' }))
     expect(screen.getByRole('region', { name: '知识页面测试' })).toBeVisible()
     expect(screen.getByText('实验工作区 exp-A')).not.toBeVisible()
@@ -217,7 +314,7 @@ describe('App entry', () => {
   it('restores direct knowledge links and preserves the global consultation draft across page tabs', async () => {
     window.history.replaceState({}, '', '/?workspace=knowledge&knowledge_base=base-link&knowledge_chat=chat-link')
     const user = userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
     expect(screen.getByText('知识页 base-link chat-link')).toBeVisible()
     await user.click(screen.getByRole('tab', { name: '实验工作台' }))
     const input = await screen.findByRole('textbox', { name: /message/i })
@@ -232,7 +329,7 @@ describe('App entry', () => {
     const { executionPreview } = await import('./executionFixture')
     window.history.replaceState({}, '', '/?experiment=exp-A&view=review&preview=preview-A')
     const user = userEvent.setup()
-    render(<App />)
+    render(<App localWorkbench />)
     const old = workspaceMock.callbacks.find(item => item.id === 'exp-A')!
     await user.click(screen.getByRole('tab', { name: '文献知识库' }))
     const location = window.location.search

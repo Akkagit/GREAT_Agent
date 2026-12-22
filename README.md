@@ -1,4 +1,8 @@
-# GREAT Agent
+# GREAT Agent 1.5.0
+
+[官网与桌面版下载](https://great-assistant.com/) · [登录或注册](https://great-assistant.com/login) · [Windows x64 发布说明](https://github.com/Akkagit/GREAT-Assistant-Releases/releases/tag/v1.5.0)
+
+网页版和桌面端共用账号。新用户可在登录页选择「注册账号」，按提示完成短信验证。已有用户继续使用账号和密码登录。部署说明见[账号与短信注册](docs/deployment/web-account-auth.md)和[官网下载配置](docs/deployment/desktop-download.md)。
 
 GREAT Agent 是一个仅绑定本机的 Windows Web Agent：把自然语言或表单修改转换成可审阅、可冻结的 PPP-FLT 计划，按日期展开为可恢复任务，并在隔离输出目录中运行 GREAT_PVT。输入 GNSS 数据始终只读；生成的 XML、日志和 `.flt` 只写入配置的 `run_root`。
 
@@ -52,6 +56,31 @@ $env:GREAT_AGENT_MODEL_API_KEY = '<your-key>'
 ```
 
 默认示例使用智谱通用 API：`base_url = 'https://open.bigmodel.cn/api/paas/v4'`、`name = 'glm-4.7'`，环境变量中应填写智谱的标准 API Key。`[model]` 中设置 `response_format = 'json_object'`，项目会将计划 schema 放入提示词并在本地严格校验返回结果；其他支持 JSON Schema 的服务可配置为 `json_schema`。修改配置或密钥后需重启 API 服务。
+
+### 保留智谱并启用 DeepSeek
+
+服务管理员可以为网页和桌面账号统一提供 `deepseek-flash` 和 `deepseek-v4-pro`。[DeepSeek 官方接口说明](https://api-docs.deepseek.com/zh-cn/)列出了当前模型标识。两款模型均使用 `https://api.deepseek.com/chat/completions`。保留原有 `[model]` 和智谱密钥，新对话继续使用默认模型。「快速」关闭 DeepSeek 思考模式，「深入」开启思考模式。
+
+1. 在运行 GREAT 服务的 Windows 账号下，双击 [设置 DeepSeek 共享密钥](scripts/set-deepseek-key.cmd)。入口通过项目现有的 Python 环境打开密码框，无需调整 PowerShell 执行策略。按 Ctrl+V 粘贴后点确定，取消或留空会保留原设置。工具只写当前 Windows 用户环境变量 `GREAT_AGENT_DEEPSEEK_API_KEY`。同一用户运行的其他程序也能读取这个值。若使用独立服务账号，请分别向 API 和科研工作进程注入该变量。不要把共享密钥填入桌面个人模型、TOML 或前端配置。
+2. 在维护窗口重启 API 和科研工作进程。两者应加载相同的共享密钥。工具不会自行重启服务。未设置或值为空时不会添加 DeepSeek 选项。普通的 `DEEPSEEK_API_KEY` 不会启用共享额度。旧的同地址备选模型仍可使用，请避免占用上述两个模型标识。
+3. 在网页「文献问答」的回答模型菜单中选择 DeepSeek，再点「测试连接」。这会向所选服务发送一条简短测试问题，可能产生少量费用。网页全局和实验对话、文献问答、科研分析，以及桌面「GREAT 云端」模型菜单都使用服务端列表。切换模型时请确认相关历史和所选资料可交给该供应商处理。联网搜索仍使用智谱，学术搜索仍使用 OpenAlex。
+4. 获准调用模型的账号共用这把密钥的额度。管理员可按账号和模型查看用量。更换密钥时重新运行设置工具。停用时在项目根目录执行 `.\scripts\set-deepseek-key.cmd --remove`，并在维护时重启相关进程。原对话可重新选择可用模型继续。
+
+运行 `.venv\Scripts\python.exe -m pytest backend/tests/test_deepseek_profiles.py -q` 可使用模拟接口检查凭据隔离、搜索、对话、科研任务和用量，不消耗真实额度。
+
+### 文献库、网页和学术联合检索
+
+普通对话和文献库中的个人对话均可使用独立的「联网搜索」和「学术搜索」开关。选择文献并同时开启两个开关，就能将文献原文、网页摘要和 OpenAlex 论文信息交给一次模型生成。两个开关默认关闭，在新建、切换和重新打开对话时重置。历史消息中的 [S1] 表示知识库证据，[W1] 表示网页摘要，[A1] 表示论文。可点击来源核对，并展开「查看检索词」。
+
+外部查询仅由当前问题前 70 个字符在本地生成，不附带文献、笔记、账户标识或历史。请勿将隐私信息写入搜索问题。常用 GNSS 中英文术语和缩写通过词表扩展，词表未覆盖时保留原词。明确要求已识别机构官网时会限定智谱检索域名。如有一路服务不可用，回答旁会给出提示并使用其余证据。缺少摘要的论文仅供题录引用。云端回答模型接收问题、允许的历史和本轮证据。
+
+可在 API 进程的环境变量 `GREAT_AGENT_SEARCH_API_KEY` 中配置单独的智谱密钥。未配置时，仅对模型地址为 `https://open.bigmodel.cn` 默认 HTTPS 端口的服务复用 `GREAT_AGENT_MODEL_API_KEY`。其他模型供应商的密钥不会转发给智谱。修改后重启 API 生效，前端和桌面安装包无需接触密钥。可在 `GET /api/v1/knowledge/model-profiles` 中检查 `web_search` 能力。
+
+OpenAlex Works 使用独立的可选环境变量 `GREAT_AGENT_OPENALEX_API_KEY`。未设置时，使用匿名基础配额。部署时可在 API 进程启动环境中配置 OpenAlex 密钥以增加额度。详见 [OpenAlex 身份认证](https://help.openalex.org/api/authentication/)。搜索和回答用量分别按服务商计费，参见[智谱定价](https://docs.bigmodel.cn/cn/guide/start/pricing)。
+
+消息接受可选布尔字段 `web_search` 和 `academic_search`。模型能力 `joint_search` 表示支持带知识库的网页检索。每个启用的渠道每轮最多发出一个请求，最多保留 5 条网页结果和 4 篇去重的论文。服务端校验引用编号和来源，使用 `web_citation` 和 `academic_citation` 消息块持久化。重复的请求 ID 和历史回放不会再次计费。授权的桌面端也可调用 `POST /api/v1/knowledge/search` 只检索外部资料，文献和 Ollama 回答保留在本机。此检索接口不自动重试。
+
+`backend/tests/test_knowledge_web_search.py` 和 `backend/tests/test_knowledge_joint_search.py` 使用临时数据库和模拟的搜索、模型接口，不消耗真实额度。
 
 ### 提案等待、取消与耗时
 
@@ -228,6 +257,18 @@ uv run great-agent monitor-reset --config config/local.toml
 ```
 
 详情见[实施与验证记录](docs/validation/2026-11-12-worker-recovery-and-monitor.md)。
+
+## 桌面端登录有效期
+
+网页会话有效期仍为 8 小时。登录时携带单个 `X-GREAT-Client: desktop` 的客户端通过密码验证后取得独立的桌面会话，有效期 24 小时。桌面端只在用户点击界面时调用 `POST /api/v1/auth/touch`。服务端校验来源、会话类型、账号状态、版本和原截止时间，通过后从当前时间重新计算 24 小时。已失效的会话不能续期，网页和维护探针的凭据也不能用于续期。
+
+桌面端启动和定期复核都使用 `GET /api/v1/auth/me`，桌面会话会额外收到剩余毫秒数 `remaining_ms`。此接口和普通业务请求均不延长会话。升级时先重启账号服务，再更新桌面端。有效期保存在原有的会话表中，无需迁移账号数据库。
+
+## 管理看板与桌面端用量
+
+网页版和桌面版共用 `/api/v1/admin/usage`，只有管理员可以查看和导出。启动时为原有 `model_usage_calls` 表补充可空的 `source` 列。旧记录保留，无法判定来源时显示「未知」。桌面客户端在请求中标注 `X-GREAT-Client: desktop`，普通网页请求沿用默认网页来源。用量统计按客户端标记分组，权限取决于认证会话。
+
+共享模型由服务端在实际调用时记录。登录的桌面用户通过 `POST /api/v1/usage/desktop` 补充自己的本机 Ollama 指标。服务端按会话确定用户，以账号 ID 和调用 UUID 去重，不接收问题、回答或文献内容。本机模型的数值由客户端报告。升级时先更新服务端，再更新网页前端和桌面端。
 
 ## 文献知识库与带引用对话
 

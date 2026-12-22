@@ -2,7 +2,7 @@ import { ApiError, browserConfig } from './client'
 import type { KnowledgeLocation } from './knowledge'
 import type { RenamedTitle } from './types'
 
-export interface KnowledgeModelProfile { id: string; name: string; configured: boolean; location: string; provider: string; capabilities?: Record<string, unknown> }
+export interface KnowledgeModelProfile { id: string; name: string; configured: boolean; location: string; provider: string; capabilities?: string[] | Record<string, unknown> }
 export interface KnowledgeBinding { base_id: string | null; scope_mode: 'selected' | 'all_enabled'; document_ids: string[]; model_profile_id: string; binding_revision: number }
 export interface KnowledgeFormulaTranscription {
   latex: string; equation_number: string; page_index: number; bbox: number[]
@@ -21,7 +21,12 @@ export type KnowledgeCitation = KnowledgeCitationBase & (
   // Older saved citations predate source_kind and page_id.
   | { source_kind?: 'chunk'; page_id?: null; chunk_id: string; source_spans?: KnowledgeSourceSpan[] }
 )
-export interface KnowledgeMessage { id: string; role: string; status: string; request_id?: string; custom_title?: string | null; can_rename?: boolean; blocks: ({ type: 'text'; text: string } | KnowledgeCitation)[] }
+export type WebCitation = ({ type: 'web_citation' } | { type: 'academic_citation' }) & {
+  source_id: string; title: string; url: string; host: string
+  snippet: string; published_at: string; retrieved_at: string
+  authors?: string; venue?: string; doi?: string; work_id?: string
+}
+export interface KnowledgeMessage { id: string; role: string; status: string; request_id?: string; custom_title?: string | null; can_rename?: boolean; blocks: ({ type: 'text'; text: string; search_info?: { queries: Record<string, string>; notices: string[] } } | KnowledgeCitation | WebCitation)[] }
 export interface KnowledgeDocumentCoverage { document_count: number; page_count: number; complete: boolean }
 export interface ZoteroResearchSummary {
   purpose: 'discover' | 'inventory'; scan_complete: boolean; exact_count: boolean
@@ -99,7 +104,7 @@ export const knowledgeChatApi = {
   renameResult: (id: string, messageId: string, title: string) => request<RenamedTitle>(`/conversations/${pathId(id)}/messages/${pathId(messageId)}/title`, 'PATCH', { title }),
   zoteroResults: (id: string, runId: string, offset = 0, signal?: AbortSignal) => request<ZoteroResearchPage>(`/conversations/${pathId(id)}/zotero-results?run_id=${pathId(runId)}&offset=${offset}&limit=20`, 'GET', undefined, signal),
   bind: (id: string, binding: Omit<KnowledgeBinding, 'base_id' | 'binding_revision'> & { expected_revision: number }, signal?: AbortSignal) => request<KnowledgeConversation>(`/conversations/${pathId(id)}/binding`, 'PATCH', binding, signal),
-  send: (id: string, message: string, requestId: string, signal?: AbortSignal, analysisDepth?: 'quick' | 'deep', skillIds?: string[]) => request<KnowledgeTurn>(`/conversations/${pathId(id)}/messages`, 'POST', { message, request_id: requestId, skill_ids: skillIds, ...(analysisDepth ? { analysis_depth: analysisDepth } : {}) }, signal),
+  send: (id: string, message: string, requestId: string, signal?: AbortSignal, analysisDepth?: 'quick' | 'deep', skillIds?: string[], webSearch = false, academicSearch = false) => request<KnowledgeTurn>(`/conversations/${pathId(id)}/messages`, 'POST', { message, request_id: requestId, skill_ids: skillIds, ...(analysisDepth ? { analysis_depth: analysisDepth } : {}), ...(webSearch ? { web_search:true } : {}), ...(academicSearch ? { academic_search:true } : {}) }, signal),
   cancel: (id: string, requestId: string, signal?: AbortSignal) => request<{ status: string }>(`/conversations/${pathId(id)}/cancel`, 'POST', { request_id: requestId }, signal),
   citation: (conversationId: string, messageId: string, sourceId: string, signal?: AbortSignal) => request<KnowledgeCitation>(`/conversations/${pathId(conversationId)}/messages/${pathId(messageId)}/citations/${pathId(sourceId)}`, 'GET', undefined, signal),
   page: (documentId: string, versionId: string, pageIndex: number, signal?: AbortSignal) => request<KnowledgePage>(`/documents/${pathId(documentId)}/versions/${pathId(versionId)}/pages/${pageIndex}`, 'GET', undefined, signal),

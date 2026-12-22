@@ -1,15 +1,18 @@
 import asyncio
 import json
 import threading
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from test_knowledge_chat_repository import env  # noqa: F401
 from great_agent.config import ModelSettings
 from great_agent.db.knowledge_chat_models import KnowledgeRetrievalTraceModel
-from great_agent.adapters.model_provider import ModelProposalError
+from great_agent.adapters.model_provider import ModelProposalError, ModelTimeout
 
 
 class Retriever:
@@ -94,6 +97,90 @@ async def test_model_timeout_is_bounded_and_safe(env):
     s=service(env,Slow(),timeout_seconds=.05)
     with pytest.raises(ModelProposalError): await s.send_message(env[5]['id'],'question',str(uuid4()))
     assert env[0].get_conversation(env[5]['id'])['active_run_id'] is None
+
+
+async def test_prefetch_timeout_replays_without_model_and_new_request_can_retry(env, valid_config, caplog):
+    from great_agent.api.knowledge_chat import chat_service
+    from great_agent.app import create_app
+    from great_agent.config import AppSettings
+
+    s = service(env)
+    cid = env[5]['id']
+    app = create_app(AppSettings.load(valid_config, {}), services=SimpleNamespace())
+    app.dependency_overrides[chat_service] = lambda: s
+    path = f'/api/v1/knowledge/conversations/{cid}'
+    payload = {'message': 'ambiguity? PRIVATE_QUERY', 'request_id': str(uuid4()), 'analysis_depth': 'quick'}
+    real_search = s.retriever.search
+    s.retriever.search = AsyncMock(side_effect=TimeoutError('PRIVATE_ERROR'))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        first = await client.post(path + '/messages', json=payload)
+        replay = await client.post(path + '/messages', json=payload)
+        assert first.status_code == replay.status_code == 502
+        assert first.json() == replay.json()
+        error = first.json()['error']
+        assert error['category'] == 'retrieval_timeout' and error['request_id'] == payload['request_id']
+        assert '文献检索超时' in error['message'] and '模型响应超时' not in error['message']
+        assert s.engine.calls == 0 and s.retriever.search.await_count == 1
+        detail = (await client.get(path)).json()
+        assert detail['active_run_id'] is None
+        assert detail['messages'][-1]['blocks'][0]['text'] == error['message']
+        assert env[0].events(cid)[-1]['data']['category'] == 'retrieval_timeout'
+        assert any(r.name == 'uvicorn.error.great_agent.chat' and 'stage=initial' in r.getMessage()
+                   and 'elapsed_ms=' in r.getMessage() for r in caplog.records)
+        assert 'PRIVATE_' not in first.text + caplog.text
+        s.retriever.search = real_search
+        retry = await client.post(path + '/messages', json={**payload, 'request_id': str(uuid4())})
+        assert retry.status_code == 200 and s.engine.calls == 1
+    await s.close()
+
+
+@pytest.mark.parametrize('step', ['automatic_retry', 'reading_document', 'save_trace'])
+async def test_local_retrieval_timeouts_are_distinct_from_model_timeouts(env, monkeypatch, step, caplog):
+    from great_agent.services import knowledge_chat_service as chat
+
+    s = service(env)
+    question = 'ambiguity?'
+    if step == 'automatic_retry':
+        s.retriever.search = AsyncMock(side_effect=[{'items': [], 'mode': 'lexical'}, TimeoutError()])
+    elif step == 'reading_document':
+        question = '通读全文'
+        monkeypatch.setattr(chat, 'build_full_document_context', Mock(side_effect=TimeoutError()))
+    else:
+        monkeypatch.setattr(s.repository, 'save_trace', Mock(side_effect=TimeoutError()))
+    with pytest.raises(ModelProposalError) as failure:
+        await s.send_message(env[5]['id'], question, str(uuid4()), analysis_depth='quick')
+    assert failure.value.category == 'retrieval_timeout'
+    assert s.engine.calls == 0 and f'stage={step}' in caplog.text
+    await s.close()
+
+
+async def test_expired_budget_after_prefetch_does_not_schedule_the_model(env, monkeypatch):
+    from great_agent.services import knowledge_chat_service as chat
+
+    s = service(env)
+    s.engine.reply = AsyncMock()
+    # Only advance the turn clock, leaving asyncio and database leases untouched.
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr(chat, 'time', SimpleNamespace(monotonic=clock))
+    def shared_notes(_documents):
+        clock.return_value = 61.0
+        return []
+    s.tool_store = SimpleNamespace(shared_notes=shared_notes)
+    with pytest.raises(ModelProposalError) as failure:
+        await s.send_message(env[5]['id'], 'ambiguity?', str(uuid4()), analysis_depth='quick')
+    assert failure.value.category == 'retrieval_timeout'
+    s.engine.reply.assert_not_called()
+    await s.close()
+
+
+async def test_model_timeout_after_successful_prefetch_still_names_the_model(env):
+    s = service(env)
+    s.engine.reply = AsyncMock(side_effect=ModelTimeout())
+    with pytest.raises(ModelProposalError) as failure:
+        await s.send_message(env[5]['id'], 'ambiguity?', str(uuid4()), analysis_depth='quick')
+    assert s.engine.reply.await_args.kwargs['initial_evidence']
+    assert failure.value.category == 'timeout' and '模型响应超时' in str(failure.value)
+    await s.close()
 
 
 @pytest.mark.asyncio

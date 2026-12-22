@@ -112,7 +112,7 @@ test('project-verified installer explains Windows publisher status beside the fi
   state.installerMetadata = { trust_profile: 'project-key', authenticode_verified: false, sha256: 'a'.repeat(64),
     publisher_notice: '安装包已通过项目发布签名和 SHA-256 校验；Windows 发布者身份未验证。' }
   render(<ConnectorCenter />)
-  const download = await screen.findByRole('link', { name: /下载 Windows 助手（首次安装）/ })
+  const download = await screen.findByRole('link', { name: '下载 Windows 版' })
   expect(download).toHaveAttribute('href', '/api/v1/connectors/client/windows')
   expect(download).toHaveAccessibleDescription('由 GREAT 发布校验，尚无 Windows 发布者验证；首次安装或运行时 Windows 可能提示。安装一次后，恢复连接无需重装。')
   expect(screen.queryByText(/已通过 GREAT 发布校验和 Windows 发布者验证/)).not.toBeInTheDocument()
@@ -124,7 +124,7 @@ test('only explicit matching Windows verification metadata permits the verified-
   const { state } = fixture()
   state.installerMetadata = { trust_profile: 'authenticode', authenticode_verified: true }
   render(<ConnectorCenter />)
-  const download = await screen.findByRole('link', { name: /下载 Windows 助手（首次安装）/ })
+  const download = await screen.findByRole('link', { name: '下载 Windows 版' })
   expect(download).toHaveAccessibleDescription('已通过 GREAT 发布校验和 Windows 发布者验证。安装一次后，恢复连接无需重装。')
 })
 
@@ -134,7 +134,7 @@ test.each([
 ])('incomplete or inconsistent installer metadata never implies Windows publisher trust: %j', async metadata => {
   const { state } = fixture(); state.installerMetadata = metadata
   render(<ConnectorCenter />)
-  const download = await screen.findByRole('link', { name: /下载 Windows 助手（首次安装）/ })
+  const download = await screen.findByRole('link', { name: '下载 Windows 版' })
   expect(download).toHaveAccessibleDescription(/可能.*提示/)
   expect(screen.queryByText(/已通过 GREAT 发布校验和 Windows 发布者验证/)).not.toBeInTheDocument()
 })
@@ -144,7 +144,7 @@ test('unpublished installer never shows a download or trust claim even if metada
   state.installerMetadata = { trust_profile: 'authenticode', authenticode_verified: true }
   render(<ConnectorCenter />)
   expect(await screen.findByText(/Windows 安装程序暂未发布/)).toBeInTheDocument()
-  expect(screen.queryByRole('link', { name: /下载 Windows 助手/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: '下载 Windows 版' })).not.toBeInTheDocument()
   expect(screen.queryByText(/已通过 GREAT 发布校验/)).not.toBeInTheDocument()
 })
 
@@ -212,9 +212,12 @@ test('service checks follow backend job state until completed', async () => {
     return original(url, init)
   })
   render(<ConnectorCenter />)
-  fireEvent.click(await screen.findByRole('button', { name: '检测服务' }))
+  fireEvent.click(await screen.findByRole('button', { name: /管理服务/ }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: '检测服务' }))
   await waitFor(() => expect(fetcher.mock.calls.some(([url]) => url.endsWith('/tool-jobs/job-a'))).toBe(true), { timeout: 4000 })
-  await waitFor(() => expect(screen.getByRole('button', { name: '检测服务' })).toBeEnabled())
+  await waitFor(() => expect(screen.queryByText('正在检测…')).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: /管理服务/ }))
+  expect(await screen.findByRole('menuitem', { name: '检测服务' })).not.toHaveAttribute('aria-disabled', 'true')
 })
 
 test('adding an already configured Zotero scope reuses the existing service', async () => {
@@ -240,7 +243,7 @@ test('expired short code and unavailable installer do not demand another downloa
   render(<ConnectorCenter />); await lookup()
   expect(screen.getByText(/配对码已过期。请在助手中获取新码/)).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: '确认绑定' })).not.toBeInTheDocument()
-  expect(screen.queryByRole('link', { name: /首次安装/ })).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: '下载 Windows 版' })).not.toBeInTheDocument()
   expect(fetcher.mock.calls.some(([url]) => url.endsWith('/client/windows'))).toBe(false)
 })
 
@@ -271,15 +274,35 @@ test('adding bundled Zotero waits for local scope approval and reuses a failed r
   expect(fetcher.mock.calls.some(([url]) => url.includes('/device/services/') || url.includes('/client/windows') && !url.endsWith('/status'))).toBe(false)
 })
 
+async function deviceAction(label: string) {
+  fireEvent.click(screen.getByRole('button', { name: '管理设备 研究笔记本' }))
+  fireEvent.click(await screen.findByRole('menuitem', { name: label }))
+}
+
+test('services and devices share one view, with opt-in confirmation before revoking a device', async () => {
+  const { fetcher } = fixture()
+  render(<ConnectorCenter />)
+  await screen.findByText('已连接')
+  expect(screen.getByRole('region', { name: '我的设备' })).toBeVisible()
+  expect(screen.getByRole('region', { name: '资料与服务' })).toBeVisible()
+  expect(screen.getByRole('button', { name: '其他连接方式' })).toHaveAttribute('aria-expanded', 'false')
+  expect(screen.queryByRole('button', { name: 'Zotero 云端' })).toBeNull()
+  await deviceAction('撤销授权')
+  const confirm = await screen.findByRole('dialog')
+  expect(fetcher.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false)
+  fireEvent.click(within(confirm).getByRole('button', { name: '撤销授权' }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: /管理设备/ })).toBeNull())
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'DELETE')).toHaveLength(1)
+})
+
 test('pausing and restoring a device keeps its binding and does not pair again', async () => {
   const { fetcher } = fixture()
   render(<ConnectorCenter />)
   await screen.findByText('已连接')
-  fireEvent.click(screen.getByRole('button', { name: /我的设备/ }))
-  fireEvent.click(screen.getByRole('button', { name: '暂停设备' }))
+  await deviceAction('暂停设备')
   expect(await screen.findByText('已暂停')).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: '恢复设备' }))
-  expect(await screen.findByText('设备在线')).toBeInTheDocument()
+  await deviceAction('恢复设备')
+  expect(await screen.findByText('在线')).toBeInTheDocument()
   const calls = fetcher.mock.calls.filter(([url, init]) => url.endsWith('/devices/device-a') && init?.method === 'PATCH')
   expect(calls.map(([, init]) => JSON.parse(init!.body as string).status)).toEqual(['paused', 'active'])
   expect(fetcher.mock.calls.some(([url]) => url.includes('/authorizations'))).toBe(false)
@@ -293,13 +316,13 @@ test('an older refresh cannot overwrite a newly paused device', async () => {
     return original(url, init)
   })
   render(<ConnectorCenter />); await screen.findByText('已连接')
-  fireEvent.click(screen.getByRole('button', { name: /我的设备/ }))
   delay = true; fireEvent.click(screen.getByRole('button', { name: '刷新状态' }))
-  fireEvent.click(screen.getByRole('button', { name: '暂停设备' }))
+  await deviceAction('暂停设备')
   expect(await screen.findByText('已暂停')).toBeInTheDocument()
   resolve(Response.json({ items: [device] }))
-  await waitFor(() => expect(screen.getByRole('button', { name: '恢复设备' })).toBeEnabled())
-  expect(screen.queryByText('设备在线')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: /管理设备/ }))
+  expect(await screen.findByRole('menuitem', { name: '恢复设备' })).not.toHaveAttribute('aria-disabled', 'true')
+  expect(screen.queryByText('在线')).not.toBeInTheDocument()
 })
 
 test('advanced host configuration remains hidden from members', async () => {

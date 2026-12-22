@@ -8,13 +8,21 @@ import { selectOption } from './selectOption'
 const installed: Skill = { id: 'station', name: '测站检查', source: 'github', description: '核对数据', reference: 'owner/repo', origin_url: '', enabled: true, installed: true, version_id: 'v1', version: 'rev1', sha256: 'abcd', installed_by: 'user', files: [{ path: 'SKILL.md', size: 80, sha256: 'abcd' }], compatibility: { mode: 'instructions_only', notes: ['可读取说明'] } }
 afterEach(() => vi.restoreAllMocks())
 
-it('opens the top-level connection center and closes the skill drawer', async () => {
+vi.mock('../components/ToolServicesHome', () => ({ ToolServicesHome: () => <section aria-label="连接中心" /> }))
+
+it('switches in place between all three skill sections without changing workspace', async () => {
   vi.spyOn(skillsApi, 'list').mockResolvedValue({ items: [], can_manage: false })
-  const open = vi.fn(), user = userEvent.setup(); render(<SkillsManager onOpenConnections={open} />)
+  const user = userEvent.setup(); render(<SkillsManager />)
+  const url = window.location.href
   await user.click(screen.getByRole('button', { name: '技能管理' }))
-  await user.click(await screen.findByRole('button', { name: '工具服务' }))
-  expect(open).toHaveBeenCalledOnce()
-  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+  const dialog = await screen.findByRole('dialog')
+  await user.click(screen.getByRole('button', { name: '连接中心' }))
+  expect(dialog).toContainElement(screen.getByRole('region', { name: '连接中心' }))
+  expect(screen.getByRole('button', { name: '连接中心' })).toHaveAttribute('aria-pressed', 'true')
+  await user.click(screen.getByRole('button', { name: '发现技能' }))
+  expect(screen.queryByRole('region', { name: '连接中心' })).toBeNull()
+  expect(screen.getByRole('dialog')).toBe(dialog)
+  expect(window.location.href).toBe(url)
 })
 
 it.each([

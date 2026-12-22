@@ -7,10 +7,12 @@ import math
 import os
 import re
 import time
+from contextlib import contextmanager
 from uuid import uuid4
 
 from sqlalchemy import select, text
 
+from great_agent.adapters.model_provider import MODEL_ERROR_MESSAGES
 from great_agent.db import knowledge_artifacts as artifacts
 from great_agent.db.knowledge_schema import ensure_lexical_generation
 from great_agent.db.conversation_models import (
@@ -31,6 +33,7 @@ from great_agent.db.knowledge_models import (
 from great_agent.db.knowledge_repository import _lexical_terms, _serialize, display_metadata
 from great_agent.knowledge.conversation_preferences import DEFAULT_TITLE, analysis_budget, normalize_title
 from great_agent.knowledge.turn_intent import paper_section_role
+from great_agent.knowledge.web_search import cited_web_blocks
 
 
 class KnowledgeChatNotFound(Exception):
@@ -262,12 +265,27 @@ class KnowledgeChatRepository:
             trace=self._require(session,Trace,run_id)
             return self._trace_summary(session,trace)
 
-    def get_conversation(self, conversation_id):
+    @contextmanager
+    def _read_conversation(self, conversation_id):
+        # Keep ACL, messages and trace on the same WAL snapshot while other requests write.
+        with self.sessions() as session:
+            session.execute(text('BEGIN'))
+            conversation, binding = self._conversation(session, conversation_id)
+            if self.conversations.expired_run(session, conversation) is None:
+                yield session, conversation, binding
+                return
+
+        # Release the snapshot before taking a write lock. A concurrent request
+        # may have recovered or finished this turn, so check ownership again.
         with self.sessions.begin() as session:
             self._begin(session)
             conversation, binding = self._conversation(session, conversation_id)
             self.conversations.recover(session, conversation)
             session.flush()
+            yield session, conversation, binding
+
+    def get_conversation(self, conversation_id):
+        with self._read_conversation(conversation_id) as (session, conversation, binding):
             return self._detail(session, conversation, binding)
 
     def _require_title_write(self, session, conversation_id):
@@ -342,7 +360,8 @@ class KnowledgeChatRepository:
                 'binding_revision': binding.binding_revision, 'scope_mode': binding.scope_mode,
                 'model_profile_id': binding.model_profile_id, 'document_versions': versions}
 
-    def claim_turn(self, conversation_id, message, request_id, lease_seconds, *, analysis_depth=None, turn_skills=None):
+    def claim_turn(self, conversation_id, message, request_id, lease_seconds, *, analysis_depth=None, turn_skills=None,
+                   web_search=False, academic_search=False):
         _string(message, 'message', 2000)
         _string(request_id, 'request ID', 128)
         try:
@@ -361,6 +380,9 @@ class KnowledgeChatRepository:
                     raise KnowledgeChatConflict('request ID already used with different content')
                 trace = session.get(Trace, run.id)
                 snapshot = json.loads(trace.snapshot_json) if trace else {}
+                if (snapshot.get('web_search', False) != web_search or
+                        snapshot.get('academic_search', False) != academic_search):
+                    raise KnowledgeChatConflict('request ID already used with different search preferences')
                 if turn_skills and not turn_skills.matches(snapshot.get('skills', [])):
                     raise KnowledgeChatConflict('request ID already used with different skills')
                 if snapshot.get('analysis_depth') != analysis_depth:
@@ -393,6 +415,12 @@ class KnowledgeChatRepository:
             if conversation.active_run_id:
                 raise KnowledgeChatConflict('conversation already has an active turn')
             snapshot = self._snapshot(session, conversation, binding)
+            if type(web_search) is not bool or type(academic_search) is not bool:
+                raise KnowledgeChatValidationError('invalid search flags')
+            if web_search or academic_search:
+                if snapshot['visibility'] != 'private':
+                    raise KnowledgeChatValidationError('external search requires a private conversation')
+                snapshot.update(web_search=web_search, academic_search=academic_search)
             first_turn = session.scalar(select(Run.id).where(Run.conversation_id == conversation.id).limit(1)) is None
             snapshot.update(analysis_depth=analysis_depth,
                 generate_title=first_turn and conversation.title == DEFAULT_TITLE)
@@ -710,7 +738,8 @@ class KnowledgeChatRepository:
             trace.evidence_json, trace.outbound_messages_json = _json(validated), _json(outbound_messages)
             trace.budget_json, trace.timings_json, trace.mode = _json(budget), _json(timings), mode
 
-    def complete_turn(self, run_id, *, answer, source_ids, timings, answerable=True, conversation_title=None):
+    def complete_turn(self, run_id, *, answer, source_ids, timings, answerable=True, conversation_title=None,
+                      web_sources=()):
         _string(answer, 'answer', 100000)
         if not isinstance(source_ids, list) or any(not isinstance(source, str) for source in source_ids):
             raise KnowledgeChatValidationError('invalid cited source IDs')
@@ -724,6 +753,19 @@ class KnowledgeChatRepository:
             evidence = [self._validate_evidence(session, snapshot, item,formula_sources=formula_sources)
                         for item in json.loads(trace.evidence_json)]
             by_source = {item['source_id']: item for item in evidence}
+            web_blocks = []
+            external = snapshot.get('web_search') or snapshot.get('academic_search')
+            if external:
+                if any(not snapshot.get('academic_search' if s.source_id.startswith('A') else 'web_search')
+                       for s in web_sources):
+                    raise KnowledgeChatValidationError('search provider not requested')
+                try:
+                    web_blocks = cited_web_blocks(answer, source_ids, answerable, web_sources, by_source)
+                except ValueError:
+                    raise KnowledgeChatValidationError('invalid search citations') from None
+                source_ids = [source for source in source_ids if source in by_source]
+            elif web_sources or re.search(r'\[[WA]\d+\]', answer):
+                raise KnowledgeChatValidationError('external citations require a search turn')
             if len(by_source) != len(evidence) or any(source not in by_source for source in source_ids):
                 raise KnowledgeChatValidationError('unknown or duplicate evidence source ID')
             # General chat has no bound papers. Server-recorded read-only tool
@@ -731,13 +773,16 @@ class KnowledgeChatRepository:
             tool_result=(timings.get('response_kind')=='tool_result'
                          and isinstance(timings.get('zotero_tool_calls'),list)
                          and bool(timings['zotero_tool_calls']))
-            if answerable and not evidence and snapshot['document_versions'] and not tool_result:
+            if answerable and not evidence and not web_blocks and snapshot['document_versions'] and not tool_result:
                 raise KnowledgeChatValidationError('an answer requires evidence or an explicit insufficient-evidence result')
             labels = re.findall(r'\[(S[0-9]+)\]', answer)
             if any(source not in source_ids for source in labels):
                 raise KnowledgeChatValidationError('answer contains unverified citation label')
             message_id = str(uuid4())
-            blocks = [{'type': 'text', 'text': answer}]
+            blocks = [{'type': 'text', 'text': answer}, *web_blocks]
+            if external and (timings.get('search_queries') or timings.get('search_notices')):
+                blocks[0]['search_info'] = {'queries': timings.get('search_queries', {}),
+                                            'notices': timings.get('search_notices', [])}
             citations = []
             for source_id in dict.fromkeys(source_ids):
                 item = by_source[source_id]
@@ -787,8 +832,13 @@ class KnowledgeChatRepository:
             trace = session.get(Trace, run.id)
             if trace:
                 trace.stage = status
-            self.conversations.message(session, run, 'assistant', status,
-                [{'type': 'text', 'text': '文献对话已中断，可重新发送。' if status == 'interrupted' else '文献对话未完成，请重新发送。'}])
+            message = '文献对话未完成，请重新发送。'
+            if status == 'interrupted':
+                message = '文献对话已中断，可重新发送。'
+            elif category == 'retrieval_timeout':
+                # Keep the same safe explanation when the conversation is reopened.
+                message = MODEL_ERROR_MESSAGES[category]
+            self.conversations.message(session, run, 'assistant', status, [{'type': 'text', 'text': message}])
             self._event(session, run, status, {'category': category})
 
     def _citation(self, session, conversation, citation, *, formula_sources=None):
@@ -895,11 +945,7 @@ class KnowledgeChatRepository:
     def events(self, conversation_id, after=0):
         if isinstance(after, bool) or not isinstance(after, int) or after < 0:
             raise KnowledgeChatValidationError('invalid event cursor')
-        with self.sessions.begin() as session:
-            self._begin(session)
-            conversation, _ = self._conversation(session, conversation_id)
-            self.conversations.recover(session, conversation)
-            session.flush()
+        with self._read_conversation(conversation_id) as (session, conversation, _):
             events = session.scalars(select(Event).where(Event.conversation_id == conversation.id, Event.id > after)
                 .order_by(Event.id).limit(500))
             result=[]

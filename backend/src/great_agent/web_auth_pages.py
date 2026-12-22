@@ -13,13 +13,14 @@ def _password(name: str, label: str, *, optional: bool = False) -> str:
     )
 
 
-def render_page(mode: str, username: str = "", *, is_admin: bool = False) -> str:
+def render_page(mode: str, username: str = "", *, is_admin: bool = False, registration_enabled: bool = False,
+                sms_required: bool = False) -> str:
     """仅允许固定页面类型；用户名只进入经过 HTML 转义的属性值。"""
     if mode not in {"login", "account"}:
         raise ValueError("Unknown authentication page")
     account = mode == "account"
     title = "账号设置" if account else "登录 GREAT"
-    intro = "修改成功后，仅此账号的已登录会话会退出，请使用新信息重新登录。" if account else "登录后继续研究与实验。"
+    intro = "修改成功后，仅此账号的已登录会话会退出，请使用新信息重新登录。" if account else "登录后继续科研分析，查阅文献知识库。"
     username_field = (
         '<label for="username">用户名</label><div class="password">'
         f'<input id="username" name="username" value="{escape(username, quote=True)}" '
@@ -36,19 +37,30 @@ def render_page(mode: str, username: str = "", *, is_admin: bool = False) -> str
             + '<div class="generate"><button id="generate-password" type="button">生成随机密码</button>'
             '<span class="hint">12–128 位；生成器提供 20 位密码。</span></div>'
         )
+    switch = ""
+    if not account and registration_enabled:
+        fields += (
+            '<fieldset id="registration-fields" hidden disabled>'
+            + _password("new_password_confirm", "确认密码")
+            + (_SMS_FIELDS if sms_required else "") + '</fieldset>'
+        )
+        switch = (
+            '<div class="auth-switch"><span id="switch-text">还没有账号？</span>'
+            '<button type="button" id="switch-mode">注册账号</button></div>'
+        )
     footer = (
         '<div class="footer"><a href="/?workspace=research">返回工作台</a>'
         + ('<a href="/admin/accounts">账号管理</a>' if is_admin else "")
         + '<form id="logout-form" method="post" action="/api/v1/auth/logout">'
         '<button type="submit">退出登录</button></form></div>'
-    ) if account else ""
+    ) if account else '<div class="footer"><a href="/">返回官网</a><a href="/#guide">桌面版安装指南</a></div>'
     content = (
         f'<h1>{title}</h1><p class="intro">{intro}</p>'
         f'<form id="auth-form" data-mode="{mode}" action="/api/v1/auth/{mode}" method="post">'
         f'{username_field}{fields}<button class="primary" type="submit">'
         f'{"保存修改" if account else "登录"}</button></form>'
         '<p id="message" role="status" aria-live="polite" aria-atomic="true"></p>'
-        f'{footer}<noscript>请启用 JavaScript 以登录或修改账号。</noscript>'
+        f'{switch}{footer}<noscript>请启用 JavaScript 以登录或修改账号。</noscript>'
     )
     return _render_document(content, _AUTH_SCRIPT)
 
@@ -62,24 +74,49 @@ def _render_document(content: str, script: str, *, title: str = "GREAT · 账号
     )
 
 
+_SMS_FIELDS = r"""
+<label for="phone">中国大陆手机号</label>
+<div class="password"><input id="phone" name="phone" type="tel" inputmode="numeric"
+ autocomplete="tel-national" placeholder="11 位手机号" maxlength="11" pattern="1[3-9][0-9]{9}" required>
+<button id="send-sms" type="button">获取验证码</button></div>
+<label class="sms-consent"><input type="checkbox" name="consent" required>
+同意将手机号交由阿里云发送和核验注册短信</label>
+<details class="hint"><summary>手机号如何使用？</summary>
+官网注册请求经香港网关转发。为限制重复注册，GREAT 在账号存续期间保留号码的带密钥摘要。
+防刷记录使用号码和网络地址的摘要，在超过 32 天后随下一次发码清理。需查询或删除请联系服务管理员。</details>
+<label for="code">短信验证码</label>
+<input id="code" name="code" autocomplete="one-time-code" inputmode="numeric" maxlength="6"
+ pattern="[0-9]{6}" placeholder="6 位数字，5 分钟内有效" required>
+"""
+
+
 _PAGE = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title><!--TITLE--></title><meta name="referrer" content="same-origin">
 <style>
-:root{font-family:"Segoe UI Variable","Noto Sans SC","Microsoft YaHei UI",sans-serif;color:#17243b;background:#f5f7fa;font-synthesis:none}
-*{box-sizing:border-box}body{margin:0;min-width:320px}main{width:min(100% - 32px,480px);margin:7vh auto;padding:30px;background:white;border:1px solid #d7dee9;border-top:4px solid #0891b2}
-.brand{display:flex;gap:12px;align-items:center;margin-bottom:32px}.mark{display:grid;place-items:center;width:36px;height:36px;border-radius:50%;background:#17243b;color:white;font:600 20px Bahnschrift,sans-serif;box-shadow:inset -6px 0 #0891b2}.brand strong{font:600 19px Bahnschrift,"Segoe UI",sans-serif}
+:root{font-family:"Segoe UI Variable","Noto Sans SC","Microsoft YaHei UI",sans-serif;color:#211c2c;background:#f8f7fb;font-synthesis:none}
+*{box-sizing:border-box}body{margin:0;min-width:320px}main{width:min(100% - 32px,480px);margin:7vh auto;padding:34px;background:white;border:1px solid #e7e4ee;border-radius:16px;box-shadow:0 12px 48px #2617350a}
+.brand{display:flex;gap:10px;align-items:center;margin-bottom:32px;color:#461856}.mark{width:42px;aspect-ratio:344/304;background:url('/home/great.jpg') 42.57% 28.87% / 186.0465% auto no-repeat}.brand strong{font:650 19px "Segoe UI",sans-serif}
 h1{font-size:26px;line-height:1.3;margin:0 0 10px}.intro{color:#647188;font-size:14px;line-height:1.7;margin:0 0 22px}
 label{display:block;margin:17px 0 7px;font-size:14px}input,button{font:inherit;min-height:44px;border:1px solid #d7dee9;border-radius:4px}input{width:100%;min-width:0;padding:10px;color:#17243b;background:white}
 .password{display:flex;gap:8px}.password input{flex:1}.password button{flex:none;min-width:58px}
-button{padding:9px 13px;cursor:pointer;background:#f5f7fa;color:#17243b}button:hover{border-color:#1d4ed8}button:disabled{opacity:.55;cursor:wait}
-.primary{width:100%;margin-top:24px;color:white;background:#1d4ed8;border-color:#1d4ed8;font-weight:600}a{color:#1d4ed8;text-underline-offset:3px}
-:focus-visible{outline:3px solid #0891b2;outline-offset:3px}.hint{font-size:12px;line-height:1.6;color:#647188;margin:7px 0 0}
+button{padding:9px 13px;cursor:pointer;background:#f8f7fb;color:#4a3955}button:hover{border-color:#501e62}button:disabled{opacity:.55;cursor:wait}
+.primary{width:100%;margin-top:24px;color:white;background:#501e62;border-color:#501e62;font-weight:600}a{color:#501e62;text-underline-offset:3px}
+#registration-fields{padding:0;margin:0;min-width:0;border:0}.auth-switch{text-align:center;margin:12px 0 18px;color:#647188;font-size:14px}
+.sms-consent{display:flex;gap:7px;align-items:start;cursor:pointer;font-size:13px;line-height:1.6;margin:10px 0 0}
+.sms-consent input{flex:none;width:16px;min-height:16px;margin:2px 0;accent-color:#501e62}
+#registration-fields summary{cursor:pointer;color:#501e62}#send-sms{font-size:14px;color:#501e62}
+main:has(#send-sms):has(fieldset:not([hidden])){margin-block:16px}
+main:has(#send-sms):has(fieldset:not([hidden])) :is(.brand,.intro){margin-bottom:12px}
+main:has(#send-sms):has(fieldset:not([hidden])) label{margin-top:11px}
+#switch-mode{min-height:32px;background:none;border:0;padding:4px;color:#501e62;font-weight:600}
+#switch-mode:hover{text-decoration:underline;text-underline-offset:4px}#message:empty:has(+.auth-switch){display:none}
+:focus-visible{outline:2px solid #825395;outline-offset:3px}.hint{font-size:12px;line-height:1.6;color:#647188;margin:7px 0 0}
 .generate{display:flex;align-items:center;gap:12px;margin-top:16px}.generate .hint{flex:1;margin:0}.footer{border-top:1px solid #d7dee9;padding-top:16px;display:flex;justify-content:space-between;align-items:center;font-size:14px}
 #message{min-height:1.6em;font-size:14px;line-height:1.6;overflow-wrap:anywhere;color:#b42318}#message.success{color:#18794e}noscript{display:block;margin-top:16px;color:#b42318}
 @media(max-width:480px){main{margin:20px auto;padding:22px}.generate{align-items:flex-start;flex-direction:column}h1{font-size:24px}}
 /* PAGE STYLES */
-</style></head><body><main><div class="brand"><span class="mark" aria-hidden="true">G</span><strong>GREAT</strong></div>
+</style></head><body><main><div class="brand"><span class="mark" aria-hidden="true"></span><strong>GREAT Assistant</strong></div>
 <!--CONTENT-->
 </main><script>
 /* PAGE SCRIPT */
@@ -94,6 +131,33 @@ const message = document.getElementById('message');
 const account = form.dataset.mode === 'account';
 const field = name => form.elements.namedItem(name);
 let busy = false;
+let registering = false;
+const sendButton = document.getElementById('send-sms');
+let smsId = '', nextSend = 0, countdown;
+function updateSms() {
+  if (!sendButton) return;
+  clearTimeout(countdown);
+  const wait = Math.ceil((nextSend - Date.now()) / 1000);
+  sendButton.disabled = busy || wait > 0;
+  sendButton.textContent = wait > 0 ? wait + ' 秒后重发' : (smsId ? '重新获取' : '获取验证码');
+  if (wait > 0 && registering) countdown = setTimeout(updateSms, 1000);
+}
+function resetSms(clearCooldown = false) {
+  if (clearCooldown) nextSend = 0;
+  smsId = '';
+  field('code').value = '';
+  notify('');
+  updateSms();
+}
+if (sendButton) {
+  field('phone').addEventListener('input', () => resetSms(true));
+  field('consent').addEventListener('change', () => resetSms());
+  sendButton.addEventListener('click', () => {
+    if (!registering || busy || nextSend > Date.now()) return;
+    if (!field('phone').reportValidity() || !field('consent').reportValidity()) return;
+    void submit('/api/v1/auth/register/sms', { phone: field('phone').value, consent: true });
+  });
+}
 
 function notify(text, success = false) {
   message.classList.toggle('success', success);
@@ -167,6 +231,41 @@ document.querySelectorAll('[data-toggle]').forEach(button => {
   });
 });
 
+const switchButton = document.getElementById('switch-mode');
+if (switchButton) {
+  const extra = document.getElementById('registration-fields');
+  const intro = document.querySelector('.intro');
+  const originalIntro = intro.textContent;
+  function switchMode() {
+    if (busy) return;
+    registering = !registering;
+    notify('');
+    form.querySelectorAll('[data-toggle][aria-pressed="true"]').forEach(button => button.click());
+    const password = field('password');
+    password.value = field('new_password_confirm').value = '';
+    extra.hidden = extra.disabled = !registering;
+    if (sendButton) {
+      field('phone').value = '';
+      field('consent').checked = false;
+      resetSms(true);
+    }
+    password.autocomplete = registering ? 'new-password' : 'current-password';
+    password.maxLength = field('new_password_confirm').maxLength = 128;
+    document.querySelector('h1').textContent = registering ? '注册 GREAT 账号' : '登录 GREAT';
+    intro.textContent = registering ? '注册后可用同一账号登录桌面端和网页版。' : originalIntro;
+    document.querySelector('label[for="password"]').textContent = registering ? '设置密码（12–128 位）' : '密码';
+    document.querySelector('[data-toggle="password"]').setAttribute('aria-label', registering ? '显示设置密码' : '显示密码');
+    form.querySelector('.primary').textContent = registering ? '注册并登录' : '登录';
+    document.getElementById('switch-text').textContent = registering ? '已有账号？' : '还没有账号？';
+    switchButton.textContent = registering ? '返回登录' : '注册账号';
+    (field('username').value ? password : field('username')).focus();
+  }
+  switchButton.addEventListener('click', switchMode);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && registering) switchMode();
+  });
+}
+
 document.getElementById('generate-username')?.addEventListener('click', () => {
   try {
     const suffix = Array.from(randomBytes(6), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -195,10 +294,12 @@ async function submit(url, payload, logout = false) {
   busy = true;
   const controls = [...document.querySelectorAll('button'), ...form.querySelectorAll('input')];
   controls.forEach(control => { control.disabled = true; });
-  notify(logout ? '正在退出…' : '正在提交…');
+  const sending = url === '/api/v1/auth/register/sms';
+  notify(sending ? '正在发送验证码…' : logout ? '正在退出…' : '正在提交…');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20000);
   let succeeded = false;
+  let focusCode = false;
   try {
     const response = await fetch(url, {
       method: 'POST', credentials: 'same-origin', signal: controller.signal,
@@ -216,7 +317,19 @@ async function submit(url, payload, logout = false) {
       let data = null;
       try { data = JSON.parse(raw); } catch { /* A proxy may return an HTML error page. */ }
       if (!response.ok) {
-        const detail = data?.error?.message ?? data?.detail ?? data?.message;
+        let detail = data?.error?.message ?? data?.detail ?? data?.message;
+        if (sending && response.status === 429) {
+          // The server refused the resend before replacing the previous challenge.
+          const seconds = data?.error?.retry_after;
+          if (Number.isInteger(seconds) && seconds > 0 && seconds <= 60) nextSend = Date.now() + seconds * 1000;
+          if (smsId && typeof detail === 'string') detail += ' 仍可使用有效期内的原验证码。';
+        } else if (sendButton && registering) {
+          if (data?.error?.code === 'SMS_EXPIRED' || data?.error?.code === 'PHONE_BOUND') resetSms();
+          if (data?.error?.code === 'SMS_INVALID') {
+            field('code').value = '';
+            focusCode = true;
+          }
+        }
         throw new Error(response.status === 502
           ? '网关暂时不可用（HTTP 502），请稍后重试。'
           : typeof detail === 'string' ? detail : '请求失败（HTTP ' + response.status + '），请重试。');
@@ -224,8 +337,23 @@ async function submit(url, payload, logout = false) {
       if (data?.ok !== true) {
         throw new Error('服务器响应格式异常，请重新登录核对操作结果。');
       }
+      if (sending) {
+        if (typeof data.sms_id !== 'string' || !/^[0-9a-f]{32}$/.test(data.sms_id)) {
+          throw new Error('未能确认发送结果，请稍后重新获取。');
+        }
+        field('code').value = '';
+        smsId = data.sms_id;
+        focusCode = true;
+        nextSend = Date.now() + 60000;
+        notify('验证码已发送，5 分钟内有效。', true);
+        return;
+      }
     }
     succeeded = true;
+    if (sendButton) {
+      clearTimeout(countdown);
+      field('phone').value = field('code').value = smsId = '';
+    }
     form.querySelectorAll('input[autocomplete$="password"]').forEach(input => { input.value = ''; });
     if (logout || account) {
       signedOut();
@@ -237,15 +365,24 @@ async function submit(url, payload, logout = false) {
       // Copy only recognized bounded fields; no arbitrary redirect URL.
       const incoming = new URLSearchParams(location.hash.slice(1));
       const connector = new URLSearchParams();
-      for (const key of ['connector_code', 'connector_request', 'connector_authorization']) {
+      for (const key of ['connector_code', 'connector_request', 'connector_authorization', 'authorization_id']) {
         const value = incoming.get(key);
         if (value && /^[A-Za-z0-9_-]{8,100}$/.test(value)) connector.set(key, value);
       }
-      location.replace(connector.size ? '/#' + connector.toString() : '/?workspace=research');
+      const source = new URLSearchParams(location.search);
+      const target = new URLSearchParams();
+      for (const key of ['workspace', 'research_session', 'knowledge_base', 'knowledge_chat',
+                         'experiment', 'configuration', 'admin', 'connector_request',
+                         'connector_authorization', 'authorization_id', 'request_id']) {
+        const value = source.get(key);
+        if (value && /^[a-zA-Z0-9_-]{1,128}$/.test(value)) target.set(key, value);
+      }
+      const destination = target.size ? '/?' + target : (connector.size ? '/' : '/?workspace=research');
+      location.replace(destination + (connector.size ? '#' + connector : ''));
     }
   } catch (error) {
     notify(error?.name === 'AbortError'
-      ? '请求超时；操作可能已经生效，请重新登录核对。'
+      ? (sending ? '发送结果未知，请等一分钟后再试。' : '请求超时，操作可能已生效，请重新登录核对。')
       : error instanceof TypeError ? '连接失败，请检查网络后重试。'
         : error instanceof Error ? error.message : '连接失败，请检查网络后重试。');
   } finally {
@@ -253,6 +390,8 @@ async function submit(url, payload, logout = false) {
     if (!succeeded) {
       busy = false;
       controls.forEach(control => { control.disabled = false; });
+      updateSms();
+      if (focusCode) field('code').focus();
     }
   }
 }
@@ -278,7 +417,24 @@ form.addEventListener('submit', event => {
     }
     payload = { username, current_password: field('current_password').value, new_password: next };
   }
-  void submit(form.action, payload);
+  if (registering) {
+    const length = Array.from(payload.password).length;
+    if (length < 12 || length > 128) {
+      notify('密码长度须为 12–128 位。');
+      field('password').focus();
+      return;
+    }
+    if (payload.password !== field('new_password_confirm').value) {
+      notify('两次输入的密码不一致，请重新确认。');
+      field('new_password_confirm').focus();
+      return;
+    }
+    if (sendButton) {
+      if (!smsId) { notify('请先获取短信验证码。'); sendButton.focus(); return; }
+      Object.assign(payload, {phone: field('phone').value, code: field('code').value, sms_id: smsId});
+    }
+  }
+  void submit(registering ? '/api/v1/auth/register' : form.action, payload);
 });
 
 document.getElementById('logout-form')?.addEventListener('submit', event => {

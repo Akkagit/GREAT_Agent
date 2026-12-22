@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import math
+import sqlite3
 from typing import Literal
 from uuid import UUID
 
@@ -12,6 +13,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from great_agent.api.dependencies import get_services
 from great_agent.api.knowledge import service as ingestion_service
@@ -24,6 +26,7 @@ from great_agent.db.knowledge_repository import KnowledgeNotFound
 from great_agent.db.knowledge_models import KnowledgeDocumentModel,KnowledgeVersionModel
 
 router=APIRouter(prefix='/api/v1/knowledge',tags=['knowledge-chat'])
+DB_BUSY_RETRY_SECONDS = 2
 
 
 class Input(BaseModel):
@@ -44,7 +47,38 @@ class UpdateInput(BindingInput):
     expected_revision: int=Field(ge=1,strict=True)
 
 
+class SearchInput(Input):
+    # A desktop-only search asks for sources, never transmits local document excerpts.
+    message: str = Field(min_length=1, max_length=70)
+    web_search: bool = Field(default=False, strict=True)
+    academic_search: bool = Field(default=False, strict=True)
+
+
+class DesktopPassage(Input):
+    title: str = Field(min_length=1, max_length=500)
+    location: str = Field(max_length=150)
+    text: str = Field(min_length=1, max_length=850)
+
+
+class DesktopHistory(Input):
+    role: Literal['user', 'assistant']
+    text: str = Field(min_length=1, max_length=1000)
+
+
+class DesktopQuestion(Input):
+    message: str = Field(min_length=1, max_length=2000)
+    model_profile_id: str = Field(min_length=1, max_length=100)
+    skill_ids: list[str] = Field(default_factory=list, max_length=5)
+    analysis_depth: Literal['quick', 'deep']
+    web_search: bool = Field(default=False, strict=True)
+    academic_search: bool = Field(default=False, strict=True)
+    passages: list[DesktopPassage] = Field(default_factory=list, max_length=10)
+    history: list[DesktopHistory] = Field(default_factory=list, max_length=6)
+
+
 class TurnInput(Input):
+    academic_search: bool = Field(default=False, strict=True)
+    web_search: bool = Field(default=False, strict=True)
     skill_ids: list[str] | None = Field(default=None, max_length=5)
     message: str=Field(min_length=1,max_length=2000)
     request_id: UUID
@@ -62,6 +96,16 @@ def chat_service(services=Depends(get_services)):
 
 
 def public_error(error):
+    database_error = error.orig if isinstance(error, OperationalError) else error
+    if isinstance(database_error, sqlite3.OperationalError):
+        # Extended SQLite codes such as BUSY_SNAPSHOT share the low byte.
+        code = getattr(database_error, 'sqlite_errorcode', 0)
+        if (code & 0xFF) == sqlite3.SQLITE_BUSY:
+            return HTTPException(
+                status_code=503,
+                detail={'code': 'knowledge_db_busy', 'message': '文献数据库正忙，请稍后重新发送。'},
+                headers={'Retry-After': str(DB_BUSY_RETRY_SECONDS)},
+            )
     if isinstance(error,(KnowledgeChatNotFound,KnowledgeNotFound)): return HTTPException(404,detail='文献或会话不可用。')
     if isinstance(error,KnowledgeChatConflict): return HTTPException(409,detail='会话状态已变化，请刷新后重试。')
     if isinstance(error,(KnowledgeChatValidationError,ValueError)): return HTTPException(422,detail='文献范围或请求参数无效。')
@@ -74,6 +118,29 @@ async def call(fn,*args,**kwargs):
         mapped=public_error(error)
         if mapped: raise mapped from None
         raise
+
+
+@router.post('/search')
+async def search_sources(body: SearchInput, s=Depends(chat_service)):
+    if not body.message.strip() or not (body.web_search or body.academic_search):
+        raise HTTPException(422, detail='请提供检索词并启用至少一种来源。')
+    batch = await s.external_sources(body.message, body.web_search, body.academic_search)
+    return batch.desktop()
+
+
+@router.post('/desktop-answer')
+async def desktop_answer(body: DesktopQuestion, s=Depends(chat_service)):
+    """Approved local excerpts never become a server conversation or library."""
+    from great_agent.adapters.model_provider import ModelProviderError, ModelContextBudgetError
+    if not body.message.strip():
+        raise HTTPException(422, detail='请输入文献问题。')
+    await call(s.validate_profile, body.model_profile_id)
+    try:
+        return await s.desktop_answer(**body.model_dump())
+    except ModelContextBudgetError:
+        raise HTTPException(422, detail='文献或技能超出模型上下文，请减少所选内容。') from None
+    except (TimeoutError, ModelProviderError):
+        raise HTTPException(502, detail='文献模型超时或回答未通过核验。') from None
 
 
 @router.get('/model-profiles')
@@ -133,6 +200,8 @@ async def send(conversation_id:UUID,body:TurnInput,request:Request,s=Depends(cha
             event=await request.receive()
             if event['type']=='http.disconnect': return
     generation=asyncio.create_task(s.send_message(str(conversation_id),body.message,str(body.request_id),
+        **({'web_search': True} if body.web_search else {}),
+        **({'academic_search': True} if body.academic_search else {}),
         analysis_depth=body.analysis_depth, **({"skill_ids": body.skill_ids} if body.skill_ids is not None else {})))
     monitor=asyncio.create_task(disconnected())
     try:
@@ -167,7 +236,15 @@ async def events(conversation_id:UUID,request:Request,last_event_id:str|None=Hea
     async def stream():
         nonlocal after
         while not await request.is_disconnected():
-            rows=await call(s.repository.events,str(conversation_id),after)
+            try:
+                rows = await call(s.repository.events, str(conversation_id), after)
+            except HTTPException as error:
+                # Headers have already been sent. Keep the cursor for the next poll.
+                if error.status_code != 503:
+                    return
+                yield ': keepalive\n\n'
+                await asyncio.sleep(DB_BUSY_RETRY_SECONDS)
+                continue
             for row in rows:
                 after=row['id']
                 yield f"id: {after}\nevent: {row['kind']}\ndata: {json.dumps(row['data'],ensure_ascii=False)}\n\n"

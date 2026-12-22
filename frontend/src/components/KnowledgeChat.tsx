@@ -4,6 +4,7 @@ import { ApiError } from '../api/client'
 import { knowledgeChatApi, knowledgeConversationEventsUrl, uniqueCitationPages } from '../api/knowledgeChat'
 import type { KnowledgeBinding, KnowledgeCitation, KnowledgeConversation, KnowledgeFormulaTranscription, KnowledgeMessage, KnowledgeModelProfile, KnowledgeRetrievalSummary, KnowledgeSourceSelection } from '../api/knowledgeChat'
 import type { RenamedTitle } from '../api/types'
+import type { WebCitation } from '../api/knowledgeChat'
 import { publicRetrieval, retrievalLabel, terminalKnowledgeStages, watchKnowledgeProgress } from '../monitoring/knowledgeProgress'
 import { MarkdownContent } from './MarkdownContent'
 import { ModelStream } from './ModelStream'
@@ -29,6 +30,26 @@ function readDraft(key: string) { try { return sessionStorage.getItem(`knowledge
 function writeDraft(key: string, value: string) { draftStore.set(key, value); try { sessionStorage.setItem(`knowledge-draft:${key}`, value) } catch { /* Draft stays in memory when storage is unavailable. */ } }
 function readDepth(key: string): 'quick' | 'deep' { try { return sessionStorage.getItem(`knowledge-depth:${key}`) === 'deep' ? 'deep' : 'quick' } catch { return 'quick' } }
 function writeDepth(key: string, value: 'quick' | 'deep') { try { sessionStorage.setItem(`knowledge-depth:${key}`, value) } catch { /* Optional preference storage. */ } }
+
+function WebReference({ source }: { source: WebCitation }) {
+  let url: URL
+  try { url = new URL(source.url) } catch { return null }
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.port ||
+    source.host !== url.hostname || !/^(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+$/.test(url.hostname) ||
+    /\.(local|localhost|internal|lan|home|arpa)$/.test(url.hostname)) return null
+  const academic = source.type === 'academic_citation'
+  if (academic && (!/^A[1-4]$/.test(source.source_id) || url.protocol !== 'https:' || !['doi.org','openalex.org'].includes(url.hostname))) return null
+  if (!academic && !/^W[1-5]$/.test(source.source_id)) return null
+  const label = academic ? '学术论文' : '网页来源'
+  return <div className={'kw-web-source' + (academic ? ' kw-paper-source' : '')}>
+    <small className="kw-kind">{label}</small>
+    <a href={url.href} target="_blank" rel="noopener noreferrer" title={url.href}>[{source.source_id}] {source.title} ↗</a>
+    <small>{academic ? ['OpenAlex', source.authors, source.venue, source.published_at, source.doi && 'DOI ' + source.doi].filter(Boolean).join(' · ')
+      : source.host + (source.published_at ? ' · 发布于 ' + source.published_at : '')} · 检索于 {new Date(source.retrieved_at).toLocaleDateString()}</small>
+    {source.snippet ? <details><summary>{academic ? '论文摘要' : '搜索摘要'}</summary><p>{source.snippet}</p></details>
+      : <small>仅有题录，未获取摘要。</small>}
+  </div>
+}
 
 function validFormula(value: unknown, citation: KnowledgeCitation): value is KnowledgeFormulaTranscription {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -71,6 +92,8 @@ interface Props {
 export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chatId, binding, profiles, onModelChange, onRestoreBinding, onCreated, onSource, newDraftId = 'new', onUpdated, onNew, onTitleRenamed, documentTitles }: Props) {
   const { titles, rememberTitle } = useTitleEdits()
   const [conversation, setConversation] = useState<KnowledgeConversation | null>(null)
+  const [searchOn, setSearchOn] = useState(false)
+  const [academicOn, setAcademicOn] = useState(false)
   const skills = useSkillSelection('knowledge', chatId, baseId + ':' + newDraftId)
   const [draft, setDraft] = useState(() => readDraft(`${baseId}:${chatId ?? newDraftId}`))
   const [analysisDepth, setAnalysisDepth] = useState<'quick' | 'deep'>(() => readDepth(`${baseId}:${chatId ?? newDraftId}`))
@@ -104,6 +127,13 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
   const composer = useRef<HTMLFormElement | null>(null)
   const onUpdatedRef = useRef(onUpdated)
   const profile = profiles.find(item => item.id === binding.model_profile_id)
+  const capabilities = Array.isArray(profile?.capabilities) ? profile.capabilities : []
+  const privateSearch = conversation?.visibility !== 'shared' && !!profile?.configured
+  const canSearch = privateSearch && capabilities.includes(baseId ? 'joint_search' : 'web_search')
+  const canAcademic = privateSearch && capabilities.includes('academic_search')
+  const webSearch = canSearch && searchOn
+  const academicSearch = canAcademic && academicOn
+  const searching = webSearch || academicSearch
 
   useEffect(() => { onUpdatedRef.current = onUpdated }, [onUpdated])
   useEffect(() => {
@@ -116,6 +146,8 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
       return () => controller.abort()
     }
     identity.current = key
+    setSearchOn(false)
+    setAcademicOn(false)
     requestGeneration.current++
     latestRequestId.current = undefined
     const controller = new AbortController(); scope.current = controller
@@ -191,7 +223,7 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
     const message = messageOverride ?? draft.trim()
     if (skills.busy || skills.error || loading || busy || conversation?.active_run_id || !message || !canAnswer) return
     const controller = new AbortController(), owner = identity.current
-    const bindingKey = JSON.stringify({ ...binding, analysis_depth: analysisDepth, skill_ids: skills.ids })
+    const bindingKey = JSON.stringify({ ...binding, analysis_depth: analysisDepth, skill_ids: skills.ids, webSearch, academicSearch })
     const requestId = retry.current?.message === message && retry.current.binding === bindingKey ? retry.current.requestId : crypto.randomUUID()
     const generation = ++requestGeneration.current
     latestRequestId.current = requestId
@@ -216,7 +248,7 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
         current.current = chat; setConversation(chat); onSource(null)
       }
       turn.current = { controller, requestId, conversationId: chat.id, message }
-      const result = await knowledgeChatApi.send(chat.id, message, requestId, controller.signal, analysisDepth, skills.ids)
+      const result = await knowledgeChatApi.send(chat.id, message, requestId, controller.signal, analysisDepth, skills.ids, webSearch, academicSearch)
       if (controller.signal.aborted || identity.current !== owner || result.conversation_id !== chat.id || result.request_id !== requestId) return
       const updated = { ...chat, title: result.conversation_title || chat.title, active_run_id: null, stage: result.status, retrieval_summary: result.retrieval_summary, messages: [...chat.messages.filter(item => item.request_id !== requestId && item.id !== result.user_message?.id && item.id !== result.assistant_message?.id), ...[result.user_message, result.assistant_message].filter(item => item != null)] }
       onUpdatedRef.current?.(updated)
@@ -278,12 +310,18 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
     finally { if (!signal?.aborted && identity.current === owner) setTesting(false) }
   }
   const modelRequestId = streamRequestId ?? [...(conversation?.messages ?? [])].reverse().find(message => message.role === 'user')?.request_id
+  // Keep a single alert when the failed assistant message already contains the API error.
+  const savedFailure = error && errorRequestId && conversation?.messages.find(message =>
+    message.request_id === errorRequestId && message.role === 'assistant' && message.status === 'failed'
+    && message.blocks.length === 1 && message.blocks[0].type === 'text' && message.blocks[0].text === error)
+  const turnAlert = error && errorRequestId && <Alert type="error" title={`本轮回答未完成：${error}`} role="alert" />
   // Older servers attach the directory action before updating the generic mode.
   const retrievalMode = retrieval?.action === 'zotero_collections' ? 'zotero_tools' : retrieval?.mode ?? mode
   const title = (conversation && (titles.get(conversation.id) ?? conversation.custom_title ?? conversation.title)) || '新对话'
 
   function resultHeading(chat: KnowledgeConversation, message: KnowledgeMessage) {
-    const name = (message.can_rename !== false && (titles.get(message.id) ?? message.custom_title)) || '文献回答'
+    const name = (message.can_rename !== false && (titles.get(message.id) ?? message.custom_title))
+      || (message.blocks.some(block => block.type === 'web_citation' || block.type === 'academic_citation') ? (baseId ? '联合检索回答' : '联网回答') : baseId ? '文献回答' : 'GREAT 回答')
     const canRename = chat.can_rename !== false && message.can_rename !== false && message.role === 'assistant' && message.status === 'completed'
     return <div className="rename-title-row">
       <h3>{name}{message.status !== 'completed' && <Tag>{stageLabels[message.status] ?? message.status}</Tag>}</h3>
@@ -310,16 +348,51 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
     {error && !errorRequestId && <Alert type="error" title={error} role="alert" />}
     <div className="kw-messages" ref={messageList} aria-live="polite" aria-busy={loading || busy}>
       {loading && <p role="status">正在恢复文献对话…</p>}
-      {conversation?.messages.map(message => <article key={message.id} className={`kw-message kw-message-${message.role}`} aria-label={message.role === 'user' ? '你的问题' : '文献回答'}>{message.role !== 'user' && resultHeading(conversation, message)}{message.blocks.map((block, index) => block.type === 'text' ? message.role === 'user' ? <p className="kw-literal" key={index}>{block.text}</p> : <MarkdownContent key={index} className={index === 0 && block.text.startsWith("核心结论：") ? "kw-core-conclusion" : undefined}>{block.text}</MarkdownContent> : <button className="kw-citation" key={index} onClick={() => onSource({ conversationId: conversation.id, messageId: message.id, citation: block })}><span>[{block.source_id}]</span><span>{(block.available === false ? undefined : documentTitles?.get(block.document_id)) ?? (block.title || block.filename)}<small>{uniqueCitationPages(block.locations).map(location => `第 ${location.page_label || location.page_index + 1} 页`).join('、') || '文字来源'} · 查看原文证据</small></span></button>)}{messageFormulas(message).map(([key, { formula, citation, number }]) => <section key={key} className="kw-original-formula" aria-label={`原文公式 (${number})`}>
+      {!loading && !busy && !conversation?.messages.length && !activeId && !error && <div className="research-welcome">
+        <span className="great-mark" aria-hidden="true" />
+        <h2>{baseId ? '想查阅哪些文献？' : '向 GREAT 提问'}</h2>
+        <p>{baseId ? '选择文献和检索范围，提问后可从回答中的引用回到原文。' : '可以直接提问，也可以开启联网搜索，查看回答引用的网页。'}</p>
+      </div>}
+      {conversation?.messages.map(message => <article key={message.id} className={`kw-message kw-message-${message.role}`} aria-label={message.role === 'user' ? '你的问题' : '文献回答'}>{message.role !== 'user' && resultHeading(conversation, message)}
+        {message === savedFailure ? turnAlert : message.blocks.map((block, index) => {
+          if (block.type === 'web_citation' || block.type === 'academic_citation') return <WebReference key={index} source={block} />
+          if (block.type === 'text') {
+            if (message.role === 'user') return <p className="kw-literal" key={index}>{block.text}</p>
+            return <div className="kw-answer-body" key={index}>
+              <MarkdownContent sourcesOnly={!baseId || !!block.search_info || message.blocks.some(b => b.type === 'web_citation' || b.type === 'academic_citation')}
+                className={index === 0 && block.text.startsWith('核心结论：') ? 'kw-core-conclusion' : undefined}>{block.text}</MarkdownContent>
+              {block.search_info?.notices.filter(n => !block.text.includes(n)).map(n => <small key={n} className="kw-search-note">{n}</small>)}
+              {block.search_info && Object.keys(block.search_info.queries).length > 0 && <details className="kw-search-terms">
+                <summary>查看检索词</summary>
+                {Object.entries(block.search_info.queries).map(([k, v]) => <div key={k}><b>{k === 'academic' ? 'OpenAlex' : '智谱'}</b> {v}</div>)}
+              </details>}
+            </div>
+          }
+          return <button className="kw-citation" key={index}
+            onClick={() => onSource({ conversationId: conversation.id, messageId: message.id, citation: block })}>
+            <span>[{block.source_id}]</span>
+            <span>{(block.available === false ? undefined : documentTitles?.get(block.document_id)) ?? (block.title || block.filename)}
+              <small>{uniqueCitationPages(block.locations).map(location => `第 ${location.page_label || location.page_index + 1} 页`).join('、') || '文字来源'} · 知识库文献 · 查看原文证据</small>
+            </span>
+          </button>
+        })}
+        {messageFormulas(message).map(([key, { formula, citation, number }]) => <section key={key} className="kw-original-formula" aria-label={`原文公式 (${number})`}>
         <p className={formula.status === 'locally_reviewed' ? 'kw-hint' : 'kw-warning'}>原文公式 ({number}) · {formula.status === 'locally_reviewed' ? '已本地核对' : formula.model === 'local_pdf_text_v1' ? '本地提取，需核对原页' : '机器转录，需核对原页'}</p>
         <MarkdownContent>{`$$\n${formula.latex}\n$$`}</MarkdownContent>
         <Button size="small" type="link" onClick={() => onSource({ conversationId: conversation.id, messageId: message.id, citation, pageIndex: formula.page_index })}>[{citation.source_id}] · 第 {formula.page_index + 1} 页 · 核对原文</Button>
-      </section>)}{message.role === 'assistant' && message.status === 'completed' && <ZoteroReportSave text={message.blocks.map(block => block.type === 'text' ? block.text : `[${block.source_id}] ${block.title || block.filename} · ${uniqueCitationPages(block.locations).map(p => `第 ${p.page_label || p.page_index + 1} 页`).join('、')}`).join('\n\n')} />}</article>)}
+      </section>)}
+      {message.role === 'assistant' && message.status === 'completed' && <ZoteroReportSave text={message.blocks.map(block => {
+        if (block.type === 'text') return block.text
+        if (block.type === 'web_citation' || block.type === 'academic_citation') return `[${block.source_id}] ${block.title} · ${block.url}`
+        return `[${block.source_id}] ${block.title || block.filename} · ${uniqueCitationPages(block.locations).map(p => `第 ${p.page_label || p.page_index + 1} 页`).join('、')}`
+      }).join('\n\n')} />}
+      </article>)}
       {pendingQuestion && pendingQuestion.baseId === baseId && pendingQuestion.chatId === chatId && !conversation?.messages.some(message => message.role === 'user' && message.request_id === pendingQuestion.requestId) && <article className="kw-message kw-message-user" aria-label="你的问题"><p className="kw-literal">{pendingQuestion.text}</p>{busy && <small className="kw-hint">等待回答</small>}</article>}
-      {error && errorRequestId && <Alert type="error" title={`本轮回答未完成：${error}`} role="alert" />}
+      {!savedFailure && turnAlert}
       {!['zotero_tools', 'zotero_research', 'skill_status'].includes(retrievalMode ?? '') && conversationId && (modelRequestId || activeId) && <ModelStream
         key={`${conversationId}:${modelRequestId ?? activeId}:${streamAttempt}`}
         url={knowledgeConversationEventsUrl(conversationId)}
+        sourcesOnly={!baseId || searching || ['joint_search','web_search','academic_search'].includes(retrievalMode ?? '')}
         requestId={modelRequestId}
         runId={modelRequestId ? undefined : activeId ?? undefined}
         active={busy || !!activeId}
@@ -332,7 +405,8 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
         {conversationId && retrieval.run_id && retrieval.zotero_research && <ZoteroResearchResults key={retrieval.run_id} conversationId={conversationId} runId={retrieval.run_id} />}
       </>}
     </>}
-    {!['skill_status', 'zotero_tools', 'zotero_research', 'general'].includes(retrievalMode ?? '') && (busy || conversation?.active_run_id || retrieval) && <p role="status" className={busy || conversation?.active_run_id ? 'kw-progress' : 'kw-hint kw-retrieval-summary'}>{retrieval ? `${retrieval.mode === 'full_document' ? '' : busy || conversation?.active_run_id ? stage === 'generating' ? '正在生成回答，已检索' : '正在检索' : '本轮检索'}${retrievalLabel(retrieval)}` : '正在处理请求…'}</p>}
+    {['web_search', 'academic_search', 'joint_search'].includes(retrievalMode ?? '') && (busy || activeId) && <p role="status" className="kw-progress">{stage === 'generating' ? '正在核对来源并生成回答…' : retrievalMode === 'joint_search' ? '正在联合检索文献和外部资料…' : '正在联网搜索…'}</p>}
+    {!['skill_status', 'zotero_tools', 'zotero_research', 'general', 'web_search', 'academic_search', 'joint_search'].includes(retrievalMode ?? '') && (busy || conversation?.active_run_id || retrieval) && <p role="status" className={busy || conversation?.active_run_id ? 'kw-progress' : 'kw-hint kw-retrieval-summary'}>{retrieval ? `${retrieval.mode === 'full_document' ? '' : busy || conversation?.active_run_id ? stage === 'generating' ? '正在生成回答，已检索' : '正在检索' : '本轮检索'}${retrievalLabel(retrieval)}` : '正在处理请求…'}</p>}
     {retrievalMode === 'lexical_degraded' && retrieval?.available !== false && !retrieval?.semantic_coverage &&
       <p className="kw-warning">语义索引暂不可用，本轮使用关键词检索</p>}
     </div>
@@ -340,7 +414,19 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
     <form className="kw-composer" ref={composer} onSubmit={event => { event.preventDefault(); void send() }}>
       <Input.TextArea aria-label="文献问题" placeholder="直接提问，或查询 Zotero 文献库…" autoFocus={!chatId} value={draft} maxLength={2000} autoSize={{ minRows: 2, maxRows: 6 }} onChange={event => edit(event.target.value)} onKeyDown={event => handleChatKeyDown(event, edit)} />
       <div className="kw-composer-actions">
-        <Button type="text" size="small" aria-label="Zotero 快捷查询" disabled={loading || busy || !!conversation?.active_run_id} onClick={() => edit('查看已连接 Zotero 文献库的目录结构')}>Zotero</Button>
+        <Button size="small" type="text" aria-label="联网搜索" className="kw-search-toggle" aria-pressed={webSearch}
+          disabled={!canSearch || loading || busy || !!conversation?.active_run_id} onClick={() => setSearchOn(value => !value)}
+          title={canSearch ? '用当前问题前 70 字生成智谱检索词' : '需要个人对话和支持联网搜索的服务'}>
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg>
+          联网搜索
+        </Button>
+        <Button size="small" type="text" aria-label="学术搜索" className="kw-search-toggle kw-paper-toggle" aria-pressed={academicSearch}
+          disabled={!canAcademic || loading || busy || !!conversation?.active_run_id} onClick={() => setAcademicOn(value => !value)}
+          title={canAcademic ? '用 OpenAlex 检索学术论文' : '需要个人对话和支持 OpenAlex 的服务'}>
+          <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="m2 9 10-5 10 5-10 5zM6 11v6q6 4 12 0v-6M22 9v7"/></svg>
+          学术搜索
+        </Button>
+        <Button type="text" size="small" aria-label="Zotero 快捷查询" disabled={loading || busy || !!conversation?.active_run_id} onClick={() => { setSearchOn(false); setAcademicOn(false); edit('查看已连接 Zotero 文献库的目录结构') }}>Zotero</Button>
         <SkillSelector selection={skills} disabled={loading || busy || !!conversation?.active_run_id} />
         <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [binding.model_profile_id], items: [...profiles.map(item => ({ key: item.id, label: `${item.name}${item.configured ? '' : '（未配置）'}`, disabled: !item.configured })), { type: 'divider' as const }, { key: '__test_connection', label: testing ? '正在测试连接…' : '测试连接', disabled: testing || !profile }], onClick: ({ key }) => { if (key === '__test_connection') void testModel(); else onModelChange(key) } }}>
           <Button className="kw-model-button" type="text" size="small" aria-label="回答模型" disabled={busy || loading}><span>{profile?.name || '选择模型'}</span><span aria-hidden="true">⌄</span></Button>
@@ -350,6 +436,7 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
         </Dropdown>
         {busy || conversation?.active_run_id ? <Button className="kw-stop-button" danger aria-label="停止生成" onClick={() => void cancel()}><span aria-hidden="true">■</span></Button> : <Button className="kw-send-button" aria-label="发送" type="primary" htmlType="submit" disabled={skills.busy || !!skills.error || loading || !canAnswer || !draft.trim()}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5m-6 6 6-6 6 6" /></svg></Button>}
       </div>
+      {searching && <small className="kw-search-notice">仅用当前问题前 70 字生成检索词，发送给{[webSearch && '智谱', academicSearch && 'OpenAlex'].filter(Boolean).join('和')}。检索时不附带历史或文献。</small>}
     </form>
   </section>
 }

@@ -51,7 +51,12 @@ class UsageStore:
                 account TEXT, run_id TEXT, conversation_id TEXT, model TEXT, provider TEXT,
                 skills TEXT NOT NULL, status TEXT NOT NULL, http_status INTEGER,
                 input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER,
-                first_ms REAL, elapsed_ms REAL, finish_reason TEXT, usage_json TEXT)''')
+                first_ms REAL, elapsed_ms REAL, finish_reason TEXT, usage_json TEXT, source TEXT)''')
+            # 老记录没有可验证的客户端信息。并发启动时加锁后重查，避免重复迁移。
+            if not any(r['name'] == 'source' for r in db.execute('PRAGMA table_info(model_usage_calls)')):
+                db.execute('BEGIN IMMEDIATE')
+                if not any(r['name'] == 'source' for r in db.execute('PRAGMA table_info(model_usage_calls)')):
+                    db.execute('ALTER TABLE model_usage_calls ADD COLUMN source TEXT')
             db.execute('CREATE INDEX IF NOT EXISTS ix_model_usage_started ON model_usage_calls(started)')
             if first_install and db.execute("SELECT 1 FROM sqlite_master WHERE name='research_model_calls'").fetchone():
                 # Import only once, before live capture starts, keyed by immutable
@@ -91,11 +96,23 @@ class UsageStore:
         ident = uuid4().hex
         with self.db() as db:
             db.execute('''INSERT INTO model_usage_calls
-                (id,started,module,account,run_id,conversation_id,model,provider,skills,status)
-                VALUES (?,?,?,?,?,?,?,?,?,?)''', (ident, datetime.now(timezone.utc).isoformat(),
+                (id,started,module,account,run_id,conversation_id,model,provider,skills,status,source)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)''', (ident, datetime.now(timezone.utc).isoformat(),
                 meta.get('module', 'workbench'), meta.get('account'), meta.get('run_id'), meta.get('conversation_id'),
-                payload.get('model'), host, json.dumps(meta.get('skills', []), ensure_ascii=False), 'running'))
+                payload.get('model'), host, json.dumps(meta.get('skills', []), ensure_ascii=False),
+                'running', meta.get('source')))
         return ident
+
+    def record_local(self, user_id, username, call, module='knowledge'):
+        """Only local Ollama calls take this path. A retry reuses its immutable ID."""
+        with self.db() as db:
+            db.execute('''INSERT INTO model_usage_calls
+                (id,started,module,account,source,model,provider,skills,status,
+                 input_tokens,output_tokens,first_ms,elapsed_ms)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING''',
+                (f'ollama:{user_id}:{call.id.hex}', call.started.astimezone(timezone.utc).isoformat(),
+                 module, username, 'desktop', call.model, 'Ollama', '[]', call.status,
+                 call.input_tokens, call.output_tokens, call.first_ms, call.elapsed_ms))
 
     def finish(self, ident, state, status, http_status=None):
         usage = state.get('usage') or {}
@@ -105,6 +122,8 @@ class UsageStore:
         output = number(usage.get('completion_tokens', usage.get('output_tokens')))
         details = usage.get('prompt_tokens_details') or usage.get('input_tokens_details') or {}
         cached = number(details.get('cached_tokens')) if isinstance(details, dict) else None
+        if cached is None:
+            cached = number(usage.get('prompt_cache_hit_tokens'))
         if cached is not None and (prompt is None or cached > prompt):
             cached = None
         with self.db() as db:
@@ -179,6 +198,9 @@ class UsageMiddleware:
         module = 'knowledge' if '/knowledge/' in path else 'research' if '/research/' in path else 'workbench'
         parts = path.split('/')
         conversation = next((parts[i+1] for i,x in enumerate(parts[:-1]) if x in ('conversations','sessions')), None)
-        with usage_scope(store=self.store, module=module, account=state.get('web_auth_username') or None,
+        # 客户端标记只用于统计。身份与权限始终由登录会话提供。
+        tags = [v for k, v in scope.get('headers', ()) if k.lower() == b'x-great-client']
+        source = 'desktop' if tags == [b'desktop'] else 'web' if not tags or tags == [b'web'] else None
+        with usage_scope(store=self.store, module=module, source=source, account=state.get('web_auth_username') or None,
                          conversation_id=conversation):
             await self.app(scope, receive, send)

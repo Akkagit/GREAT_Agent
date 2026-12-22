@@ -100,6 +100,27 @@ def test_mcp_api_admin_configuration_owner_isolation_and_allowlist(mcp_app):
         assert client.post(root,json={'name':'No','endpoint':'https://example.com/mcp'}).status_code==403
 
 
+def test_preview_never_stores_or_grants(mcp_app):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from great_agent.api.skills import identity, Account
+    calls = []
+    def probe(*args):
+        calls.append(args)
+        return nullcontext(SimpleNamespace(discover=lambda: [{'name': 'list'}]))
+    mcp_app.state.mcp_factory = probe
+    root = '/api/v1/tool-services/mcp'
+    body = dict(name='test', endpoint='https://tools.example/mcp', token='fixture')
+    with TestClient(mcp_app) as client:
+        assert client.post(root+'/preview', json=body).json() == {'count': 1}
+        assert client.get(root).json()['items'] == []
+        assert client.post(root+'/preview', json={**body, 'endpoint':'http://127.0.0.1/mcp', 'allow_loopback':True}).status_code == 422
+        mcp_app.dependency_overrides[identity] = lambda: Account('member','member',False)
+        assert client.post(root+'/preview', json=body).status_code == 403
+        assert calls == [(body['endpoint'], 'fixture', False)]
+
+
 def test_pinned_transport_falls_back_only_between_validated_addresses(monkeypatch):
     import great_agent.tools.mcp_service as module
     monkeypatch.setattr(module.socket,'getaddrinfo',lambda *args,**kwargs:[(0,0,0,'',('2606:4700::1111',443)),(0,0,0,'',('1.1.1.1',443))])

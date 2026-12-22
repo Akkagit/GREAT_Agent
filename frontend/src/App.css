@@ -8,8 +8,7 @@
 @media(max-width:560px){.application-header{height:auto;min-height:64px;flex-wrap:wrap;padding-top:8px;gap:0}.application-brand small{display:none}.application-workspace-tabs{order:3;flex-basis:100%;height:43px;margin-left:0;margin-top:7px;gap:0}.application-workspace-tabs>button{flex:1}}
 .application-account{display:flex;align-items:center;gap:4px;flex-shrink:0;margin-left:auto}.application-account form{margin:0}.application-account .ant-btn{font-size:12px;padding-inline:8px}
 .application-workspace>.workbench-frame{padding-top:10px}
-.application-connectors-content{overflow:auto;padding:28px 32px}.application-connectors-content>.connector-center{width:100%;max-width:1080px;margin:0 auto;padding-bottom:32px}
-@media(max-width:760px){.application-connectors-content{padding:20px 16px}.application-workspace-tabs>button{white-space:nowrap;font-size:12px}}
+@media(max-width:760px){.application-workspace-tabs>button{white-space:nowrap;font-size:12px}}
 .experiment-home{padding:18px 16px}.experiment-home h1{font-size:17px;margin-bottom:20px}.experiment-defaults{margin:0 0 24px;font-size:13px}.experiment-defaults>div{display:flex;justify-content:space-between;gap:12px;margin:14px 0}.experiment-defaults dt{color:var(--muted)}.experiment-defaults dd{margin:0}
 @media(max-width:1200px){.application-local{display:none}.application-header{gap:12px}.application-workspace-tabs{margin-left:8px;gap:4px}.application-workspace-tabs>button{padding-inline:9px}}
 @media(max-width:760px){.application-header{height:auto;min-height:64px;flex-wrap:wrap;padding-top:8px;gap:0}.application-workspace-tabs{order:3;flex-basis:100%;height:43px;margin-left:0;margin-top:7px;gap:0}.application-workspace-tabs>button{flex:1}}

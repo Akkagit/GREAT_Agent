@@ -104,6 +104,7 @@ def test_historical_import_once_preserves_unknown_fields(tmp_path):
     rows=store.rows('2000','2100')
     assert len(rows)==1 and rows[0]['input_tokens']==100
     assert rows[0]['account'] is None and rows[0]['first_ms'] is None
+    assert rows[0]['source'] is None
     assert summary(rows)['success_rate'] is None
 
 
@@ -118,3 +119,68 @@ async def test_cancelled_stream_keeps_received_usage(tmp_path):
             await tracked_send(None,httpx.Request('POST','https://fixture.invalid',json={'model':'test'}),cancelled)
     row=store.rows('2000','2100')[0]
     assert row['status']=='cancelled' and row['input_tokens']==10 and row['first_ms'] is not None
+
+
+def test_add_source_to_existing_ledger_without_rewriting_history(tmp_path):
+    path = tmp_path / 'old.db'
+    store = UsageStore(path)
+    ident = store.start({'module':'research'}, {'model':'before'}, 'test')
+    with store.db() as db:
+        db.execute('ALTER TABLE model_usage_calls DROP COLUMN source')
+    UsageStore(path)
+    rows = UsageStore(path).rows('2000', '2100')
+    assert len(rows) == 1 and rows[0]['id'] == ident and rows[0]['source'] is None
+
+
+def test_combined_usage_session_bound_and_csv(root):
+    import csv
+    import io
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from great_agent.web_auth import install_web_auth
+    from great_agent.api.usage import router
+    from great_agent.monitoring.usage import UsageMiddleware, context
+    from test_multi_account_auth import ORIGIN, PASSWORD, MEMBER_PASSWORD
+    app = FastAPI()
+    app.state.settings = SimpleNamespace(web_auth_enabled=True)
+    store = app.state.usage_store = UsageStore(root/'calls.db')
+    app.add_middleware(UsageMiddleware, store=store)
+    install_web_auth(app, root)
+    app.include_router(router)
+
+    @app.get('/api/v1/knowledge/probe')
+    def probe():
+        key = store.start(context.get(), {'model':'shared'}, 'test')
+        store.finish(key, {'clock': time.monotonic()}, 'succeeded')
+        return {'ok': True}
+
+    desktop = {'X-GREAT-Client':'desktop'}
+    call = dict(id=str(uuid4()), started=datetime.now(timezone.utc).isoformat(),
+                model='qwen3:8b', status='succeeded', first_ms=22, elapsed_ms=201,
+                input_tokens=15, output_tokens=8)
+    path = '/api/v1/usage/desktop'
+    with TestClient(app, base_url=ORIGIN, headers={'Origin': ORIGIN}) as client:
+        assert client.post(path, headers=desktop, json=call).status_code == 401
+        assert client.post('/api/v1/auth/login',json={'username':'owner','password':PASSWORD}).is_success
+        assert client.post('/api/v1/auth/users',json={'username':'alice','password':MEMBER_PASSWORD,
+                                                     'current_password':PASSWORD}).is_success
+        with TestClient(app, base_url=ORIGIN, headers={'Origin':ORIGIN}) as member:
+            assert member.post('/api/v1/auth/login',json={'username':'alice','password':MEMBER_PASSWORD}).is_success
+            assert member.get('/api/v1/admin/usage',headers=desktop).status_code == 403
+            assert member.get('/api/v1/knowledge/probe').is_success
+            assert member.get('/api/v1/knowledge/probe',headers=desktop).is_success
+            assert member.post(path,json=call).status_code == 403
+            for extra in [{'account':'owner'}, {'prompt':'secret'}, {'input_tokens':-1}, {'first_ms':400}]:
+                assert member.post(path,headers=desktop,json={**call,**extra}).status_code == 422
+            for _ in range(2):
+                assert member.post(path,headers=desktop,json=call).json() == {'ok':True}
+        data = client.get('/api/v1/admin/usage?account=alice').json()
+        assert data['summary']['requests'] == data['groups']['account'][0]['requests'] == 3
+        assert sorted(r['source'] for r in data['items']) == ['desktop','desktop','web']
+        assert data['summary']['input_tokens'] == 15 and data['summary']['output_tokens'] == 8
+        text = client.get('/api/v1/admin/usage?export=true').content.decode('utf-8-sig')
+        rows = list(csv.DictReader(io.StringIO(text)))
+        assert sorted(r['来源'] for r in rows) == ['桌面版','桌面版','网页版']

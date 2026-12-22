@@ -32,6 +32,21 @@ def env(tmp_path):
     engine.dispose()
 
 
+def test_idle_workers_do_not_compete_for_chat_write_lock(env):
+    from great_agent.research.repository import ResearchRepository
+
+    _, knowledge, _, _, _, _, sessions = env
+    research = ResearchRepository(sessions)
+    engine = sessions.kw['bind']
+    with engine.connect() as writer:
+        writer.exec_driver_sql('BEGIN IMMEDIATE')
+        with engine.connect() as waiter:
+            waiter.exec_driver_sql('PRAGMA busy_timeout=10')
+        assert knowledge.claim_job('ingestion') is None
+        assert research.recover_expired() == 0
+        assert research.claim_next('worker') is None
+
+
 def evidence_for(repo, snapshot):
     chunk = repo.search_snapshot(snapshot, 'ambiguity')['items'][0]
     body = chunk['text']

@@ -38,7 +38,7 @@ export function MCPServices({ manage = false }: { manage?: boolean }) {
       <Button disabled={!tool || busy} onClick={() => void run(async () => { const value: unknown = JSON.parse(args); if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('参数必须是 JSON 对象。'); const response = await extensionsApi.mcpCall(connection, tool, value as Record<string, unknown>); if (alive.current) setResult(response.notice + (response.truncated ? '（结果已截取）' : '') + '\n\n' + response.text) })}>调用读取工具</Button>
     </>}
     {result && <pre aria-label="MCP 工具结果" style={{ whiteSpace: 'pre-wrap', maxHeight: 450, overflow: 'auto', overflowWrap: 'anywhere' }}>{result}</pre>}
-    {!items.length && <p>请在技能管理的工具服务中配置 MCP 连接。</p>}
+    {!items.length && <p>请在“技能管理 → 连接中心 → 其他连接方式”中配置远程 MCP 服务。</p>}
     {manage && admin && <form className="zotero-form" onSubmit={event => { event.preventDefault(); void run(async () => { await extensionsApi.mcpCreate({ name, endpoint, token, allow_loopback: local, allowed: [] }); setToken(''); setName(''); setEndpoint(''); await refresh() }) }}>
       <h3>添加 HTTP MCP 服务</h3><label>服务名称<Input aria-label="MCP 服务名称" required value={name} disabled={busy} maxLength={100} onChange={e => setName(e.target.value)} /></label>
       <label>服务地址<Input aria-label="MCP 服务地址" required value={endpoint} disabled={busy} placeholder="https://service.example/mcp" onChange={e => setEndpoint(e.target.value)} /></label>

@@ -499,10 +499,15 @@ class KnowledgeRepository:
 
     def claim_job(self, owner_id):
         _string(owner_id, "owner", 128)
+        # Idle polls share the database with chat. Recheck under the write
+        # lock before claiming, since another worker may have taken the job.
+        queued = select(Job).where(Job.status == "queued")
+        with self.sessions() as session:
+            if not session.scalar(select(queued.exists())):
+                return None
         with self.sessions.begin() as session:
             self._begin(session)
-            job = session.scalar(select(Job).where(Job.status == "queued")
-                                 .order_by(Job.created_at, Job.id).limit(1))
+            job = session.scalar(queued.order_by(Job.created_at, Job.id).limit(1))
             if job is None:
                 return None
             job.status, job.owner_id, job.started_at = "parsing", owner_id, utc_now()

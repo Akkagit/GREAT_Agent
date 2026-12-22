@@ -1,6 +1,8 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from great_agent import __version__
 from great_agent.frontend_delivery import FrontendStaticFiles
+from great_agent.public_site import install_public_site
 from contextlib import asynccontextmanager, suppress
 import asyncio
 import mimetypes
@@ -79,7 +81,7 @@ def create_app(
                 if knowledge is not None:
                     await knowledge.stop()
 
-    app = FastAPI(title="GREAT Agent", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="GREAT Agent", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     from great_agent.monitoring.usage import UsageStore, UsageMiddleware
     app.state.usage_store = UsageStore(settings.database_path)
@@ -95,6 +97,8 @@ def create_app(
     if services is not None and getattr(services,'knowledge_chat_service',None) is not None:
         services.knowledge_chat_service.tool_store = app.state.tool_store
     app.add_middleware(UsageMiddleware, store=app.state.usage_store)
+    frontend_dist = settings.project_root / "frontend" / "dist"
+    public_paths = install_public_site(app, frontend_dist, settings.project_root / "data" / "releases")
     if settings.web_auth_enabled:
         from great_agent.web_auth import install_web_auth
 
@@ -102,6 +106,9 @@ def create_app(
             app, settings.project_root,
             database_path=settings.database_path.with_name("web_auth.db"),
             local_port=settings.port,
+            public_paths=public_paths,
+            registration_enabled=settings.web_registration_enabled,
+            registration_sms=settings.registration_sms,
         )
     app.include_router(diagnostics_router)
     from great_agent.api.usage import router as usage_router
@@ -277,8 +284,7 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok", "mode": "local"}
 
-    frontend_dist = settings.project_root / "frontend" / "dist"
     if frontend_dist.is_dir():
-        app.mount("/", FrontendStaticFiles(directory=frontend_dist, html=True), name="frontend")
+        app.mount("/", FrontendStaticFiles(directory=frontend_dist, html=True, home=bool(public_paths)), name="frontend")
 
     return app

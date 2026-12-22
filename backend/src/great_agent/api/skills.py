@@ -152,6 +152,13 @@ def set_selection(body: Selection, key=Depends(scope), lib=Depends(library)):
     return {"skill_ids": lib.set_selection(key, body.skill_ids)}
 
 
+@router.post("/desktop-instructions")
+def desktop_instructions(body: Selection, lib=Depends(library), account=Depends(identity)):
+    """Only the selected, enabled instructions are passed to local models. No tools or files."""
+    selected = lib.freeze(body.skill_ids)
+    return {"items": [{k: item[k] for k in ("id", "name", "instructions")} for item in selected]}
+
+
 @router.get("/{skill_id}")
 def detail(skill_id: str, lib=Depends(library), account=Depends(identity)):
     return lib.detail(skill_id)

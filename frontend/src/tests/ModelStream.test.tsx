@@ -92,6 +92,15 @@ it('hides a failed draft before its parent refreshes', async () => {
   expect(await screen.findByText(/本轮输出未完成/)).toBeInTheDocument()
 })
 
+it('closes on pre-model retrieval timeout without an extra failed-output notice', async () => {
+  const stream = connection()
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(stream.response))
+  render(<ModelStream url="/events" requestId="request" active />)
+  await act(async () => stream.push(event(1, { request_id: 'request', category: 'retrieval_timeout' }, 'failed')))
+  await waitFor(() => expect(stream.cancelled).toHaveBeenCalled())
+  expect(screen.queryByText(/本轮输出未完成/)).not.toBeInTheDocument()
+})
+
 it('does not reconnect after a permission error', async () => {
   vi.useFakeTimers()
   const fetchMock = vi.fn().mockResolvedValue(new Response('', { status: 403 }))

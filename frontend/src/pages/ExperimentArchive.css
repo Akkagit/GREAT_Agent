@@ -1,0 +1,12 @@
+.experiment-archive { overflow: auto; flex: 1; background: #faf9fc; padding: clamp(22px, 5vw, 70px) 5%; }
+.experiment-archive section { margin-inline: auto; max-width: 860px; display: grid; gap: 18px; overflow-wrap: anywhere; }
+.experiment-archive h1, .experiment-archive h2, .experiment-archive p { margin: 0; }
+.experiment-archive h1 { font-size: 28px; }
+.experiment-archive h2 { font-size: 18px; margin-top: 12px; }
+.experiment-archive p, .experiment-archive small { color: var(--muted); line-height: 1.75; }
+.experiment-archive ul { margin: 0; padding: 0; }
+.experiment-archive li { list-style: none; border-top: 1px solid var(--line); padding-block: 14px; }
+.experiment-archive a { color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
+.experiment-archive small { margin-left: 14px; }
+.archive-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.experiment-archive .ant-select { min-width: 0; width: 100%; flex: 1 1 250px; }

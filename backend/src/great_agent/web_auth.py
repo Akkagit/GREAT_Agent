@@ -19,9 +19,13 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from great_agent.web_auth_pages import render_page
+from great_agent.public_site import is_home_request, workspace_query
+from great_agent.registration_sms import SmsError, has_sms, open_sms
 
 COOKIE = "great_session"
 TTL = 8 * 60 * 60
+DESKTOP_TTL = 24 * 60 * 60
+DESKTOP_PREFIX = "desk."
 USERNAME = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 
 
@@ -40,6 +44,15 @@ def token_hash(token):
 def error_response(status, message):
     return JSONResponse({"error": {"message": message}}, status_code=status,
                         headers={"Cache-Control": "no-store"})
+
+
+def sms_error_response(error):
+    detail = {"message": error.detail, "code": error.code}
+    headers = {"Cache-Control": "no-store"}
+    if error.retry_after is not None:
+        detail["retry_after"] = error.retry_after
+        headers["Retry-After"] = str(error.retry_after)
+    return JSONResponse({"error": detail}, status_code=error.status_code, headers=headers)
 
 
 def _safe_auth_path(path):
@@ -236,17 +249,29 @@ class AuthStore:
             self.buckets[digest] = values
 
     def session(self, token, db=None):
-        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        # The prefix is part of the hashed token. A browser or probe token cannot
+        # become renewable by changing a request header or prepending "desk.".
+        if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token.removeprefix(DESKTOP_PREFIX)):
             return None
         if db is None:
             with self.connect() as connection:
                 return self.session(token, connection)
-        return db.execute("""SELECT a.* FROM account a JOIN session s
+        return db.execute("""SELECT a.*, s.expires AS session_expires FROM account a JOIN session s
             ON a.id=s.account_id AND a.version=s.version
             WHERE a.enabled=1 AND s.token=? AND s.expires>?""",
             (token_hash(token), time.time())).fetchone()
 
-    def login(self, username, password):
+    @staticmethod
+    def _issue_session(db, account_id, version, desktop):
+        token = (DESKTOP_PREFIX if desktop else "") + secrets.token_urlsafe(32)
+        ttl = DESKTOP_TTL if desktop else TTL
+        now = time.time()
+        db.execute("DELETE FROM session WHERE expires<=?", (now,))
+        db.execute("INSERT INTO session VALUES (?, ?, ?, ?)",
+                   (token_hash(token), account_id, version, now + ttl))
+        return token
+
+    def login(self, username, password, *, desktop=False):
         with self.connect() as db:
             row = db.execute("SELECT * FROM account WHERE username=?", (username,)).fetchone()
         # Unknown usernames still pay the password derivation cost.
@@ -254,16 +279,25 @@ class AuthStore:
         valid = hmac.compare_digest(digest, row["password"] if row else b"\x00" * 32)
         if not valid or row is None or not row["enabled"]:
             fail(401, "账号或密码不正确。")
-        token = secrets.token_urlsafe(32)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             live = db.execute("SELECT version, enabled FROM account WHERE id=?", (row["id"],)).fetchone()
             if live is None or not live["enabled"] or live["version"] != row["version"]:
                 fail(401, "账号或密码不正确。")
-            db.execute("DELETE FROM session WHERE expires<=?", (time.time(),))
-            db.execute("INSERT INTO session VALUES (?, ?, ?, ?)",
-                       (token_hash(token), row["id"], live["version"], time.time() + TTL))
-        return token
+            return self._issue_session(db, row["id"], live["version"], desktop)
+
+    def touch_desktop(self, token):
+        if not token.startswith(DESKTOP_PREFIX):
+            return False
+        with self.connect() as db:
+            # Revalidate under the write lock so a concurrent logout, password
+            # change or account suspension cannot be undone by a late click.
+            db.execute("BEGIN IMMEDIATE")
+            if self.session(token, db) is None:
+                return False
+            now = time.time()
+            return db.execute("UPDATE session SET expires=? WHERE token=? AND expires>?",
+                              (now + DESKTOP_TTL, token_hash(token), now)).rowcount == 1
 
     def change(self, token, username, current, new_password):
         _validate_credentials(username, new_password, optional_password=True)
@@ -303,6 +337,30 @@ class AuthStore:
             self.require_admin(token, db)
             return [_user_summary(row) for row in db.execute("SELECT * FROM account ORDER BY id")]
 
+    @staticmethod
+    def _insert_member(db, username, salt, digest):
+        cursor = db.execute("""INSERT INTO account
+            (username,salt,password,version,role,enabled,created_at)
+            VALUES (?, ?, ?, 1, 'member', 1, ?) ON CONFLICT(username) DO NOTHING""",
+            (username, salt, digest, time.time()))
+        if cursor.rowcount != 1:
+            fail(409, "用户名已存在，请换一个用户名。")
+        return cursor.lastrowid
+
+    def register(self, username, password, *, desktop=False, bind_phone=None):
+        _validate_credentials(username, password)
+        salt = secrets.token_bytes(32)
+        digest = password_hash(password, salt)
+        # 创建普通成员和首次会话一起提交。重名或会话写入失败时均回滚。
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if bind_phone is None and has_sms(db):
+                fail(403, "请使用支持短信验证的版本注册。")
+            account_id = self._insert_member(db, username, salt, digest)
+            if bind_phone is not None:
+                bind_phone(db, account_id)
+            return self._issue_session(db, account_id, 1, desktop)
+
     def create_user(self, token, username, password, current_password):
         _validate_credentials(username, password)
         salt = secrets.token_bytes(32)
@@ -310,13 +368,8 @@ class AuthStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self.require_admin(token, db, current_password=current_password)
-            try:
-                cursor = db.execute("""INSERT INTO account
-                    (username,salt,password,version,role,enabled,created_at)
-                    VALUES (?, ?, ?, 1, 'member', 1, ?)""", (username, salt, digest, time.time()))
-            except sqlite3.IntegrityError:
-                fail(409, "用户名已存在，请换一个用户名。")
-            return _user_summary(db.execute("SELECT * FROM account WHERE id=?", (cursor.lastrowid,)).fetchone())
+            account_id = self._insert_member(db, username, salt, digest)
+            return _user_summary(db.execute("SELECT * FROM account WHERE id=?", (account_id,)).fetchone())
 
     def update_user(self, token, user_id, username, new_password, enabled, current_password):
         _validate_credentials(username, new_password, optional_password=True)
@@ -368,8 +421,9 @@ class RevokedStream(Exception):
 
 
 class AuthMiddleware:
-    def __init__(self, app, store, hosts):
+    def __init__(self, app, store, hosts, public_paths=frozenset()):
         self.app, self.store, self.hosts = app, store, hosts
+        self.public_paths = public_paths
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -395,15 +449,21 @@ class AuthMiddleware:
                 await error_response(403, "请求来源校验失败。")(scope, receive, send)
                 return
         path = scope["path"]
-        public = (scope["method"], path) in {
-            ("GET", "/login"), ("POST", "/api/v1/auth/login")}
+        site_file = (scope["method"] in {"GET", "HEAD"} and path in self.public_paths
+                     and (path != "/" or is_home_request(scope)))
+        public = site_file or (scope["method"], path) in {
+            ("GET", "/login"), ("POST", "/api/v1/auth/login"),
+            ("GET", "/api/v1/auth/registration"), ("POST", "/api/v1/auth/register"),
+            ("POST", "/api/v1/auth/register/sms")}
         request = Request(scope)
         token = request.cookies.get(COOKIE, "")
-        user = await run_in_threadpool(self.store.session, token)
+        user = None if site_file else await run_in_threadpool(self.store.session, token)
         if not public and user is None:
             navigate = (scope["method"] == "GET" and not path.startswith("/api/") and
                         (path in {"/", "/account", "/admin/accounts"} or "text/html" in headers.get("accept", "")))
-            response = RedirectResponse("/login", 303) if navigate else error_response(401, "请先登录。")
+            query = workspace_query(request.query_params) if navigate and path == "/" else ""
+            login_url = "/login?" + query if query else "/login"
+            response = RedirectResponse(login_url, 303) if navigate else error_response(401, "请先登录。")
             response.headers["Cache-Control"] = "no-store"
             await response(scope, receive, send)
             return
@@ -411,6 +471,8 @@ class AuthMiddleware:
         scope["state"]["web_auth_user_id"] = user["id"] if user else None
         scope["state"]["web_auth_role"] = user["role"] if user else ""
         if user is not None:
+            if token.startswith(DESKTOP_PREFIX):
+                scope["state"]["desktop_expires"] = user["session_expires"]
             scope["state"]["web_auth_revalidate"] = lambda: self.store.session(token)
         streaming = False
 
@@ -475,7 +537,8 @@ async def read_json(request, fields):
     return payload
 
 
-def install_web_auth(app, project_root, *, database_path=None, local_port=8765):
+def install_web_auth(app, project_root, *, database_path=None, local_port=8765, public_paths=frozenset(),
+                     registration_enabled=False, registration_sms=None):
     if isinstance(local_port, bool) or not isinstance(local_port, int) or not 1 <= local_port <= 65535:
         raise ValueError("Local authentication port must be an integer from 1 to 65535.")
     hosts = {
@@ -484,7 +547,16 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765):
         f"localhost:{local_port}": f"http://localhost:{local_port}",
     }
     store = AuthStore(project_root, database_path=database_path)
-    app.add_middleware(AuthMiddleware, store=store, hosts=hosts)
+    sms = None
+    if registration_enabled:
+        if registration_sms is not None and registration_sms.required:
+            sms = open_sms(store, project_root, registration_sms)
+            registration_enabled = sms is not None
+        else:
+            # An already enrolled instance must not silently revert to password-only sign-up.
+            with store.connect() as db:
+                registration_enabled = not has_sms(db)
+    app.add_middleware(AuthMiddleware, store=store, hosts=hosts, public_paths=public_paths)
 
     def clear_cookie(response, request):
         response.delete_cookie(COOKIE, path="/", httponly=True, samesite="strict",
@@ -494,8 +566,10 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765):
     @app.get("/login", include_in_schema=False)
     async def login_page(request: Request):
         if request.state.web_auth_username:
-            return RedirectResponse("/", 303)
-        return HTMLResponse(render_page("login"))
+            query = workspace_query(request.query_params) or "workspace=research"
+            return RedirectResponse("/?" + query, 303)
+        return HTMLResponse(render_page("login", registration_enabled=registration_enabled,
+                                        sms_required=sms is not None))
 
     @app.get("/account", include_in_schema=False)
     async def account_page(request: Request):
@@ -504,8 +578,22 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765):
 
     @app.get("/api/v1/auth/me", include_in_schema=False)
     async def me(request: Request):
-        return {"id": request.state.web_auth_user_id, "username": request.state.web_auth_username,
+        info = {"id": request.state.web_auth_user_id, "username": request.state.web_auth_username,
                 "role": request.state.web_auth_role}
+        # Restore and periodic identity checks never update the expiry.
+        expires = getattr(request.state, "desktop_expires", None)
+        if expires is not None:
+            info["remaining_ms"] = max(0, int((expires - time.time()) * 1000))
+        return info
+
+    @app.post("/api/v1/auth/touch", include_in_schema=False)
+    async def touch(request: Request):
+        token = request.cookies.get(COOKIE, "")
+        if request.headers.getlist("x-great-client") != ["desktop"] or not token.startswith(DESKTOP_PREFIX):
+            return error_response(403, "仅限桌面会话。")
+        if not await run_in_threadpool(store.touch_desktop, token):
+            return error_response(401, "请重新登录。")
+        return {"ok": True}
 
     @app.get("/admin/accounts", include_in_schema=False)
     async def admin_page(request: Request):
@@ -551,19 +639,81 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765):
             return error_response(error.status_code, error.detail)
         return {"ok": True, "user": result}
 
+    def session_response(request, token, *, status=200):
+        response = JSONResponse({"ok": True}, status_code=status)
+        response.set_cookie(COOKIE, token, max_age=DESKTOP_TTL if token.startswith(DESKTOP_PREFIX) else TTL,
+                            path="/", httponly=True, samesite="strict",
+                            secure=request.headers["host"] == "great-assistant.com")
+        return response
+
+    @app.get("/api/v1/auth/registration", include_in_schema=False)
+    async def registration():
+        if sms is not None:
+            # Older clients only know the password-only "enabled" flag.
+            return {"enabled": False, "sms_enabled": True}
+        return {"enabled": registration_enabled}
+
+    @app.post("/api/v1/auth/register/sms", include_in_schema=False)
+    async def send_registration_sms(request: Request):
+        if sms is None or request.state.web_auth_user_id is not None:
+            return error_response(403, "当前无法发送注册短信。")
+        try:
+            store.rate_limit("registration-sms", limit=10)
+            data = await read_json(request, {"phone": 11, "consent": bool})
+            if not data["consent"]:
+                fail(400, "请先确认手机号的使用说明。")
+            # Use the ASGI server's trusted peer resolution, never arbitrary forwarded headers.
+            source = request.client.host if request.client else "unknown"
+            reference = await run_in_threadpool(sms.send, data["phone"], source)
+            return {"ok": True, "sms_id": reference}
+        except SmsError as error:
+            return sms_error_response(error)
+        except HTTPException as error:
+            return error_response(error.status_code, error.detail)
+        except sqlite3.Error:
+            return error_response(503, "短信验证暂时不可用，请稍后再试。")
+
+    @app.post("/api/v1/auth/register", include_in_schema=False)
+    async def register(request: Request):
+        if not registration_enabled:
+            return error_response(403, "当前服务未开放注册。")
+        if request.state.web_auth_user_id is not None:
+            return error_response(403, "请先退出当前账号。")
+        try:
+            # 共享反向代理下限制整个实例的注册成本，切换用户名也不增加额度。
+            store.rate_limit("registration", limit=10)
+            fields = {"username": 64, "password": 128}
+            if sms is not None:
+                fields.update(phone=11, sms_id=32, code=6)
+            data = await read_json(request, fields)
+            desktop = request.headers.getlist("x-great-client") == ["desktop"]
+            bind_phone = None
+            if sms is not None:
+                _validate_credentials(data["username"], data["password"])
+                bind_phone = await run_in_threadpool(sms.verify, data["username"], data["phone"],
+                                                     data["sms_id"], data["code"])
+            token = await run_in_threadpool(store.register, data["username"], data["password"],
+                                            desktop=desktop, bind_phone=bind_phone)
+        except SmsError as error:
+            return sms_error_response(error)
+        except HTTPException as error:
+            if error.status_code == 409:
+                return error_response(409, "该账号不可用，请换一个账号。")
+            return error_response(error.status_code, error.detail)
+        except sqlite3.Error:
+            return error_response(503, "暂时无法注册，请稍后再试。")
+        return session_response(request, token, status=201)
+
     @app.post("/api/v1/auth/login", include_in_schema=False)
     async def login(request: Request):
         try:
             data = await read_json(request, {"username": 64, "password": 128})
             store.rate_limit("login:" + data["username"])
-            token = await run_in_threadpool(store.login, data["username"], data["password"])
+            desktop = request.headers.getlist("x-great-client") == ["desktop"]
+            token = await run_in_threadpool(store.login, data["username"], data["password"], desktop=desktop)
         except HTTPException as error:
             return error_response(error.status_code, error.detail)
-        response = JSONResponse({"ok": True})
-        response.set_cookie(COOKIE, token, max_age=TTL, path="/", httponly=True,
-                            samesite="strict",
-                            secure=request.headers["host"] == "great-assistant.com")
-        return response
+        return session_response(request, token)
 
     @app.post("/api/v1/auth/account", include_in_schema=False)
     async def account(request: Request):

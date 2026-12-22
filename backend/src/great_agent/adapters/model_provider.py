@@ -36,11 +36,15 @@ class InvalidModelSchema(ModelProviderError):
     """Raised when model JSON does not match the allowed plan schema."""
 
 
-ModelErrorCategory = Literal["schema", "invalid_json", "timeout", "provider", "context_budget", "answer_validation", "output_truncated"]
+ModelErrorCategory = Literal[
+    "schema", "invalid_json", "timeout", "retrieval_timeout", "provider",
+    "context_budget", "answer_validation", "output_truncated",
+]
 MODEL_ERROR_MESSAGES = {
     "schema": "模型建议未通过计划校验，请重试。",
     "invalid_json": "模型返回格式无效，请重试。",
     "timeout": "模型响应超时，请稍后重试。",
+    "retrieval_timeout": "文献检索超时，请稍后重试或切换深入模式。",
     "provider": "模型服务暂时不可用，请稍后重试。",
     "context_budget": "本轮文献、历史或技能内容超过上下文预算，请减少所选技能、缩小问题范围或开启新对话。",
     "answer_validation": "模型回答未通过格式或引用校验，请重试。",

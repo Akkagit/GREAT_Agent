@@ -12,12 +12,14 @@ import { SidebarSplit } from './components/SidebarSplit'
 import { KnowledgeWorkspace } from './pages/KnowledgeWorkspace'
 import { ResearchWorkspace } from './pages/ResearchWorkspace'
 import { SkillsManager } from './components/SkillsManager'
+import { hasConnectionLink } from './components/connectionLink'
 import { AccountActions } from './components/AccountActions'
+import { DesktopDownload, WebBrand, WorkspaceIcon } from './components/WebHeader'
+import { ExperimentArchive } from './pages/ExperimentArchive'
 import { AdminUsage } from './pages/AdminUsage'
 import { researchApi, type ResearchMaterial } from './api/research'
 import { SolverConfigurationWorkspace } from './pages/SolverConfigurationWorkspace'
-import { ConnectorCenter } from './components/ConnectorCenter'
-import { connectorLocationParams } from './api/connectors'
+import './pages/WebWorkspace.css'
 
 /* ── 默认实验规格 ────────────────────────────────────────────── */
 
@@ -42,13 +44,15 @@ const initialSpec: ExperimentSpec = {
 
 /* ── 工具函数 ────────────────────────────────────────────────── */
 
-function readLocation() {
+function readLocation(localWorkbench: boolean) {
   const p = new URLSearchParams(window.location.search)
-  const connector = connectorLocationParams()
-  const connecting = ['connector_code', 'connector_request', 'connector_authorization', 'authorization_id'].some(key => connector.has(key))
+  const workspace = p.get('workspace')
   const view = p.get('view')
+  const legacyLink = workspace === 'workbench' || p.has('experiment') || p.has('configuration')
+  const fallback = localWorkbench ? 'workbench' : legacyLink || workspace === 'archive' ? 'archive' : 'research'
   return {
-    workspace: (connecting || p.get('workspace') === 'connectors' ? 'connectors' : p.get('workspace') === 'knowledge' ? 'knowledge' : p.get('workspace') === 'research' ? 'research' : 'workbench') as 'workbench' | 'knowledge' | 'research' | 'connectors',
+    workspace: (workspace === 'knowledge' || workspace === 'research' ? workspace : fallback) as 'workbench' | 'knowledge' | 'research' | 'archive',
+    localWorkbench,
     researchSessionId: p.get('research_session') ?? undefined,
     knowledgeBaseId: p.get('knowledge_base') ?? undefined,
     knowledgeChatId: p.get('knowledge_chat') ?? undefined,
@@ -61,10 +65,16 @@ function readLocation() {
 
 function writeLocation(location: ReturnType<typeof readLocation>) {
   const params = new URLSearchParams()
-  if (location.experimentId) params.set('experiment', location.experimentId)
-  if (!location.experimentId && location.configurationId) params.set('configuration', location.configurationId)
-  if (location.experimentId && location.view !== 'plan') params.set('view', location.view)
-  if (location.experimentId && location.previewId) params.set('preview', location.previewId)
+  if (location.workspace === 'archive') {
+    params.set('workspace', 'archive')
+    if (location.experimentId) params.set('experiment', location.experimentId)
+  }
+  if (location.localWorkbench) {
+    if (location.experimentId) params.set('experiment', location.experimentId)
+    if (!location.experimentId && location.configurationId) params.set('configuration', location.configurationId)
+    if (location.experimentId && location.view !== 'plan') params.set('view', location.view)
+    if (location.experimentId && location.previewId) params.set('preview', location.previewId)
+  }
   if (location.workspace === 'knowledge') {
     params.set('workspace', 'knowledge')
     if (location.knowledgeBaseId !== undefined) params.set('knowledge_base', location.knowledgeBaseId)
@@ -74,7 +84,6 @@ function writeLocation(location: ReturnType<typeof readLocation>) {
     params.set('workspace', 'research')
     if (location.researchSessionId) params.set('research_session', location.researchSessionId)
   }
-  if (location.workspace === 'connectors') params.set('workspace', 'connectors')
   window.history.pushState({}, '', params.size ? `?${params}` : window.location.pathname)
 }
 
@@ -100,7 +109,7 @@ const labels: Record<string, string> = {
 
 /* ── 主组件 ──────────────────────────────────────────────────── */
 
-function App() {
+function App({ localWorkbench = false }: { localWorkbench?: boolean }) {
   const [dashboard,setDashboard]=useState(()=>new URLSearchParams(window.location.search).get('admin')==='usage')
   function showDashboard(value:boolean){
     const url=new URL(window.location.href)
@@ -109,10 +118,17 @@ function App() {
   }
   useEffect(()=>{const pop=()=>setDashboard(new URLSearchParams(window.location.search).get('admin')==='usage');window.addEventListener('popstate',pop);return()=>window.removeEventListener('popstate',pop)},[])
   /* 路由 & 数据状态 */
-  const [route, setRoute] = useState(() => ({ ...readLocation(), generation: 0 }))
-  const [knowledgeVisited, setKnowledgeVisited] = useState(() => readLocation().workspace === 'knowledge')
-  const [workbenchVisited, setWorkbenchVisited] = useState(() => readLocation().workspace === 'workbench')
-  const [researchVisited, setResearchVisited] = useState(() => readLocation().workspace === 'research')
+  const [route, setRoute] = useState(() => ({ ...readLocation(localWorkbench), generation: 0 }))
+  // 直接打开配对链接时，不提前初始化后台对话。已打开的工作区则保留其草稿。
+  const [skillsEntry, setSkillsEntry] = useState(() => ({ linked: hasConnectionLink(), visit: 0 }))
+  const [knowledgeVisited, setKnowledgeVisited] = useState(!skillsEntry.linked && route.workspace === 'knowledge')
+  const [workbenchVisited, setWorkbenchVisited] = useState(!skillsEntry.linked && route.workspace === 'workbench')
+  const [researchVisited, setResearchVisited] = useState(!skillsEntry.linked && route.workspace === 'research')
+  function visitWorkspace(workspace: typeof route.workspace) {
+    if (workspace === 'knowledge') setKnowledgeVisited(true)
+    else if (workspace === 'research') setResearchVisited(true)
+    else if (workspace === 'workbench') setWorkbenchVisited(true)
+  }
   const [researchHandoffError, setResearchHandoffError] = useState<string | null>(null)
   const researchHandoff = useRef(false)
   const routeRef = useRef(route)
@@ -153,28 +169,32 @@ function App() {
 
   /* 浏览器前进/后退 */
   useEffect(() => {
-    const pop = () => {
-      const location = readLocation(), previous = routeRef.current
+    const pop = (event: PopStateEvent | HashChangeEvent) => {
+      // 浏览器可能先发 popstate。若配对码已从地址栏清除，随后到达的旧 hashchange
+      // 不能再卸载正在核对设备的抽屉。
+      if (event.type === 'hashchange' && 'newURL' in event && event.newURL && event.newURL !== window.location.href) return
+      const linked = hasConnectionLink()
+      setSkillsEntry(previous => ({ linked, visit: previous.visit + 1 }))
+      const location = readLocation(localWorkbench), previous = routeRef.current
       const next = { ...location, researchSessionId: location.workspace === 'research' ? location.researchSessionId : previous.researchSessionId, knowledgeBaseId: location.workspace === 'knowledge' ? location.knowledgeBaseId : previous.knowledgeBaseId, knowledgeChatId: location.workspace === 'knowledge' ? location.knowledgeChatId : previous.knowledgeChatId, generation: ++navigationGeneration.current }
-      if (next.workspace === 'knowledge') setKnowledgeVisited(true)
-      else if (next.workspace === 'research') setResearchVisited(true)
-      else if (next.workspace === 'workbench') setWorkbenchVisited(true)
+      if (!linked) visitWorkspace(next.workspace)
       routeRef.current = next; setRoute(next)
     }
     window.addEventListener('popstate', pop)
     window.addEventListener('hashchange', pop)
     return () => { window.removeEventListener('popstate', pop); window.removeEventListener('hashchange', pop) }
-  }, [])
+  }, [localWorkbench])
 
   /* 路由变化时拉取实验列表 */
   useEffect(() => {
+    if (!localWorkbench) return
     let disposed = false
     const version = ++refreshVersion.current
     api.listExperiments()
       .then(items => { if (!disposed && version === refreshVersion.current) { setExperiments(items); setHistoryError(false) } })
       .catch(() => { if (!disposed && version === refreshVersion.current) setHistoryError(true) })
     return () => { disposed = true }
-  }, [route.experimentId])
+  }, [route.experimentId, localWorkbench])
 
   /* 有活跃实验时定时轮询 */
   const active = experiments.some(e => e.run_status === 'running' || e.run_status === 'pending')
@@ -200,14 +220,12 @@ function App() {
     writeLocation(next); routeRef.current = next; setRoute(next); setWorkbenchVisited(true)
   }
 
-  function selectWorkspace(workspace: 'workbench' | 'knowledge' | 'research' | 'connectors') {
+  function selectWorkspace(workspace: ReturnType<typeof readLocation>['workspace']) {
     if(dashboard)showDashboard(false)
     if (routeRef.current.workspace === workspace) return
     const next = { ...routeRef.current, workspace, generation: ++navigationGeneration.current }
     writeLocation(next); routeRef.current = next; setRoute(next)
-    if (workspace === 'knowledge') setKnowledgeVisited(true)
-    else if (workspace === 'research') setResearchVisited(true)
-    else if (workspace === 'workbench') setWorkbenchVisited(true)
+    visitWorkspace(workspace)
   }
 
   function navigateResearch(sessionId?: string) {
@@ -215,6 +233,14 @@ function App() {
     const next = { ...previous, researchSessionId: sessionId, generation: previous.workspace === 'research' ? ++navigationGeneration.current : previous.generation }
     if (previous.workspace === 'research') writeLocation(next)
     routeRef.current = next; setRoute(next)
+  }
+
+  function openArchive(experimentId: string | null = null) {
+    const next = { ...routeRef.current, workspace: 'archive' as const, experimentId, configurationId: null, generation: ++navigationGeneration.current }
+    writeLocation(next)
+    routeRef.current = next
+    setRoute(next)
+    setDashboard(false)
   }
 
   async function bringToResearch(material: Extract<ResearchMaterial, { kind: 'experiment' }>) {
@@ -352,32 +378,39 @@ function App() {
   /* ── 渲染 ──────────────────────────────────────────────────── */
 
   return (
-    <div className="application">
+    <div className={localWorkbench ? 'application' : 'application web-application'}>
       {/* 顶栏 */}
       <header className="application-header">
-        <Button className="application-brand" onClick={() => navigate(null)} aria-label="实验首页">
+        {localWorkbench ? <Button className="application-brand" onClick={() => navigate(null)} aria-label="实验首页">
           <span className="brand-symbol" aria-hidden="true">G</span>
           <span>
             <strong>GREAT Agent</strong>
           </span>
-        </Button>
+        </Button> : <WebBrand />}
         <nav className="application-workspace-tabs" role="tablist" aria-label="工作空间">
-          <button id="workspace-workbench-tab" role="tab" aria-selected={route.workspace === 'workbench'} aria-controls="workspace-workbench-panel" onClick={() => selectWorkspace('workbench')}>实验工作台</button>
-          <button id="workspace-knowledge-tab" role="tab" aria-selected={route.workspace === 'knowledge'} aria-controls="workspace-knowledge-panel" onClick={() => selectWorkspace('knowledge')}>文献知识库</button>
-          <button id="workspace-research-tab" role="tab" aria-selected={route.workspace === 'research'} aria-controls="workspace-research-panel" onClick={() => selectWorkspace('research')}>科研分析</button>
-          <button id="workspace-connectors-tab" role="tab" aria-selected={route.workspace === 'connectors'} aria-controls="workspace-connectors-panel" onClick={() => selectWorkspace('connectors')}>连接中心</button>
+          {localWorkbench && <button id="workspace-workbench-tab" role="tab" aria-selected={route.workspace === 'workbench'} aria-controls="workspace-workbench-panel" onClick={() => selectWorkspace('workbench')}>实验工作台</button>}
+          {(localWorkbench ? ['knowledge', 'research'] as const : ['research', 'knowledge'] as const).map(workspace =>
+            <button key={workspace} id={`workspace-${workspace}-tab`} role="tab" aria-selected={!dashboard && route.workspace === workspace}
+              aria-controls={`workspace-${workspace}-panel`} onClick={() => selectWorkspace(workspace)}>
+              {!localWorkbench && <WorkspaceIcon name={workspace} />}{workspace === 'research' ? '科研分析' : '文献知识库'}
+            </button>)}
         </nav>
-        <SkillsManager onOpenConnections={() => selectWorkspace('connectors')} />
-        <AccountActions onDashboard={()=>showDashboard(true)} />
+        {!localWorkbench && <DesktopDownload />}
+        <SkillsManager key={skillsEntry.visit} label={localWorkbench ? '技能管理' : '工具与技能'} initialConnections={skillsEntry.linked}
+          onClose={() => { setSkillsEntry(entry => ({ ...entry, linked: false })); visitWorkspace(route.workspace) }} />
+        <AccountActions onDashboard={()=>showDashboard(true)} onArchive={localWorkbench ? undefined : () => openArchive()} />
       </header>
       {researchHandoffError && <Alert role="alert" type="error" title={researchHandoffError} closable onClose={() => setResearchHandoffError(null)} />}
 
       {/* 主内容区 */}
       {dashboard&&<AdminUsage onBack={()=>showDashboard(false)}/>}
-      <div className="application-workspace" id="workspace-workbench-panel" role="tabpanel" aria-labelledby="workspace-workbench-tab" hidden={dashboard || route.workspace !== 'workbench'}>
-      {workbenchVisited && (route.configurationId && !route.experimentId ? (
+      {!localWorkbench && !dashboard && route.workspace === 'archive' && !skillsEntry.linked &&
+        <ExperimentArchive experimentId={route.experimentId} fromConfiguration={!!route.configurationId}
+          onSelect={openArchive} onResearch={material => void bringToResearch(material)} />}
+      {localWorkbench && <div className="application-workspace" id="workspace-workbench-panel" role="tabpanel" aria-labelledby="workspace-workbench-tab" hidden={dashboard || route.workspace !== 'workbench'}>
+      {(workbenchVisited || route.workspace === 'workbench') && (workbenchVisited && route.configurationId && !route.experimentId ? (
         <SolverConfigurationWorkspace configurationId={route.configurationId} history={history} onNavigate={configure} onClose={() => navigate(null)} />
-      ) : route.experimentId ? (
+      ) : workbenchVisited && route.experimentId ? (
         <ExperimentWorkspace
           key={route.experimentId}
           experimentId={route.experimentId}
@@ -395,17 +428,16 @@ function App() {
           onResearch={material => void bringToResearch(material)}
         />
       ) : (
-        <ResizableWorkbench hideLayoutTools labels={{history:'实验',center:'对话',chat:'新建实验'}} history={history} center={<GlobalConversation onOpenExperiment={id=>navigate(id)} onExperimentCreated={()=>void refresh()}/>} chat={home} />
+        <ResizableWorkbench hideLayoutTools labels={{history:'实验',center:'对话',chat:'新建实验'}} history={history}
+          center={<GlobalConversation deferStart={!workbenchVisited} onOpenExperiment={id=>navigate(id)} onExperimentCreated={()=>void refresh()} />}
+          chat={home} />
       ))}
-      </div>
+      </div>}
       <div className="application-workspace application-knowledge-content" id="workspace-knowledge-panel" role="tabpanel" aria-labelledby="workspace-knowledge-tab" hidden={dashboard || route.workspace !== 'knowledge'}>
         {knowledgeVisited && <KnowledgeWorkspace baseId={route.knowledgeBaseId} chatId={route.knowledgeChatId} onLocationChange={navigateKnowledge} fileTitleEdits={fileTitleEdits} />}
       </div>
       <div className="application-workspace" id="workspace-research-panel" role="tabpanel" aria-labelledby="workspace-research-tab" hidden={dashboard || route.workspace !== 'research'}>
         {researchVisited && <ResearchWorkspace sessionId={route.researchSessionId} onLocationChange={navigateResearch} fileTitleEdits={fileTitleEdits} />}
-      </div>
-      <div className="application-workspace application-connectors-content" id="workspace-connectors-panel" role="tabpanel" aria-labelledby="workspace-connectors-tab" hidden={dashboard || route.workspace !== 'connectors'}>
-        {!dashboard && route.workspace === 'connectors' && <ConnectorCenter key={route.generation} />}
       </div>
     </div>
   )

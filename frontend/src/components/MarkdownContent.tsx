@@ -9,6 +9,7 @@ import './MarkdownContent.css'
 interface MarkdownContentProps {
   children: string
   className?: string
+  sourcesOnly?: boolean
 }
 
 /** Accept common TeX delimiters only in prose; fenced, indented and inline code
@@ -30,8 +31,10 @@ function normalizeMathDelimiters(source: string) {
 
 /** Shared renderer for assistant prose. Raw HTML stays disabled and URLs use
  * react-markdown's safe default protocol filter. Code remains literal text. */
-export function MarkdownContent({ children, className }: MarkdownContentProps) {
+export function MarkdownContent({ children, className, sourcesOnly = false }: MarkdownContentProps) {
   return <div className={['markdown-content', className].filter(Boolean).join(' ')}>
-    <ReactMarkdown remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkMath]} rehypePlugins={[[rehypeKatex, { trust: false, throwOnError: false, strict: 'ignore' }]]} skipHtml>{normalizeMathDelimiters(children)}</ReactMarkdown>
+    <ReactMarkdown remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkMath]} rehypePlugins={[[rehypeKatex, { trust: false, throwOnError: false, strict: 'ignore' }]]}
+      components={sourcesOnly ? { a: ({ children }) => <span>{children}</span>, img: () => null } : undefined}
+      skipHtml>{normalizeMathDelimiters(children)}</ReactMarkdown>
   </div>
 }

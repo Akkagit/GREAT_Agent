@@ -15,17 +15,14 @@ import time
 import httpx
 from great_agent.runtime.turn_skills import skill_reference_reader
 from agentscope.agent import Agent, ContextConfig, InjectionConfig, ModelConfig, ReActConfig
-from agentscope.credential import OpenAICredential
-from agentscope.formatter import DeepSeekChatFormatter
 from agentscope.message import Msg, TextBlock
 from agentscope.middleware import MiddlewareBase
-from agentscope.model import OpenAIChatModel
 from agentscope.permission import PermissionBehavior, PermissionDecision
 from agentscope.skill import LocalSkillLoader
 from agentscope.state import AgentState
 from agentscope.tool import FunctionTool, Toolkit
 
-from great_agent.adapters.agentscope_model import _ClientTransport
+from great_agent.adapters.agentscope_model import _ClientTransport, chat_model
 from great_agent.adapters.model_provider import ModelProviderError, ModelTimeout
 from great_agent.config import ModelSettings
 from great_agent.domain.conversation_titles import normalize_conversation_title
@@ -259,13 +256,8 @@ class AgentScopeConversationEngine:
                 async with AsyncExitStack() as clients:
                     upstream = await clients.enter_async_context(httpx.AsyncClient(transport=self.transport, timeout=timeout, follow_redirects=False))
                     client = await clients.enter_async_context(httpx.AsyncClient(transport=_TurnTransport(_ClientTransport(upstream), budget), timeout=timeout, follow_redirects=False))
-                    extra = {"max_tokens": min(self.settings.max_tokens, 4096) if quick else self.settings.max_tokens}
-                    if self.settings.name.lower().startswith("glm"):
-                        extra["thinking"] = {"type": self.settings.thinking or "enabled", "clear_thinking": True}
-                    model = OpenAIChatModel(credential=OpenAICredential(api_key=self.settings.api_key, base_url=str(self.settings.base_url)),
-                        formatter=DeepSeekChatFormatter() if self.settings.name.lower().startswith("glm") else None,
-                        model=self.settings.name, parameters=OpenAIChatModel.Parameters(max_tokens=None), stream=False, max_retries=0,
-                        client_kwargs={"http_client": client, "max_retries": 0, "timeout": timeout}, extra_body=extra)
+                    model = chat_model(self.settings, client, timeout, depth=analysis_depth,
+                        max_tokens=min(self.settings.max_tokens, 4096) if quick else self.settings.max_tokens)
                     agent = Agent("GREAT", prompt, model, toolkit=toolkit, state=sdk_state, middlewares=[budget],
                         model_config=ModelConfig(max_retries=0), context_config=ContextConfig(compression_tool_enabled=False),
                         injection_config=InjectionConfig(inject_runtime_state=False),

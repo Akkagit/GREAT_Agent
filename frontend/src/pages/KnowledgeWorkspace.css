@@ -60,6 +60,22 @@
 .kw-model-button > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kw-model-button, .kw-depth-button { color: #37475f; border-radius: 8px; }
 .kw-depth-button { flex-shrink: 0; }
+.kw-composer .kw-search-toggle[aria-pressed=true] { color: #642f78; background: #f4eef8; font-weight: 600; }
+.kw-search-notice { display: block; color: #56667d; font-size: 12px; margin-top: 8px; }
+.kw-web-source { border-left: 2px solid #d8c8e3; padding-left: 12px; overflow-wrap: anywhere; }
+.kw-web-source a { font-weight: 550; color: #642f78; }
+.kw-web-source small, .kw-web-source summary { display: block; font-size: 13px; margin-top: 5px; color: #56667d; }
+.kw-web-source summary { display: list-item; width: fit-content; cursor: pointer; }
+.kw-web-source .kw-kind { display: inline; margin-right: 8px; font-weight: 600; color: #642f78; }
+.kw-paper-source { border-left-color: #99cfc5; }
+.kw-paper-source .kw-kind, .kw-paper-source a { color: #06685f; }
+.kw-composer .kw-paper-toggle[aria-pressed=true] { color: #06685f; background: #e1f4ef; }
+.kw-search-note { display: block; margin: 6px 0; color: #85520d; }
+.kw-search-terms { font-size: 13px; color: #56667d; overflow-wrap: anywhere; margin: 8px 0; }
+.kw-search-terms summary { cursor: pointer; width: fit-content; }
+.kw-search-terms b { display: inline-block; min-width: 74px; }
+.kw-answer-body { min-width: 0; }
+.kw-web-source p { margin: 6px 0 0; line-height: 1.65; font-size: 14px; }
 .kw-composer-actions .kw-send-button, .kw-composer-actions .kw-stop-button { flex-shrink: 0; width: 32px; height: 32px; padding: 0; border-radius: 50%; margin-left: 4px; }
 .kw-progress { color: #1d4ed8; border-left: 2px solid #1d4ed8; padding-left: 10px; }
 .kw-center .knowledge-workspace { padding: 20px; }

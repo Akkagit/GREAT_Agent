@@ -28,6 +28,16 @@ it('shows permission rejection and does not show data',async()=>{
   expect(screen.queryByRole('img',{name:'Token用量图'})).not.toBeInTheDocument()
 })
 
+it('keeps both clients together with an unknown source for older calls',async()=>{
+  const items=['web','desktop',null].map((source,i)=>({...fixture.items[0],id:String(i),source}))
+  vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(JSON.stringify({...fixture,items,total:3})))
+  render(<AdminUsage onBack={()=>{}}/>)
+  const header=await screen.findByRole('columnheader',{name:'来源'}) as HTMLTableCellElement
+  const column=screen.getAllByRole('row').filter(row=>row.hasAttribute('data-row-key'))
+    .map(row=>row.children[header.cellIndex]?.textContent)
+  expect(column).toEqual(['网页版','桌面版','未知'])
+})
+
 it('only offers dashboard entry for a verified administrator',async()=>{
   vi.spyOn(globalThis,'fetch').mockResolvedValue(new Response(JSON.stringify({id:1,username:'owner',role:'admin'})))
   const open=vi.fn()
