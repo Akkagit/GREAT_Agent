@@ -69,12 +69,12 @@ zoom.onclick = event => { if (event.target === zoom) zoom.close() }
 
 // A narrow Windows browser can still use the direct link in the guide.
 const phone = window.matchMedia('(max-width: 700px), (pointer: coarse) and (max-width: 1024px)')
-const download = document.querySelector('.primary')
+const download = document.querySelector('[data-exe-download]')
 const original = download.innerHTML
 const copyIcon = '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V3H3v12h2"/></svg>'
 function syncDownload() {
-  download.innerHTML = phone.matches ? copyIcon + '复制下载链接' : original
-  download.setAttribute('aria-label', phone.matches ? '复制 Windows 安装包下载链接' : '下载 Windows x64 安装包')
+  download.innerHTML = phone.matches ? copyIcon + '复制 EXE 链接' : original
+  download.setAttribute('aria-label', phone.matches ? '复制 EXE 链接，在 Windows 电脑上下载普通版' : '下载普通版 Windows x64 安装包')
 }
 phone.addEventListener('change', syncDownload)
 syncDownload()

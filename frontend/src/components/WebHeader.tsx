@@ -37,16 +37,19 @@ export function DesktopDownload() {
       onClick={() => { setOpen(true); setCopied(false) }}>下载桌面版</Button>
     <Modal className="web-download-dialog" open={open} centered footer={null} width={476}
       title="下载桌面版" onCancel={() => setOpen(false)}>
-      <p>适用于 Windows x64，已包含 Python 运行环境。安装时无需联网，首次使用请联网登录 GREAT 账号。</p>
-      <div className="web-download-links">
-        <Button type="primary" size="large" href={desktop.download} icon={<SkillIcon name="download" />}>下载 Windows 版</Button>
-        <Button size="large" href="/#guide" target="_blank" rel="noreferrer">安装指南</Button>
+      <p>商店版由 Microsoft Store 管理更新，普通版可离线安装。两种版本均适用于 Windows x64，内置 Python，首次使用需联网登录。</p>
+      <div className="web-download-options">
+        <Button type="primary" size="large" href={desktop.store} target="_blank" rel="noopener noreferrer">
+          Microsoft Store<span className="web-store-tag">推荐</span>
+        </Button>
+        <Button size="large" href={desktop.download} icon={<SkillIcon name="download" />}>下载普通版</Button>
       </div>
-      <p>{desktop.label}　·　{desktop.size}</p>
+      <p>普通版 EXE · {desktop.label} · {desktop.size}</p>
       <div className="web-download-links">
+        <a href="/#guide" target="_blank" rel="noreferrer">安装指南</a>
         <a href={desktop.notes} target="_blank" rel="noreferrer">GitHub 版本说明</a>
         <a href={desktop.checksum}>SHA-256 校验</a>
-        <Button type="link" onClick={() => void copyLink()}>{copied ? '链接已复制' : '复制下载链接'}</Button>
+        <Button type="link" onClick={() => void copyLink()}>{copied ? '链接已复制' : '复制 EXE 链接'}</Button>
       </div>
     </Modal>
   </>

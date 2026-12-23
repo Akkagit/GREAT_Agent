@@ -12,6 +12,7 @@
 ## 验收
 
 - 未登录访问 `/` 应显示官网。进入科研分析或知识库后登录，应回到所选页面。未登录访问 `/api/v1/auth/me` 应返回 401。
+- 首页、使用指南和工作区下载弹窗优先推荐商店版，手机上的复制操作仅针对普通版 EXE。[Microsoft Store](https://apps.microsoft.com/detail/9P05MHML6STH) 入口应在新标签页打开 GREAT Assistant Desktop。商店链接由 `frontend/src/desktopRelease.ts` 统一维护。商店独立发布，官网的 EXE 版本、大小和校验文件仅适用于普通版。
 - 使用首页主按钮下载 EXE，通过 `/downloads/SHA256SUMS.txt` 校验。文件由本站提供时支持范围请求。安装指南下方另有 GitHub 直链。
 - 如果外层网关仍使用邀请试用的全站 Basic Auth，公网访问会先出现网关验证。核对实际网关配置，保留业务和账号的鉴权。
 - 在需要保留现网构建的环境中，可使用 `npm --prefix frontend run build -- --outDir ../tmp/site-check/frontend/dist` 隔离构建。Vite 开发和预览服务使用 GitHub 下载。只需调试原本的本地实验界面时，使用 `npm --prefix frontend run dev -- --mode workbench`。

@@ -76,7 +76,9 @@
 .web-account-menu form .ant-btn { width: 100%; justify-content: center; margin-top: 6px; }
 .web-download-dialog .ant-modal-title { font-size: 22px; }
 .web-download-dialog p { color: #665d72; margin: 14px 0; line-height: 1.9; font-size: 14px; }
-.web-download-links { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+.web-download-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 12px; }
+.web-store-tag { background: #ffffff26; border-radius: 5px; padding: 2px 6px; font-size: 12px; line-height: 1.4; }
+.web-download-links { display: flex; gap: 4px 14px; align-items: center; flex-wrap: wrap; }
 .web-download-links .ant-btn-link { padding: 0; }
 @media (max-width: 980px) {
   .web-application .application-header { gap: 9px; }
@@ -94,6 +96,9 @@
   .web-download .ant-btn-icon + span, .web-brand .great-name { display: none; }
   .web-application .application-header .skills-launch { font-size: 12px; }
   .web-avatar { width: 31px; height: 31px; font-size: 13px; }
+}
+@media (max-width: 440px) {
+  .web-download-links { display: grid; grid-template-columns: repeat(2, 1fr); justify-items: start; }
 }
 @media (max-width: 520px) {
   .web-application .application-header { gap: 8px; padding: 0 3%; }
