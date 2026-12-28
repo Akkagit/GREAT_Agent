@@ -127,6 +127,10 @@ def cited_web_blocks(answer, source_ids, answerable, sources, document_ids=()):
             for key in dict.fromkeys(labels) if key in items]
 
 
+class SearchTimeout(SearchUnavailable):
+    pass
+
+
 class WebSearch:
     def __init__(self, key: SecretStr, *, transport=None):
         self._key = key
@@ -145,11 +149,12 @@ class WebSearch:
     def configured(self):
         return bool(self._key.get_secret_value().strip())
 
-    async def search(self, question, *, preferred_domain='', official=False):
+    async def search(self, question, *, preferred_domain='', official=False, approved_query=False):
         if not self.configured:
             raise SearchUnavailable('服务器尚未配置智谱搜索密钥。请关闭联网搜索后提问，或联系管理员。')
         # Do not forward conversation IDs, account details, skills, notes or history.
-        query = _text(question[:70], 70)
+        limit = 120 if approved_query else 70
+        query = _text(question[:limit], limit)
         if not query:
             raise SearchUnavailable('请提供有效的搜索关键词。')
         body = {'search_engine': 'search_std', 'search_query': query, 'search_intent': False, 'count': 8}
@@ -179,6 +184,6 @@ class WebSearch:
                 return tuple(s for s in sources if is_domain(s.host, preferred_domain))
             return sources
         except (TimeoutError, httpx.TimeoutException):
-            raise SearchUnavailable('联网搜索超时，本轮未获得网络资料。请稍后再试。') from None
+            raise SearchTimeout('联网搜索超时，本轮未获得网络资料。请稍后再试。') from None
         except (httpx.HTTPError, ValueError, RecursionError):
             raise SearchUnavailable('暂时无法获取智谱搜索结果。本轮未生成联网回答，请稍后再试。') from None

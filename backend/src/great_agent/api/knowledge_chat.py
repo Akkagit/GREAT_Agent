@@ -47,9 +47,14 @@ class UpdateInput(BindingInput):
     expected_revision: int=Field(ge=1,strict=True)
 
 
-class SearchInput(Input):
+class DesktopSearchOptions(Input):
+    web_query: str = Field(default='', max_length=120)
+    academic_query: str = Field(default='', max_length=150)
+
+
+class SearchInput(DesktopSearchOptions):
     # A desktop-only search asks for sources, never transmits local document excerpts.
-    message: str = Field(min_length=1, max_length=70)
+    message: str = Field(min_length=1, max_length=150)
     web_search: bool = Field(default=False, strict=True)
     academic_search: bool = Field(default=False, strict=True)
 
@@ -57,7 +62,9 @@ class SearchInput(Input):
 class DesktopPassage(Input):
     title: str = Field(min_length=1, max_length=500)
     location: str = Field(max_length=150)
-    text: str = Field(min_length=1, max_length=850)
+    text: str = Field(min_length=1, max_length=2500)
+    section: str = Field(default='', max_length=60)
+    source_kind: str = Field(default='', max_length=40)
 
 
 class DesktopHistory(Input):
@@ -65,15 +72,27 @@ class DesktopHistory(Input):
     text: str = Field(min_length=1, max_length=1000)
 
 
-class DesktopQuestion(Input):
+class DesktopTranslateInput(Input):
+    title: str = Field(default='', max_length=500)
+    abstract: str = Field(default='', max_length=14000)
+    target_language: Literal['zh-CN', 'en'] = 'zh-CN'
+    model_profile_id: str = Field(default='default', min_length=1, max_length=100)
+
+
+class DesktopQuestion(DesktopSearchOptions):
     message: str = Field(min_length=1, max_length=2000)
     model_profile_id: str = Field(min_length=1, max_length=100)
     skill_ids: list[str] = Field(default_factory=list, max_length=5)
     analysis_depth: Literal['quick', 'deep']
     web_search: bool = Field(default=False, strict=True)
     academic_search: bool = Field(default=False, strict=True)
-    passages: list[DesktopPassage] = Field(default_factory=list, max_length=10)
+    passages: list[DesktopPassage] = Field(default_factory=list, max_length=24)
+    reading_mode: Literal['standard', 'single_paper_structured'] = 'standard'
     history: list[DesktopHistory] = Field(default_factory=list, max_length=6)
+
+
+class DoiLookup(Input):
+    doi: str = Field(max_length=512, pattern=r'^10\.\d{4,9}/[^\s?#\\]+$')
 
 
 class TurnInput(Input):
@@ -124,8 +143,45 @@ async def call(fn,*args,**kwargs):
 async def search_sources(body: SearchInput, s=Depends(chat_service)):
     if not body.message.strip() or not (body.web_search or body.academic_search):
         raise HTTPException(422, detail='请提供检索词并启用至少一种来源。')
-    batch = await s.external_sources(body.message, body.web_search, body.academic_search)
+    batch = await s.external_sources(body.message, body.web_search, body.academic_search,
+                                     web_query=body.web_query, academic_query=body.academic_query)
     return batch.desktop()
+
+
+@router.post('/doi-lookup')
+async def doi_lookup(body: DoiLookup, s=Depends(chat_service)):
+    from great_agent.knowledge.academic_search import OpenAlexSearch
+    provider = s.academic_search
+    if not isinstance(provider, OpenAlexSearch):
+        provider = OpenAlexSearch()
+    return await provider.lookup_doi(body.doi)
+
+
+@router.post('/desktop-translate')
+async def desktop_translate(body: DesktopTranslateInput, request: Request, s=Depends(chat_service)):
+    from great_agent.services.knowledge_translation_service import KnowledgeTranslationError
+    if not (body.title.strip() or body.abstract.strip()):
+        raise HTTPException(422, detail='请输入标题或摘要。')
+
+    async def disconnected():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+
+    generation = asyncio.create_task(s.desktop_translate(**body.model_dump()))
+    monitor = asyncio.create_task(disconnected())
+    try:
+        await asyncio.wait((generation, monitor), return_when=asyncio.FIRST_COMPLETED)
+        if generation.done():
+            return await generation
+        raise HTTPException(499, detail='翻译请求已取消。')
+    except KnowledgeChatValidationError as exc:
+        raise public_error(exc) from None
+    except (TimeoutError, KnowledgeTranslationError):
+        raise HTTPException(502, detail='标题与摘要翻译未完成，请稍后重试。') from None
+    finally:
+        for task in (generation, monitor):
+            task.cancel()
+        await asyncio.gather(generation, monitor, return_exceptions=True)
 
 
 @router.post('/desktop-answer')
@@ -134,6 +190,9 @@ async def desktop_answer(body: DesktopQuestion, s=Depends(chat_service)):
     from great_agent.adapters.model_provider import ModelProviderError, ModelContextBudgetError
     if not body.message.strip():
         raise HTTPException(422, detail='请输入文献问题。')
+    limit = 32000 if body.reading_mode == 'single_paper_structured' else 12000
+    if sum(len(p.text) for p in body.passages) > limit:
+        raise HTTPException(422, detail=f'文献摘录合计不能超过 {limit} 字。')
     await call(s.validate_profile, body.model_profile_id)
     try:
         return await s.desktop_answer(**body.model_dump())

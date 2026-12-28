@@ -140,7 +140,7 @@ def test_desktop_sources_only_and_isolation(knowledge_app):
     data={'message':QUESTION,'web_search':True,'academic_search':True}
     route='/api/v1/knowledge/search'
     with TestClient(knowledge_app) as client:
-        for bad in ({'documents':['no']},{'message':'x'*71},{'web_search':'true'},{'academic_search':1},
+        for bad in ({'documents':['no']},{'message':'x'*151},{'web_search':'true'},{'academic_search':1},
                     {'academic_search':False,'web_search':False}):
             assert client.post(route,json={**data,**bad}).status_code==422
         assert not calls

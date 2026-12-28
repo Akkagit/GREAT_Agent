@@ -67,8 +67,8 @@ def create_member(store, username="member"):
 def test_admin_create_list_and_member_direct_route_protection(client, store):
     created = client.post("/api/v1/auth/users", headers={"Origin": ORIGIN}, json={
         "username": "member", "password": MEMBER_PASSWORD, "current_password": PASSWORD})
-    assert created.status_code == 201
-    user = created.json()["user"]
+    assert created.status_code == 400
+    user = store.create_user(client.cookies.get(web_auth.COOKIE), "member", MEMBER_PASSWORD, PASSWORD)
     assert set(user) == {"id", "username", "role", "enabled", "created_at"}
     assert user["role"] == "member" and user["enabled"] is True and user["id"] != 1
     users = client.get("/api/v1/auth/users").json()["users"]
@@ -92,7 +92,7 @@ def test_anonymous_registration_is_not_available(app):
 
 
 def test_admin_write_password_required_and_self_management_refused(client, store):
-    payload = {"username": "member", "password": MEMBER_PASSWORD, "current_password": "wrong"}
+    payload = {"username": "member", "password": MEMBER_PASSWORD, "current_password": "wrong", "phone": "13800000000"}
     assert client.post("/api/v1/auth/users", headers={"Origin": ORIGIN}, json=payload).status_code == 401
     assert len(store.list_users(client.cookies.get(web_auth.COOKIE))) == 1
     patch = {"username": "owner", "new_password": "", "enabled": False, "current_password": PASSWORD}

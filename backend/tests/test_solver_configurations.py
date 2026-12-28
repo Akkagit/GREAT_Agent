@@ -210,7 +210,9 @@ def test_authenticated_api_drafts_files_and_proposals_are_private(valid_config):
     with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as admin, TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as member:
         assert member.get(base + "/catalog").status_code == 401
         assert login(admin).status_code == 200
-        assert admin.post("/api/v1/auth/users", json={"username": "solver-member", "password": PASSWORD, "current_password": PASSWORD}).status_code == 201
+        from great_agent.web_auth import AuthStore, COOKIE
+        auth_store = AuthStore(settings.project_root, database_path=settings.database_path.with_name("web_auth.db"))
+        auth_store.create_user(admin.cookies.get(COOKIE), "solver-member", PASSWORD, PASSWORD)
         assert login(member, "solver-member", PASSWORD).status_code == 200
         draft = admin.post(base, json={"variant": "upd_classic", "task": "NL", "template": True}).json()
         url = base + "/" + draft["id"]

@@ -149,8 +149,9 @@ async def test_two_signed_in_accounts_and_worker_identity(valid_config):
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin, headers={'Origin':origin})
     async with account() as a, account() as b:
         assert (await a.post('/api/v1/auth/login', json={'username':'owner','password':PASSWORD})).status_code == 200
-        assert (await a.post('/api/v1/auth/users',json={'username':'member', 'password':MEMBER_PASSWORD,
-                                                       'current_password':PASSWORD})).status_code == 201
+        from great_agent.web_auth import AuthStore, COOKIE
+        auth_store = AuthStore(settings.project_root, database_path=settings.database_path.with_name("web_auth.db"))
+        auth_store.create_user(a.cookies.get(COOKIE), "member", MEMBER_PASSWORD, PASSWORD)
         assert (await b.post('/api/v1/auth/login', json={'username':'member','password':MEMBER_PASSWORD})).status_code == 200
         assert not (await b.get(ROOT+'/catalog')).json()['sources']
         from datetime import datetime, timezone

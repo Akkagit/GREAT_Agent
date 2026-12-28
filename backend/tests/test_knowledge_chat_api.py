@@ -259,3 +259,174 @@ async def test_real_context_rejection_is_classified_in_http_and_replay(env, vali
         from sqlalchemy import select
         run = session.scalar(select(ConversationRunModel).where(ConversationRunModel.request_id == request_id))
         assert run.error_category == "context_budget"
+
+
+async def test_desktop_structured_limits_and_legacy(api):
+    import json
+    from test_knowledge_chat_engine import completion, engine
+    app, s = api
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        answer = {'answer': '结果 [S1]', 'source_ids': ['S1'], 'answerable': True}
+        return httpx.Response(200, json=completion(json.dumps(answer)))
+
+    s.engine = engine(respond)
+    url = '/api/v1/knowledge/desktop-answer'
+    body = dict(message='概括', analysis_depth='deep', model_profile_id='default')
+    part = dict(title='A', location='p.1', text='a' * 850)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:
+        profiles = (await c.get('/api/v1/knowledge/model-profiles')).json()['items']
+        assert profiles and all(p['desktop_answer'] == 1 and p['desktop_answer_version'] == 2 for p in profiles)
+        assert (await c.post(url, json=dict(body, passages=[part] * 10))).status_code == 200
+        assert (await c.post(url, json=dict(body, passages=[part] * 15))).status_code == 422
+        # 24 passages, including a 2500-char passage, sum exactly to 32000.
+        passages = [dict(part, section='结论', source_kind='local_fulltext', text='a' * length)
+                    for length in [2500] + [1250] * 22 + [2000]]
+        body.update(passages=passages, reading_mode='single_paper_structured')
+        result = await c.post(url, json=body)
+        assert result.status_code == 200, result.text
+        assert 'S24' in str(requests[-1]) and 'local_fulltext' in str(requests[-1])
+        passages[-1]['text'] += 'b'
+        assert (await c.post(url, json=body)).status_code == 422
+        for invalid in ([part] * 25, [dict(part, text='a' * 2501)], [passages[0]] * 24):
+            assert (await c.post(url, json=dict(body, passages=invalid))).status_code == 422
+        assert len(requests) == 2
+
+
+async def test_exact_doi_lookup(api):
+    from great_agent.knowledge.academic_search import OpenAlexSearch
+    app, s = api
+    requests = []
+
+    def respond(request):
+        assert request.method == 'GET' and request.url.host == 'api.openalex.org'
+        assert request.url.path.startswith('/works/https://doi.org/10.1234/')
+        assert 'select' in request.url.params
+        requests.append(request)
+        if request.url.path.endswith('missing'):
+            return httpx.Response(404)
+        if request.url.path.endswith('timeout'):
+            raise httpx.ReadTimeout('timeout')
+        return httpx.Response(200, json={'doi': 'https://doi.org/10.1234/ABC', 'title': 'Title',
+            'abstract_inverted_index': {'time': [1], 'Convergence': [0]},
+            'open_access': {'is_oa': True, 'oa_url': 'https://example.org/paper'}})
+
+    s.academic_search = OpenAlexSearch(transport=httpx.MockTransport(respond))
+    url = '/api/v1/knowledge/doi-lookup'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:
+        result = await c.post(url, json={'doi': '10.1234/abc'})
+        assert result.json() == dict(doi='10.1234/abc', title='Title', source='openalex',
+                                    abstract='Convergence time', is_oa=True, oa_url='https://example.org/paper')
+        for value in ['1.2', '10.1234/a b', '10.1234/a?key', '10.1234/a#1', '10.1234/a\\b']:
+            assert (await c.post(url, json={'doi': value})).status_code == 422
+        assert (await c.post(url, json={'doi': '10.1234/abc', 'text': 'private'})).status_code == 422
+        for suffix in ['missing', 'timeout']:
+            assert (await c.post(url, json={'doi': '10.1234/' + suffix})).json() == {'found': False}
+        assert len(requests) == 3
+
+
+async def test_desktop_translate_stateless_strict_and_bounded(api, env, monkeypatch):
+    import json
+    from great_agent.monitoring import usage
+    app, s = api
+    calls = []
+    s.model_settings.alternatives = {'second': 'other-model'}
+
+    async def post(client, url, **args):
+        payload = args['json']
+        calls.append(payload)
+        source = json.loads(payload['messages'][1]['content'])
+        if len(calls) == 2:
+            raise httpx.ReadTimeout('private failure')
+        content = json.dumps({'title': source['title'].replace('study', '研究'),
+                              'abstract': source['abstract'].replace('results', '结果')})
+        if len(calls) == 3:
+            content = '{"title":"x","title":"y","abstract":""}'
+        choice = dict(finish_reason='stop', message=dict(role='assistant', content=content))
+        return httpx.Response(200, json={'choices': [choice]}, request=httpx.Request('POST', url))
+
+    monkeypatch.setattr(usage, 'monitored_post', post)
+    url = '/api/v1/knowledge/desktop-translate'
+    body = dict(title='GNSS study', abstract='PPP-B2b results', model_profile_id='second')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:
+        profiles = (await c.get('/api/v1/knowledge/model-profiles')).json()['items']
+        assert all(p['desktop_answer'] == 1 and p['desktop_answer_version'] == 2
+                   and p['desktop_translate'] == 1 for p in profiles)
+        for invalid in [{}, {'title': '  '}, {'title': 'x'*501}, {'abstract': 'x'*14001},
+                        dict(body, target_language='fr'), dict(body, model_profile_id='missing')]:
+            assert (await c.post(url, json=invalid)).status_code == 422
+        result = await c.post(url, json=body)
+        assert result.json() == dict(title='GNSS 研究', abstract='PPP-B2b 结果')
+        assert len(calls) == 1 and calls[0]['model'] == 'other-model'
+        for _ in range(2):
+            failed = await c.post(url, json=body)
+            assert failed.status_code == 502 and 'private' not in failed.text
+        assert len(calls) == 3 and len(env[0].list_conversations(env[2]['id'])) == 1
+
+
+async def test_desktop_approved_queries_and_isolated_timeout(api):
+    import json
+    from pydantic import SecretStr
+    from great_agent.knowledge.academic_search import OpenAlexSearch
+    from great_agent.knowledge.web_search import WebSearch
+    app, s = api
+    web, academic = [], []
+
+    def search(request):
+        web.append(json.loads(request.content)['search_query'])
+        return httpx.Response(200, json={'search_result': []})
+
+    def timeout(request):
+        academic.append(request.url.params['search'])
+        raise httpx.ReadTimeout('timeout')
+
+    s.web_search = WebSearch(SecretStr('mock'), transport=httpx.MockTransport(search))
+    s.academic_search = OpenAlexSearch(transport=httpx.MockTransport(timeout))
+    s.engine.reply = AsyncMock(return_value={'text': '本地回答 [S1]'})
+    body = dict(message='问'*150, web_search=True, academic_search=True,
+                web_query='w'*120, academic_query='a'*150)
+    url = '/api/v1/knowledge/search'
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as c:
+        for field in ['message', 'web_query', 'academic_query']:
+            assert (await c.post(url, json={**body, field: body[field]+'x'})).status_code == 422
+        result = (await c.post(url, json=body)).json()
+        assert result['queries'] == {'web': body['web_query'], 'academic': body['academic_query']}
+        body.update(model_profile_id='default', analysis_depth='quick',
+                    passages=[dict(title='paper', location='1', text='local-only')])
+        answer = (await c.post('/api/v1/knowledge/desktop-answer', json=body)).json()
+        for response in [result, answer]:
+            errors = {e['channel']: e for e in response['channel_errors']}
+            assert errors['academic']['code'] == 'TIMEOUT' and errors['academic']['retryable']
+            assert errors['academic']['query'] == body['academic_query']
+            assert errors['web']['code'] == 'EMPTY' and response['notices']
+        assert answer['answer'] == '本地回答 [S1]' and s.engine.reply.await_count == 1
+        assert web == [body['web_query']]*2 and academic == [body['academic_query']]*2
+
+
+async def test_desktop_translation_disconnect_cancels_upstream(api, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from great_agent.api.knowledge_chat import desktop_translate, DesktopTranslateInput
+    _, service = api
+    started, stopped = asyncio.Event(), asyncio.Event()
+
+    async def pending(request):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    async def receive():
+        await started.wait()
+        return {'type': 'http.disconnect'}
+
+    # Use an in-memory transport so certificate loading cannot delay the disconnect event.
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kw: client(transport=httpx.MockTransport(pending), **kw))
+    with pytest.raises(HTTPException) as caught:
+        await asyncio.wait_for(desktop_translate(DesktopTranslateInput(title='Paper'),
+                                                 SimpleNamespace(receive=receive), service), timeout=3)
+    assert caught.value.status_code == 499 and stopped.is_set()

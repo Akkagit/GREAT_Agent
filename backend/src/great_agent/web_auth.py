@@ -19,6 +19,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from great_agent.web_auth_pages import render_page
+from great_agent import account_invitations as invites
 from great_agent.public_site import is_home_request, workspace_query
 from great_agent.registration_sms import SmsError, has_sms, open_sms
 
@@ -219,6 +220,8 @@ class AuthStore:
         if not self.path.is_file():
             raise RuntimeError("Run initialize_web_auth once before starting the service.")
         validate_auth_database(self.path)
+        with self.connect() as db:
+            invites.install_tables(db)
 
     @contextmanager
     def connect(self):
@@ -271,20 +274,28 @@ class AuthStore:
                    (token_hash(token), account_id, version, now + ttl))
         return token
 
-    def login(self, username, password, *, desktop=False):
+    def login(self, username, password, *, desktop=False, activation=False):
         with self.connect() as db:
             row = db.execute("SELECT * FROM account WHERE username=?", (username,)).fetchone()
         # Unknown usernames still pay the password derivation cost.
         digest = password_hash(password, row["salt"] if row else b"\x00" * 32)
         valid = hmac.compare_digest(digest, row["password"] if row else b"\x00" * 32)
-        if not valid or row is None or not row["enabled"]:
+        if not valid or row is None or (not row["enabled"] and not activation):
             fail(401, "账号或密码不正确。")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             live = db.execute("SELECT version, enabled FROM account WHERE id=?", (row["id"],)).fetchone()
-            if live is None or not live["enabled"] or live["version"] != row["version"]:
+            if live is None or live["version"] != row["version"]:
                 fail(401, "账号或密码不正确。")
+            if not live["enabled"]:
+                return invites.issue_ticket(db, row)
             return self._issue_session(db, row["id"], live["version"], desktop)
+
+    def login_by_sms(self, complete_sms, *, desktop=False):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            account_id, version = complete_sms(db)
+            return self._issue_session(db, account_id, version, desktop)
 
     def touch_desktop(self, token):
         if not token.startswith(DESKTOP_PREFIX):
@@ -313,6 +324,7 @@ class AuthStore:
             live = self.session(token, db)
             if live is None or live["version"] != row["version"]:
                 fail(401, "请重新登录。")
+            invites.check_name(db, username)
             try:
                 db.execute("""UPDATE account SET username=?, salt=?, password=?,
                               version=version+1 WHERE id=?""", (username, salt, digest, row["id"]))
@@ -338,11 +350,12 @@ class AuthStore:
             return [_user_summary(row) for row in db.execute("SELECT * FROM account ORDER BY id")]
 
     @staticmethod
-    def _insert_member(db, username, salt, digest):
+    def _insert_member(db, username, salt, digest, *, enabled=True):
+        invites.check_name(db, username)
         cursor = db.execute("""INSERT INTO account
             (username,salt,password,version,role,enabled,created_at)
-            VALUES (?, ?, ?, 1, 'member', 1, ?) ON CONFLICT(username) DO NOTHING""",
-            (username, salt, digest, time.time()))
+            VALUES (?, ?, ?, 1, 'member', ?, ?) ON CONFLICT(username) DO NOTHING""",
+            (username, salt, digest, int(enabled), time.time()))
         if cursor.rowcount != 1:
             fail(409, "用户名已存在，请换一个用户名。")
         return cursor.lastrowid
@@ -354,6 +367,7 @@ class AuthStore:
         # 创建普通成员和首次会话一起提交。重名或会话写入失败时均回滚。
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            invites.expire(db)
             if bind_phone is None and has_sms(db):
                 fail(403, "请使用支持短信验证的版本注册。")
             account_id = self._insert_member(db, username, salt, digest)
@@ -368,10 +382,12 @@ class AuthStore:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self.require_admin(token, db, current_password=current_password)
+            if has_sms(db):
+                fail(403, "请通过手机号邀请创建账户。")
             account_id = self._insert_member(db, username, salt, digest)
             return _user_summary(db.execute("SELECT * FROM account WHERE id=?", (account_id,)).fetchone())
 
-    def update_user(self, token, user_id, username, new_password, enabled, current_password):
+    def update_user(self, token, user_id, username, new_password, enabled, current_password, expected_version=None):
         _validate_credentials(username, new_password, optional_password=True)
         if type(enabled) is not bool or type(user_id) is not int or not 1 <= user_id <= 2**63 - 1:
             fail(400, "账号状态或编号不正确。")
@@ -384,7 +400,12 @@ class AuthStore:
             if target is None:
                 fail(404, "账号不存在。")
             if target["id"] == admin["id"] or target["role"] == "admin":
-                fail(403, "管理员账号请使用自己的账号设置修改。")
+                fail(403, "管理员账号不允许在成员管理中修改。")
+            if expected_version is not None and expected_version != str(target["version"]):
+                fail(409, "账户已变化，请刷新列表后重试。")
+            if db.execute("SELECT 1 FROM account_invitation WHERE account_id=?", (user_id,)).fetchone():
+                fail(409, "待激活账户不能直接启用或修改。")
+            invites.check_name(db, username)
             try:
                 db.execute("""UPDATE account SET username=?, salt=?, password=?, enabled=?,
                     version=version+1 WHERE id=?""",
@@ -393,6 +414,8 @@ class AuthStore:
             except sqlite3.IntegrityError:
                 fail(409, "用户名已存在，请换一个用户名。")
             db.execute("DELETE FROM session WHERE account_id=?", (user_id,))
+            if not target["enabled"] and enabled:
+                db.execute("UPDATE account_handover SET notified=NULL,archived=NULL WHERE account_id=?", (user_id,))
             return _user_summary(db.execute("SELECT * FROM account WHERE id=?", (user_id,)).fetchone())
 
     def create_probe_session(self, ttl=60):
@@ -453,7 +476,9 @@ class AuthMiddleware:
                      and (path != "/" or is_home_request(scope)))
         public = site_file or (scope["method"], path) in {
             ("GET", "/login"), ("POST", "/api/v1/auth/login"),
+            ("POST", "/api/v1/auth/login/sms/send"), ("POST", "/api/v1/auth/login/sms"),
             ("GET", "/api/v1/auth/registration"), ("POST", "/api/v1/auth/register"),
+            ("POST", "/api/v1/auth/activate/sms"), ("POST", "/api/v1/auth/activate"),
             ("POST", "/api/v1/auth/register/sms")}
         request = Request(scope)
         token = request.cookies.get(COOKIE, "")
@@ -498,7 +523,7 @@ class AuthMiddleware:
             pass
 
 
-async def read_json(request, fields):
+async def read_json(request, fields, *, optional=None):
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         fail(415, "请使用 JSON 请求。")
     declared_size = request.headers.get("content-length")
@@ -520,6 +545,8 @@ async def read_json(request, fields):
         payload = json.loads(data.decode("utf-8"))
     except (ValueError, UnicodeError, RecursionError):
         fail(400, "JSON 格式不正确。")
+    if optional and isinstance(payload, dict):
+        fields = {**fields, **{key: limit for key, limit in optional.items() if key in payload}}
     if not isinstance(payload, dict) or set(payload) != set(fields):
         fail(400, "请求字段不正确。")
     for key, limit in fields.items():
@@ -546,16 +573,17 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
         f"127.0.0.1:{local_port}": f"http://127.0.0.1:{local_port}",
         f"localhost:{local_port}": f"http://localhost:{local_port}",
     }
+    from .account_management import install_actions, list_accounts
     store = AuthStore(project_root, database_path=database_path)
     sms = None
-    if registration_enabled:
-        if registration_sms is not None and registration_sms.required:
-            sms = open_sms(store, project_root, registration_sms)
-            registration_enabled = sms is not None
-        else:
-            # An already enrolled instance must not silently revert to password-only sign-up.
-            with store.connect() as db:
-                registration_enabled = not has_sms(db)
+    if registration_sms is not None and registration_sms.required:
+        sms = open_sms(store, project_root, registration_sms)
+        if sms is None:
+            registration_enabled = False
+    elif registration_enabled:
+        # An already enrolled instance must not silently revert to password-only sign-up.
+        with store.connect() as db:
+            registration_enabled = not has_sms(db)
     app.add_middleware(AuthMiddleware, store=store, hosts=hosts, public_paths=public_paths)
 
     def clear_cookie(response, request):
@@ -569,7 +597,8 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
             query = workspace_query(request.query_params) or "workspace=research"
             return RedirectResponse("/?" + query, 303)
         return HTMLResponse(render_page("login", registration_enabled=registration_enabled,
-                                        sms_required=sms is not None))
+                                        sms_required=registration_enabled and sms is not None,
+                                        sms_login_enabled=sms is not None))
 
     @app.get("/account", include_in_schema=False)
     async def account_page(request: Request):
@@ -584,6 +613,13 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
         expires = getattr(request.state, "desktop_expires", None)
         if expires is not None:
             info["remaining_ms"] = max(0, int((expires - time.time()) * 1000))
+        if info["role"] == "member":
+            try:
+                tasks = await run_in_threadpool(list_accounts, app, store, request.cookies.get(COOKIE, ""), self_only=True)
+                if tasks:
+                    info["handover"] = tasks
+            except (OSError, sqlite3.Error, HTTPException):
+                pass  # A failed task lookup cannot revoke a valid login.
         return info
 
     @app.post("/api/v1/auth/touch", include_in_schema=False)
@@ -607,7 +643,9 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
     @app.get("/api/v1/auth/users", include_in_schema=False)
     async def users(request: Request):
         try:
-            result = await run_in_threadpool(store.list_users, request.cookies.get(COOKIE, ""))
+            result = await run_in_threadpool(list_accounts, app, store, request.cookies.get(COOKIE, ""))
+        except (sqlite3.Error, OSError):
+            return error_response(503, "无法确认交接状态，请稍后再试。")
         except HTTPException as error:
             return error_response(error.status_code, error.detail)
         return {"users": result}
@@ -618,12 +656,15 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
             token = request.cookies.get(COOKIE, "")
             await run_in_threadpool(store.require_admin, token)
             store.rate_limit(f"mutation:{request.state.web_auth_user_id}", limit=30)
-            data = await read_json(request, {"username": 64, "password": 128, "current_password": 128})
-            result = await run_in_threadpool(store.create_user, token, data["username"],
-                                            data["password"], data["current_password"])
+            data = await read_json(request, {"username": 64, "phone": 11, "password": 128, "current_password": 128})
+            uid = await run_in_threadpool(invites.invite, store, token, sms, **data)
+        except SmsError as exc:
+            return sms_error_response(exc)
         except HTTPException as error:
             return error_response(error.status_code, error.detail)
-        return JSONResponse({"ok": True, "user": result}, status_code=201)
+        except sqlite3.Error:
+            return error_response(503, "暂时无法创建账户，请刷新列表核对。")
+        return JSONResponse({"ok": True, "id": uid, "pending": True}, status_code=201)
 
     @app.patch("/api/v1/auth/users/{user_id}", include_in_schema=False)
     async def update_user(user_id: int, request: Request):
@@ -632,9 +673,11 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
             await run_in_threadpool(store.require_admin, token)
             store.rate_limit(f"mutation:{request.state.web_auth_user_id}", limit=30)
             data = await read_json(request, {"username": 64, "new_password": 128,
-                                             "enabled": bool, "current_password": 128})
+                                             "enabled": bool, "current_password": 128},
+                                   optional={"expected_version": 20})
             result = await run_in_threadpool(store.update_user, token, user_id, data["username"],
-                                            data["new_password"], data["enabled"], data["current_password"])
+                                            data["new_password"], data["enabled"], data["current_password"],
+                                            data.get("expected_version"))
         except HTTPException as error:
             return error_response(error.status_code, error.detail)
         return {"ok": True, "user": result}
@@ -646,16 +689,20 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
                             secure=request.headers["host"] == "great-assistant.com")
         return response
 
+    install_actions(app, store, sms, session_response)
+
     @app.get("/api/v1/auth/registration", include_in_schema=False)
     async def registration():
         if sms is not None:
             # Older clients only know the password-only "enabled" flag.
-            return {"enabled": False, "sms_enabled": True}
+            if registration_enabled:
+                return {"enabled": False, "sms_enabled": True, "sms_login_enabled": True}
+            return {"enabled": False, "sms_login_enabled": True}
         return {"enabled": registration_enabled}
 
     @app.post("/api/v1/auth/register/sms", include_in_schema=False)
     async def send_registration_sms(request: Request):
-        if sms is None or request.state.web_auth_user_id is not None:
+        if not registration_enabled or sms is None or request.state.web_auth_user_id is not None:
             return error_response(403, "当前无法发送注册短信。")
         try:
             store.rate_limit("registration-sms", limit=10)
@@ -704,13 +751,54 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
             return error_response(503, "暂时无法注册，请稍后再试。")
         return session_response(request, token, status=201)
 
+    @app.post("/api/v1/auth/login/sms/send", include_in_schema=False)
+    async def send_login_sms(request: Request):
+        if sms is None or request.state.web_auth_user_id is not None:
+            return error_response(403, "当前无法发送登录短信。")
+        try:
+            source = request.client.host if request.client else "unknown"
+            store.rate_limit("login-sms-send", limit=10)
+            store.rate_limit("login-sms-send:" + source, limit=10)
+            data = await read_json(request, {"phone": 11, "consent": bool})
+            if data["consent"] is not True:
+                fail(400, "请先确认手机号的使用说明。")
+            reference = await run_in_threadpool(sms.send_login, data["phone"], source)
+            return {"ok": True, "sms_id": reference}
+        except SmsError as error:
+            return sms_error_response(error)
+        except HTTPException as error:
+            return error_response(error.status_code, error.detail)
+        except sqlite3.Error:
+            return error_response(503, "短信验证暂时不可用，请稍后再试。")
+
+    @app.post("/api/v1/auth/login/sms", include_in_schema=False)
+    async def login_sms(request: Request):
+        if sms is None or request.state.web_auth_user_id is not None:
+            return error_response(403, "当前无法使用短信登录。")
+        try:
+            data = await read_json(request, {"phone": 11, "sms_id": 32, "code": 6})
+            store.rate_limit("login-sms:" + data["phone"], limit=10)
+            desktop = request.headers.getlist("x-great-client") == ["desktop"]
+            complete = await run_in_threadpool(sms.verify_login, data["phone"], data["sms_id"], data["code"])
+            token = await run_in_threadpool(store.login_by_sms, complete, desktop=desktop)
+        except SmsError as error:
+            return sms_error_response(error)
+        except HTTPException as error:
+            return error_response(error.status_code, error.detail)
+        except sqlite3.Error:
+            return error_response(503, "短信验证暂时不可用，请稍后再试。")
+        return session_response(request, token)
+
     @app.post("/api/v1/auth/login", include_in_schema=False)
     async def login(request: Request):
         try:
             data = await read_json(request, {"username": 64, "password": 128})
             store.rate_limit("login:" + data["username"])
             desktop = request.headers.getlist("x-great-client") == ["desktop"]
-            token = await run_in_threadpool(store.login, data["username"], data["password"], desktop=desktop)
+            token = await run_in_threadpool(store.login, data["username"], data["password"], desktop=desktop,
+                                            activation=sms is not None)
+            if isinstance(token, dict):
+                return JSONResponse(token, status_code=202)
         except HTTPException as error:
             return error_response(error.status_code, error.detail)
         return session_response(request, token)
@@ -725,6 +813,8 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
                 fail(400, "账号需为1–64位字母、数字、点、横线或下划线。")
             if data["new_password"] and len(data["new_password"]) < 12:
                 fail(400, "新密码至少需要12个字符。")
+            if request.state.web_auth_role == "admin" and data["new_password"]:
+                fail(403, "管理员密码仅允许在服务主机本地维护。")
             await run_in_threadpool(store.change, request.cookies.get(COOKIE, ""),
                                    data["username"], data["current_password"], data["new_password"])
         except HTTPException as error:

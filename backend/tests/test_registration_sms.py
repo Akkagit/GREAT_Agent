@@ -19,6 +19,7 @@ from great_agent.web_auth import AuthStore, initialize_web_auth, install_web_aut
 BASE = "https://great-assistant.com"
 AUTH = "/api/v1/auth/"
 SEND, REGISTER = AUTH + "register/sms", AUTH + "register"
+LOGIN_SEND, LOGIN = AUTH + "login/sms/send", AUTH + "login/sms"
 PHONE = "13800000001"
 SMS = {"phone": PHONE, "consent": True}
 USER = {"username": "new_member", "password": "fixture-password"}
@@ -73,9 +74,207 @@ def registration(client):
     return {**USER, "phone": PHONE, "code": CODE, "sms_id": response.json()["sms_id"]}
 
 
+@pytest.fixture
+def bound(setup):
+    with setup.connect() as client:
+        assert client.post(REGISTER, json=registration(client)).status_code == 201
+        client.post(AUTH + "logout")
+    setup.sends.clear()
+    setup.checks.clear()
+    setup.now += 60
+    return setup
+
+
+def login_challenge(client):
+    response = client.post(LOGIN_SEND, json=SMS)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert set(response.json()) == {"ok", "sms_id"}
+    assert PHONE not in response.text and CODE not in response.text
+    return {"phone": PHONE, "code": CODE, "sms_id": response.json()["sms_id"]}
+
+
+def assert_sms_error(response, status, code):
+    assert response.status_code == status and response.json()["error"]["code"] == code
+    assert PHONE not in response.text and CODE not in response.text
+    assert "set-cookie" not in response.headers
+
+
+@pytest.mark.parametrize("desktop", [False, True])
+def test_login_sessions_and_replay(bound, desktop):
+    with bound.connect() as client:
+        data = login_challenge(client)
+        headers = {"X-GREAT-Client": "desktop"} if desktop else {}
+        response = client.post(LOGIN, json=data, headers=headers)
+        assert response.status_code == 200 and response.json() == {"ok": True}
+        assert response.headers["cache-control"] == "no-store"
+        cookie = response.headers["set-cookie"]
+        assert ("Max-Age=86400" if desktop else "Max-Age=28800") in cookie
+        assert "HttpOnly" in cookie and "Secure" in cookie and "SameSite=strict" in cookie
+        assert client.cookies["great_session"].startswith("desk.") is desktop
+        me = client.get(AUTH + "me").json()
+        assert me["username"] == USER["username"] and me["role"] == "member"
+        assert ("remaining_ms" in me) is desktop
+        assert client.post(LOGIN_SEND, json=SMS).status_code == 403
+        assert client.post(LOGIN, json=data).status_code == 403
+        client.post(AUTH + "logout")
+        assert_sms_error(client.post(LOGIN, json=data), 422, "SMS_EXPIRED")
+        assert len(bound.checks) == 1
+    contents = bound.store.path.read_bytes()
+    assert PHONE.encode() not in contents and CODE.encode() not in contents
+
+
+def test_login_send_rejects_invalid_requests_and_throttles_unbound_numbers(setup):
+    with setup.connect() as client:
+        for endpoint in (LOGIN_SEND, LOGIN):
+            assert client.post(endpoint, json={}, headers={"Origin": "https://other.example"}).status_code == 403
+            assert client.post(endpoint, json={}, headers={"Host": "other.example"}).status_code == 400
+        for change in ({"consent": False}, {"consent": 1}, {"phone": "123"}, {"other": True}):
+            assert client.post(LOGIN_SEND, json=SMS | change).status_code == 400
+        for n in range(6):
+            response = client.post(LOGIN_SEND, json=SMS | {"phone": f"1380000000{n}"})
+            assert_sms_error(response, 404, "PHONE_NOT_BOUND")
+        assert client.post(LOGIN_SEND, json=SMS).status_code == 429
+    assert setup.sends == []
+    with setup.store.connect() as db:
+        assert db.execute("SELECT count(*) FROM registration_send").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("change,status,code", [
+    ("UPDATE account SET enabled=0 WHERE role='member'", 403, "ACCOUNT_DISABLED"),
+    ("DELETE FROM registration_phone", 404, "PHONE_NOT_BOUND"),
+])
+def test_login_revoked_before_send_or_check(bound, change, status, code):
+    with bound.connect() as client:
+        data = login_challenge(client)
+        bound.sends.clear()
+        with bound.store.connect() as db:
+            db.execute(change)
+        assert_sms_error(client.post(LOGIN_SEND, json=SMS), status, code)
+        assert_sms_error(client.post(LOGIN, json=data), status, code)
+        assert bound.sends == bound.checks == []
+        assert client.get(AUTH + "me").status_code == 401
+    with bound.store.connect() as db:
+        assert [tuple(r) for r in db.execute(
+            "SELECT state, attempts FROM registration_send WHERE purpose='login'")] == [("closed", 0)]
+
+
+def test_login_rechecks_account_after_provider(bound):
+    def disable(*args):
+        with bound.store.connect() as db:
+            db.execute("UPDATE account SET enabled=0 WHERE role='member'")
+        return True
+
+    bound.check = disable
+    with bound.connect() as client:
+        assert_sms_error(client.post(LOGIN, json=login_challenge(client)), 403, "ACCOUNT_DISABLED")
+        assert client.get(AUTH + "me").status_code == 401
+
+
+def test_cross_purpose_replay_never_calls_provider(bound):
+    with bound.connect() as client:
+        signup = registration(client)
+        data = {key: signup[key] for key in ("phone", "code", "sms_id")}
+        assert_sms_error(client.post(LOGIN, json=data), 422, "SMS_EXPIRED")
+        bound.now += 60
+        login = login_challenge(client)
+        other = USER | {"username": "different"}
+        assert_sms_error(client.post(REGISTER, json=other | login), 422, "SMS_EXPIRED")
+        assert_sms_error(client.post(REGISTER, json=other | data), 422, "SMS_EXPIRED")
+        assert bound.checks == []
+        assert client.post(LOGIN, json=login).status_code == 200
+
+
+def test_login_without_registration(bound):
+    with bound.connect(enabled=False) as client:
+        assert client.get(AUTH + "registration").json() == {"enabled": False, "sms_login_enabled": True}
+        page = client.get("/login").text
+        assert 'id="tab-sms"' in page and 'id="switch-mode"' not in page
+        assert client.post(SEND, json=SMS).status_code == 403
+        assert client.post(REGISTER, json=USER).status_code == 403
+        assert client.post(LOGIN, json=login_challenge(client)).status_code == 200
+
+
+def test_upgrade_legacy_send_table_preserves_pending_registration(setup):
+    with setup.connect() as client:
+        data = registration(client)
+    with setup.store.connect() as db:
+        db.execute("ALTER TABLE registration_send DROP COLUMN purpose")
+        assert len(db.execute("PRAGMA table_info(registration_send)").fetchall()) == 6
+    with setup.connect() as client:
+        with setup.store.connect() as db:
+            assert db.execute("SELECT purpose FROM registration_send").fetchone()[0] == "register"
+        assert client.post(REGISTER, json=data).status_code == 201
+    setup.now += 60
+    with setup.connect() as client:
+        assert client.post(LOGIN, json=login_challenge(client)).status_code == 200
+
+
+@pytest.mark.parametrize("limits,expected", [
+    ({"monthly_limit": 1}, "SMS_MONTHLY_LIMIT"),
+    ({"daily_per_phone": 1}, "SMS_DAILY_LIMIT"),
+    ({"hourly_per_ip": 1}, "SMS_NETWORK_LIMIT"),
+])
+def test_login_shares_registration_quotas(bound, limits, expected):
+    with bound.connect(**limits) as client:
+        assert_sms_error(client.post(LOGIN_SEND, json=SMS), 429, expected)
+        assert bound.sends == []
+
+
+def test_login_cooldown_invalid_codes_expiry_and_limit(bound):
+    with bound.connect() as client:
+        bound.now -= 20
+        response = client.post(LOGIN_SEND, json=SMS)
+        assert_sms_error(response, 429, "SMS_COOLDOWN")
+        assert response.headers["Retry-After"] == "20"
+        bound.now += 20
+        data = login_challenge(client)
+        assert_sms_error(client.post(SEND, json=SMS), 429, "SMS_COOLDOWN")
+        # The malformed phone belongs to its own bucket. The other three count toward this number's ten.
+        for change in ({"phone": "123"}, {"sms_id": "A"*32}, {"code": "abcdef"}, {"code": "123"}):
+            assert_sms_error(client.post(LOGIN, json=data | change), 422, "SMS_EXPIRED")
+        for i in range(5):
+            result = client.post(LOGIN, json=data | {"code": "000000"})
+            assert_sms_error(result, 422, "SMS_INVALID" if i < 4 else "SMS_EXPIRED")
+        assert_sms_error(client.post(LOGIN, json=data), 422, "SMS_EXPIRED")
+        bound.now += 60
+        new = login_challenge(client)
+        bound.now += 300
+        assert_sms_error(client.post(LOGIN, json=new), 422, "SMS_EXPIRED")
+        assert client.post(LOGIN, json=new).status_code == 429
+        assert len(bound.checks) == 5
+
+
+def test_login_provider_failure_and_retry(bound):
+    with bound.connect() as client:
+        bound.fail = True
+        assert_sms_error(client.post(LOGIN_SEND, json=SMS), 503, "SMS_UNAVAILABLE")
+        bound.now += 60
+        bound.fail = False
+        data = login_challenge(client)
+        bound.fail = True
+        assert_sms_error(client.post(LOGIN, json=data), 503, "SMS_UNAVAILABLE")
+        bound.fail = False
+        assert client.post(LOGIN, json=data).status_code == 200
+
+
+def test_login_session_failure_rolls_back_consumption(bound):
+    with bound.store.connect() as db:
+        db.execute("CREATE TRIGGER reject_session BEFORE INSERT ON session BEGIN SELECT RAISE(ABORT, 'fail'); END")
+    with bound.connect() as client:
+        data = login_challenge(client)
+        response = client.post(LOGIN, json=data)
+        assert response.status_code == 503 and "set-cookie" not in response.headers
+        assert client.get(AUTH + "me").status_code == 401
+        assert_sms_error(client.post(LOGIN, json=data), 422, "SMS_EXPIRED")
+    with bound.store.connect() as db:
+        assert db.execute("SELECT count(*) FROM session").fetchone()[0] == 0
+        assert db.execute("SELECT state FROM registration_send WHERE purpose='login'").fetchone()[0] == "checking"
+
+
 def test_required_for_all_clients_and_existing_members_still_login(setup):
     with setup.connect() as client:
-        assert client.get(AUTH + "registration").json() == {"enabled": False, "sms_enabled": True}
+        assert client.get(AUTH + "registration").json() == {
+            "enabled": False, "sms_enabled": True, "sms_login_enabled": True}
         assert 'id="send-sms"' in client.get("/login").text
         for headers in ({}, {"X-GREAT-Client": "desktop"}):
             assert client.post(REGISTER, json=USER, headers=headers).status_code == 400
@@ -86,7 +285,9 @@ def test_required_for_all_clients_and_existing_members_still_login(setup):
         assert setup.sends == []
         assert client.post(AUTH + "login", json=OWNER).status_code == 200
         assert client.post(SEND, json=SMS).status_code == 403
-        assert client.post(AUTH + "users", json=USER | {"current_password": OWNER["password"]}).status_code == 201
+        assert client.post(AUTH + "users", json=USER | {"current_password": OWNER["password"]}).status_code == 400
+        invite = USER | {"current_password": OWNER["password"], "phone": PHONE}
+        assert client.post(AUTH + "users", json=invite).status_code == 201
 
 
 def test_registration_replay_binding_and_desktop_session(setup):
@@ -154,7 +355,12 @@ def test_refused_resend_preserves_code_across_restart(setup, limits, expected):
         assert len(setup.sends) == len(setup.checks) == 1
 
 
-def test_resend_while_cloud_check_is_pending(setup):
+@pytest.mark.parametrize("login", [False, True])
+def test_resend_while_cloud_check_is_pending(setup, login, request):
+    if login:
+        request.getfixturevalue("bound")
+    challenge = login_challenge if login else registration
+    endpoint = LOGIN if login else REGISTER
     started, release = Event(), Event()
     check = setup.check
 
@@ -165,17 +371,17 @@ def test_resend_while_cloud_check_is_pending(setup):
 
     setup.check = delayed_check
     with setup.connect() as a, setup.connect() as b, ThreadPoolExecutor(1) as pool:
-        original = registration(a)
-        pending = pool.submit(a.post, REGISTER, json=original)
+        original = challenge(a)
+        pending = pool.submit(a.post, endpoint, json=original)
         try:
             assert started.wait(10)
             setup.now += 61
-            replacement = registration(b)
+            replacement = challenge(b)
         finally:
             release.set()
         assert pending.result().json()["error"]["code"] == "SMS_EXPIRED"
         assert a.get(AUTH + "me").status_code == 401
-        assert b.post(REGISTER, json=replacement).status_code == 201
+        assert b.post(endpoint, json=replacement).status_code == (200 if login else 201)
         assert b.get(AUTH + "me").json()["username"] == USER["username"]
 
 
@@ -233,6 +439,9 @@ def test_disabled_unconfigured_and_wrong_key_fail_closed(setup, monkeypatch):
         for service in (client, missing_flag):
             assert service.get(AUTH + "registration").json() == {"enabled": False}
             assert service.post(SEND, json=SMS).status_code == 403
+            assert service.post(LOGIN_SEND, json=SMS).status_code == 403
+            assert service.post(LOGIN, json={}).status_code == 403
+            assert 'id="tab-sms"' not in service.get("/login").text
             assert service.post(REGISTER, json=USER).status_code == 403
             assert service.post(AUTH + "login", json=OWNER).status_code == 200
     monkeypatch.setattr(sms, "load_credentials", sms_provider.load_credentials)
@@ -383,5 +592,122 @@ setImmediate(()=>{
 })
 """
     result = subprocess.run(["node", "-e", script], input=page, cwd=root, encoding="utf-8",
-                            capture_output=True, timeout=30)
+                            capture_output=True, timeout=90)
+    assert result.returncode == 0, result.stderr
+
+
+def test_browser_sms_login_and_bound_phone(setup):
+    root = Path(__file__).resolve().parents[2]
+    if not shutil.which("node") or not (root / "frontend/node_modules/jsdom").is_dir():
+        pytest.skip("Browser script checks require Node.js and jsdom")
+    with setup.connect() as client:
+        page = client.get("/login").text
+    script = r"""
+const {JSDOM} = require('./frontend/node_modules/jsdom')
+const assert = require('node:assert/strict')
+const dom = new JSDOM(require('node:fs').readFileSync(0,'utf8'), {
+  url:'https://great-assistant.com/login?workspace=knowledge#connector_code=abcdefgh', runScripts:'outside-only'
+})
+const w=dom.window, doc=w.document, id=name=>doc.getElementById(name), calls=[], dest=[]
+const settle=()=>new Promise(resolve=>setImmediate(resolve))
+const consent=doc.querySelector('[name=consent]'), send=id('send-sms'), form=id('auth-form')
+const phone='13800000001', code='081426', sms_id='a'.repeat(32)
+let now=w.Date.now(), error
+w.Date.now=()=>now
+w.fetch=async(url,opts)=>{
+  if(opts.method!=='POST')return {status:200}
+  calls.push([url,JSON.parse(opts.body)])
+  const status=error?.status || 200
+  const data=error ? {error} : {ok:true,sms_id}
+  error=null
+  return {ok:status===200,status,text:async()=>JSON.stringify(data)}
+}
+new w.Function('location',doc.querySelector('script').textContent)({
+  hash:w.location.hash,search:w.location.search,replace:x=>dest.push(x)
+})
+async function check(){
+  assert.equal(new Set([...doc.querySelectorAll('[id]')].map(el=>el.id)).size,doc.querySelectorAll('[id]').length)
+  assert.equal(id('tab-password').getAttribute('aria-selected'),'true')
+  assert.ok(id('sms-fields').disabled && id('sms-fields').hidden)
+  id('password').value='old'
+  id('tab-sms').click()
+  assert.equal(id('password').value,'')
+  assert.ok(id('password-fields').disabled && !id('sms-fields').disabled)
+  assert.equal(doc.activeElement,id('phone'))
+  id('tab-password').click()
+  assert.ok(!id('password-fields').disabled && id('sms-fields').disabled)
+  id('switch-mode').click()
+  assert.ok(id('login-tabs').hidden && !id('registration-confirm-fields').disabled)
+  assert.match(id('consent-text').textContent,/注册短信/)
+  id('username').value='student'
+  id('password').value=id('new_password_confirm').value='fixture-password'
+  id('phone').value=phone
+  consent.click()
+  send.click()
+  await settle()
+  id('code').value=code
+  error={status:409,code:'PHONE_BOUND',message:'已绑定'}
+  form.requestSubmit()
+  await settle()
+  assert.match(id('message').textContent,/直接改用手机验证码登录/)
+  const shortcut=id('switch-to-sms-login')
+  assert.equal(shortcut.hidden,false)
+  shortcut.click()
+  assert.ok(shortcut.hidden && !id('login-tabs').hidden && id('registration-confirm-fields').disabled)
+  assert.equal(id('tab-sms').getAttribute('aria-selected'),'true')
+  assert.match(id('consent-text').textContent,/登录短信/)
+  assert.equal(id('phone').value,phone)
+  assert.equal(id('password').value+id('new_password_confirm').value+id('code').value,'')
+  assert.ok(!consent.checked && send.disabled)
+  assert.equal(doc.activeElement,consent)
+  consent.click()
+  id('code').value=code
+  form.requestSubmit()
+  assert.equal(calls.length,2)
+  assert.match(id('message').textContent,/请先获取/)
+  now+=61000
+  send.disabled=false
+  send.click()
+  await settle()
+  assert.deepEqual(calls[2],['/api/v1/auth/login/sms/send',{phone,consent:true}])
+  assert.ok(send.disabled)
+  id('code').value=code
+  now+=61000
+  send.disabled=false
+  error={status:429,code:'SMS_COOLDOWN',message:'请稍后再试。',retry_after:17}
+  send.click()
+  await settle()
+  assert.match(send.textContent,/17 秒/)
+  assert.equal(id('code').value,code)
+  error={status:422,code:'SMS_INVALID',message:'验证码不正确。'}
+  form.requestSubmit()
+  await settle()
+  assert.equal(id('code').value,'')
+  assert.equal(doc.activeElement,id('code'))
+  id('code').value=code
+  error={status:422,code:'SMS_EXPIRED',message:'已失效'}
+  form.requestSubmit()
+  await settle()
+  id('code').value=code
+  form.requestSubmit()
+  assert.equal(calls.length,6)
+  assert.match(id('message').textContent,/请先获取/)
+  now+=18000
+  send.disabled=false
+  send.click()
+  await settle()
+  w.sessionStorage.setItem('knowledge-draft:old','private')
+  id('username').value=''
+  id('code').value=code
+  form.requestSubmit()
+  await settle()
+  assert.deepEqual(calls[7],['/api/v1/auth/login/sms',{phone,code,sms_id}])
+  assert.deepEqual(dest,['/?workspace=knowledge#connector_code=abcdefgh'])
+  assert.equal(id('phone').value+id('code').value,'')
+  assert.equal(w.sessionStorage.getItem('knowledge-draft:old'),null)
+}
+check().finally(()=>w.close()).catch(e=>{console.error(e);process.exitCode=1})
+"""
+    result = subprocess.run(["node", "-e", script], input=page, cwd=root, encoding="utf-8",
+                            capture_output=True, timeout=90)
     assert result.returncode == 0, result.stderr

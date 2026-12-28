@@ -189,12 +189,16 @@ def test_username_change_requires_current_password_and_revokes_all_sessions(clie
 def test_password_change_persists_without_reimporting_original_credentials(client, auth_root):
     assert login(client).status_code == 200
     assert change(client, password="short").status_code == 400
-    assert change(client, password="replacement-fixture-password!").status_code == 200
+    assert change(client, password="replacement-fixture-password!").status_code == 403
+    assert 'name="new_password"' not in client.get("/account").text
+    from great_agent.account_invitations import rotate_admin
+    rotate_admin(AuthStore(auth_root), "owner", PASSWORD, "replacement-fixture-password!")
+    assert client.get("/api/v1/auth/me").status_code == 401
     restarted = AuthStore(auth_root)
     with pytest.raises(HTTPException) as rejected:
         restarted.login("owner", PASSWORD)
     assert rejected.value.status_code == 401
-    assert restarted.session(restarted.login("renamed", "replacement-fixture-password!")) is not None
+    assert restarted.session(restarted.login("owner", "replacement-fixture-password!")) is not None
 
 
 DESKTOP = {"Origin": ORIGIN, "X-GREAT-Client": "desktop"}

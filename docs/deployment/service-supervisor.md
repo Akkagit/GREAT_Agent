@@ -43,6 +43,27 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File F:\GREAT_Agent\scripts\m
 
 持久状态、最近 100 条恢复事件和滚动日志在 `F:\GREAT_Agent\data\service-supervisor`；服务原日志仍在 `data/activations/public-gateway-20261118`。状态页不展示凭据或科研内容。
 
+## 移动硬盘上的本机服务
+
+当部署目录为 `F:\GREAT_Agent` 且已有守护任务时，可为当前用户安装 `GREATAgent-StorageRecovery`。安装时记录当前 F 盘的卷标识。移动硬盘和系统电源策略保持原样。此任务不唤醒电脑，Windows 用户登录、解锁、系统恢复或 F 盘挂载时运行。开发版桌面端也能在连接失败时请求运行，每分钟最多一次。
+
+```powershell
+# 安装或更新
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File F:\GREAT_Agent\scripts\manage-storage-recovery.ps1 -Action install
+# 查看触发器和最近一次结果
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File F:\GREAT_Agent\scripts\manage-storage-recovery.ps1 -Action status
+# 检查一次
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File F:\GREAT_Agent\scripts\manage-storage-recovery.ps1 -Action run
+# 仅移除附加恢复任务，保留原守护程序和业务服务
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File F:\GREAT_Agent\scripts\manage-storage-recovery.ps1 -Action remove
+```
+
+唤醒时如果 F 盘尚未挂载，脚本可能无法启动。系统会在 F 盘挂载事件到达时再次触发任务，任务失败后也会每分钟重试一次，最多三次。脚本启动后每两秒检查一次，最多等待三分钟。只有卷标识匹配、部署文件齐全、控制文件明确允许自动恢复、原守护任务身份及命令正确时，才会请求启动已停止的守护任务。整个过程不改变维护状态，不停止正在运行的守护或业务进程。实际服务恢复沿用原有的进程身份、任务保护和重试规则。
+
+任务结果 0 表示 API 已恢复，或当前处于维护、任务禁用等无需启动的状态。结果 2 表示等待超时。请结合[本机状态页](http://127.0.0.1:8767/)核对心跳和组件状态。硬盘断开或系统休眠期间无法保证服务在线。若反复出现 Windows 磁盘或延迟写入错误，应检查连接和供电，维护前备份数据。
+
+离线模拟测试使用 `scripts/tests/test-storage-recovery.ps1`，不触碰实际任务、运行状态和数据库。
+
 ## 独立开发实例
 
 `scripts/prepare_dev_config.py` 从本机配置生成 `config/local-dev.toml`，存在时拒绝覆盖。开发端口默认 8766，数据库为 `data/dev/great_agent.db`，知识库为 `data/dev/knowledge`，运行目录为 `data/dev/runs`。科研 Worker 默认禁用，解算器指向不存在的开发占位路径。主实例的数据不复制到开发库。

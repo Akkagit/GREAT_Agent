@@ -165,8 +165,9 @@ def test_combined_usage_session_bound_and_csv(root):
     with TestClient(app, base_url=ORIGIN, headers={'Origin': ORIGIN}) as client:
         assert client.post(path, headers=desktop, json=call).status_code == 401
         assert client.post('/api/v1/auth/login',json={'username':'owner','password':PASSWORD}).is_success
-        assert client.post('/api/v1/auth/users',json={'username':'alice','password':MEMBER_PASSWORD,
-                                                     'current_password':PASSWORD}).is_success
+        from great_agent.web_auth import AuthStore, COOKIE
+        auth_store = AuthStore(root)
+        auth_store.create_user(client.cookies.get(COOKIE), "alice", MEMBER_PASSWORD, PASSWORD)
         with TestClient(app, base_url=ORIGIN, headers={'Origin':ORIGIN}) as member:
             assert member.post('/api/v1/auth/login',json={'username':'alice','password':MEMBER_PASSWORD}).is_success
             assert member.get('/api/v1/admin/usage',headers=desktop).status_code == 403

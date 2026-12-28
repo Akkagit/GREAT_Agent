@@ -37,10 +37,9 @@ def test_private_uploads_and_published_shared_originals_with_authenticated_accou
         member = TestClient(app, base_url=ORIGIN, headers=headers, follow_redirects=False)
         try:
             assert login(admin).status_code == 200
-            response = admin.post('/api/v1/auth/users', json={
-                'username': 'member', 'password': member_password, 'current_password': PASSWORD,
-            })
-            assert response.status_code == 201, response.text
+            from great_agent.web_auth import AuthStore, COOKIE
+            auth_store = AuthStore(tmp_path, database_path=database.with_name("web_auth.db"))
+            auth_store.create_user(admin.cookies.get(COOKIE), "member", member_password, PASSWORD)
             assert login(member, 'member', member_password).status_code == 200
             assert member.get('/api/v1/auth/users').status_code == 403
             assert member.get('/api/v1/auth/me').json()['role'] == 'member'

@@ -12,23 +12,23 @@ import httpx
 from pydantic import SecretStr
 
 from .search_queries import keywords
-from .web_search import AcademicSource, SearchUnavailable, _text
+from .web_search import AcademicSource, SearchTimeout, SearchUnavailable, WebSearch, _text
 
 OPENALEX_URL = 'https://api.openalex.org/works'
 FIELDS = ('id,doi,title,publication_year,primary_location,authorships,abstract_inverted_index,'
           'is_retracted,type')
 
 
-def _abstract(index):
+def _abstract(index, max_chars=760):
     if not isinstance(index, dict):
         return ''
     words = {}
     for token, positions in index.items():
         if isinstance(token, str) and isinstance(positions, list):
             for i in positions:
-                if type(i) is int and 0 <= i < 160:
+                if type(i) is int and 0 <= i < (160 if max_chars == 760 else 1000):
                     words[i] = token[:100]
-    return _text(' '.join(words[i] for i in sorted(words)), 760)
+    return _text(' '.join(words[i] for i in sorted(words)), max_chars)
 
 
 def _name(record):
@@ -98,6 +98,43 @@ class OpenAlexSearch:
         self._key = key or SecretStr('')
         self.transport = transport
 
+    async def lookup_doi(self, doi: str) -> dict:
+        """Fetch exactly one public record. Never follow a publisher or OA link."""
+        missing = {'found': False}
+        if not re.fullmatch(r'10\.\d{4,9}/[^\s?#\\]+', doi) or any(
+                part in ('.', '..') for part in doi.split('/')):
+            return missing
+        url = f"{OPENALEX_URL}/https://doi.org/{quote(doi, safe='/')}"
+        params = {'select': 'doi,title,abstract_inverted_index,open_access,is_retracted'}
+        headers = {'Accept': 'application/json'}
+        if self._key.get_secret_value().strip():
+            headers['Authorization'] = 'Bearer ' + self._key.get_secret_value().strip()
+        try:
+            async with asyncio.timeout(8), httpx.AsyncClient(
+                    transport=self.transport, follow_redirects=False, timeout=8) as client:
+                async with client.stream('GET', url, params=params, headers=headers) as response:
+                    if response.status_code != 200:
+                        return missing
+                    raw = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(raw) + len(chunk) > 2_000_000:
+                            return missing
+                        raw.extend(chunk)
+            row = json.loads(raw)
+            if not isinstance(row, dict) or row.get('is_retracted'):
+                return missing
+            actual = re.sub(r'^https?://(?:dx\.)?doi\.org/', '', str(row.get('doi') or ''), flags=re.I)
+            if actual and actual.casefold() != doi.casefold():
+                return missing
+            oa = row.get('open_access')
+            oa = oa if isinstance(oa, dict) else {}
+            url = _text(oa.get('oa_url'), 2000)
+            return {'doi': doi, 'title': _text(row.get('title'), 500), 'source': 'openalex',
+                    'abstract': _abstract(row.get('abstract_inverted_index'), 5000),
+                    'is_oa': oa.get('is_oa') is True, 'oa_url': url if url.startswith('https://') else ''}
+        except (TimeoutError, httpx.HTTPError, ValueError, RecursionError):
+            return missing
+
     async def search(self, query):
         headers = {'Accept': 'application/json'}
         if self._key.get_secret_value().strip():
@@ -119,7 +156,9 @@ class OpenAlexSearch:
             if not isinstance(data, dict) or not isinstance(data.get('results'), list):
                 raise ValueError('invalid response')
             return works_from(data['results'])
-        except (TimeoutError, httpx.HTTPError, ValueError, RecursionError):
+        except (TimeoutError, httpx.TimeoutException):
+            raise SearchTimeout('OpenAlex 论文检索超时，请稍后再试。') from None
+        except (httpx.HTTPError, ValueError, RecursionError):
             raise SearchUnavailable('暂时无法获取 OpenAlex 论文，请稍后再试。') from None
 
 
@@ -132,39 +171,53 @@ class SearchBatch:
     def desktop(self):
         return {'items': [{'type': 'academic_citation' if isinstance(s, AcademicSource) else 'web_citation',
                            **asdict(s)} for s in self.sources], 'notices': self.notices,
-                'queries': self.metrics['search_queries']}
+                'queries': self.metrics['search_queries'], 'channel_errors': self.metrics.get('channel_errors', [])}
 
 
-async def retrieve(question, *, web, academic, web_search, academic_search):
+async def retrieve(question, *, web, academic, web_search, academic_search,
+                   web_query_override: str = '', academic_query_override: str = ''):
     """One request per enabled provider. Never include bindings, prompts, notes or history."""
     plan = keywords(question)
-    queries, metrics, notices = {}, {}, []
+    web_query = web_query_override.strip()[:120]
+    academic_query = academic_query_override.strip()[:150]
+    queries, metrics, notices, errors = {}, {}, [], []
     providers = []
     if web_search:
-        providers.append(('web', web if web and web.configured else None, plan.web, '网页'))
+        providers.append(('web', web if web and web.configured else None, web_query or plan.web, '网页'))
     if academic_search:
-        providers.append(('academic', academic, work_query(plan), 'OpenAlex 论文'))
+        providers.append(('academic', academic, academic_query or work_query(plan), 'OpenAlex 论文'))
 
     async def one(channel, provider, query, name):
+        def failure(message, code='UNAVAILABLE', retryable=True):
+            errors.append(dict(channel=channel, code=code, query=query, message=message, retryable=retryable))
+            return (), message
+
         metrics[channel + '_search_calls'] = 0
         if not provider:
-            return (), '服务器尚未配置智谱搜索密钥。' if channel == 'web' else '服务器未启用 OpenAlex。'
+            return failure('服务器尚未配置智谱搜索密钥。' if channel == 'web' else '服务器未启用 OpenAlex。', retryable=False)
         if not query:
-            return (), f'未提取到有效的{name}检索词。'
+            return failure(f'未提取到有效的{name}检索词。', 'EMPTY', False)
         queries[channel] = query
         metrics[channel + '_search_calls'] = 1
         try:
-            if channel == 'web':
+            if channel == 'web' and web_query:
+                # Never add a domain filter inferred from text outside the confirmed query.
+                options = {'approved_query': True} if isinstance(provider, WebSearch) else {}
+                items = await provider.search(query, **options)
+            elif channel == 'web':
                 items = await provider.search(query, preferred_domain=plan.domain, official=plan.official)
                 if plan.official and plan.domain:
                     queries[channel] = f'{query} · {plan.domain}'
             else:
                 items = await provider.search(query)
-            return items, '' if items else f'未找到可引用的{name}结果。'
+            return (items, '') if items else failure(f'未找到可引用的{name}结果。', 'EMPTY', False)
+        except (TimeoutError, httpx.TimeoutException, SearchTimeout):
+            return failure(f'{name}检索超时，请稍后再试。', 'TIMEOUT')
         except SearchUnavailable as exc:
-            return (), str(exc)
-        except (TimeoutError, httpx.HTTPError):
-            return (), f'{name}检索超时或服务不可用。'
+            return failure(str(exc))
+        except Exception:
+            # A provider exception must not abort the other provider or local evidence.
+            return failure(f'{name}检索服务不可用。')
 
     replies = await asyncio.gather(*(one(*p) for p in providers))
     sources = []
@@ -173,7 +226,8 @@ async def retrieve(question, *, web, academic, web_search, academic_search):
         sources.extend(items)
         if notice:
             notices.append(notice)
-        if channel == 'web' and plan.official and plan.domain and not items and metrics['web_search_calls']:
+        if channel == 'web' and not web_query and plan.official and plan.domain and not items and metrics['web_search_calls']:
             notices.append(f'没有检索到 {plan.domain} 官网资料，请勿将第三方内容视为官方结论。')
     metrics['search_queries'] = queries
+    metrics['channel_errors'] = errors
     return SearchBatch(tuple(sources), notices, metrics)

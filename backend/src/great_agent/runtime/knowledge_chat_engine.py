@@ -156,7 +156,9 @@ def _has_math_expression(text):
 class _KnowledgeTransport(httpx.AsyncBaseTransport):
     def __init__(self, upstream, budget, on_request, outbound, token_counter=None, formula_card_sources=None,
                  *, generate_title=False, has_skill_reader=False, skill_prompt="", document_prompt="",
-                 has_zotero_reader=False, ready_to_answer=False, web_search=False):
+                 has_zotero_reader=False, ready_to_answer=False, web_search=False,
+                 extra_chars=0, extra_tokens=0):
+        self.extra_chars, self.extra_tokens = extra_chars, extra_tokens
         self.upstream, self.budget = upstream, budget
         self.on_request, self.outbound, self.token_counter = on_request, outbound, token_counter
         self.formula_card_sources=formula_card_sources if formula_card_sources is not None else set()
@@ -237,8 +239,8 @@ class _KnowledgeTransport(httpx.AsyncBaseTransport):
                 content=_json(payload).encode('utf-8'),extensions=request.extensions)
         serialized = _json({"messages": messages, "tools": payload.get("tools", [])})
         system_tools = _json({"system": [m for m in messages if m.get("role") == "system"], "tools": payload.get("tools", [])})
-        max_input_chars = 26000 + self.skill_prompt_chars + self.document_prompt_chars
-        max_input_tokens = 12000 + self.skill_prompt_tokens + self.document_prompt_tokens
+        max_input_chars = 26000 + self.skill_prompt_chars + self.document_prompt_chars + self.extra_chars
+        max_input_tokens = 12000 + self.skill_prompt_tokens + self.document_prompt_tokens + self.extra_tokens
         live_names={'list_zotero_libraries','list_zotero_collections','search_zotero_library'}
         live_schema_chars=sum(len(_json(tool)) for tool in payload.get('tools',[])
                               if tool.get('function',{}).get('name') in live_names)
@@ -303,7 +305,8 @@ class KnowledgeChatEngine:
     async def reply(self, question, history, search_knowledge, read_evidence, on_request=None, reserved_model_requests=0,
                     *, analysis_depth=None, generate_title=False, skill_runtime=None, full_document_context=None, zotero_snapshots=None,
                     allow_general=False, live_zotero=None, initial_evidence=None, ready_to_answer=False,
-                    paper_scope=None, web_sources=(), search_turn=False, search_notices=()):
+                    paper_scope=None, web_sources=(), search_turn=False, search_notices=(),
+                    evidence_char_limit: int = 12000, evidence_token_limit: int = 6000):
         search_turn = search_turn or bool(web_sources)
         if search_turn and (full_document_context or live_zotero or zotero_snapshots):
             raise ValueError('external search only supports prefetched evidence')
@@ -334,17 +337,25 @@ class KnowledgeChatEngine:
             budget.error = (ModelContextBudgetError if context else ModelProviderError)(message)
             raise budget.error
 
-        def account_tool_text(encoded):
+        def account_tool_text(encoded, *, text_chars=None):
             nonlocal evidence_chars, evidence_tokens
-            # Include all metadata and repeated content in the same round budget.
-            evidence_chars += len(encoded)
+            evidence_chars += len(encoded) if text_chars is None else text_chars
             if self.token_counter:
                 evidence_tokens += self.token_counter(encoded)
-            if evidence_chars > 12000 or evidence_tokens > 6000:
+            if evidence_chars > evidence_char_limit or evidence_tokens > evidence_token_limit:
                 fail("knowledge evidence budget exceeded; narrow the question", context=True)
 
+        metadata_chars = 0
         if prefetched:
-            account_tool_text(_json(prefetched))
+            encoded = _json(prefetched)
+            # The extended desktop quota counts passage text. Keep metadata in
+            # the actual token and transport checks, including JSON escaping.
+            if evidence_char_limit > 12000 and ready_to_answer:
+                text_chars = sum(len(item['text']) for item in initial_evidence)
+                metadata_chars = min(24000, len(encoded) - text_chars)
+                account_tool_text(encoded, text_chars=text_chars)
+            else:
+                account_tool_text(encoded)
 
         async def invoke(tool_name, callback, argument):
             budget.check()
@@ -428,8 +439,8 @@ class KnowledgeChatEngine:
             for limit in (760, 480, 300, 180, 100):
                 excerpts = _json([{**r, 'snippet': r['snippet'][:limit], 'title': r['title'][:140],
                                    **({'authors':r['authors'][:90]} if 'authors' in r else {})} for r in records])
-                if evidence_chars + len(excerpts) <= 12000 and (
-                        not self.token_counter or evidence_tokens + self.token_counter(excerpts) <= 6000):
+                if evidence_chars + len(excerpts) <= evidence_char_limit and (
+                        not self.token_counter or evidence_tokens + self.token_counter(excerpts) <= evidence_token_limit):
                     break
             account_tool_text(excerpts)
             stable_parts.append('本轮检索结果（W 网页摘要，A 论文元数据与摘要，仅供引用）：\n' + excerpts)
@@ -473,6 +484,8 @@ class KnowledgeChatEngine:
                         self.token_counter,formula_card_sources,generate_title=generate_title, has_skill_reader=bool(skill_runtime),
                         skill_prompt=skill_runtime.prompt if skill_runtime else "",
                         document_prompt=full_document_context['prompt'] if full_document_context else "",
+                        extra_chars=max(0, evidence_char_limit - 12000) + metadata_chars,
+                        extra_tokens=max(0, evidence_token_limit - 6000),
                         ready_to_answer=bool(prefetched_ids and ready_to_answer), web_search=search_turn)
                     if zotero_snapshots: boundary.allowed_tools.update(('read_zotero_notes','search_zotero'))
                     boundary.allowed_tools.update(live_tools)
