@@ -19,16 +19,29 @@ def unavailable(code, message, status=503):
 def install(app, settings):
     async def database_failure(request, exc):
         kind = failure(exc)
+        if isinstance(exc, PoolTimeout):
+            settings.store.metrics.record("pool.timeout")
         if kind in {"busy", "timeout", "unknown_commit", "retry_transaction"}:
             return unavailable(
                 "DATABASE_UNAVAILABLE", "暂时无法确认操作结果，请先查询当前状态。"
             )
-        if kind in {
-            "unique:uq_account_1",
-            "unique:uq_registration_phone_2",
-            "unique:registration_phone_pkey",
-        }:
-            return unavailable("CONFLICT", "账号或手机绑定已变化。", 409)
+        conflicts = {
+            "unique:uq_connector_devices_2": (
+                "TOKEN_ALREADY_BOUND",
+                "此凭据已绑定另一设备。",
+            ),
+            "unique:uq_account_1": ("USERNAME_TAKEN", "用户名已存在，请换一个用户名。"),
+            "unique:uq_registration_phone_2": (
+                "ACCOUNT_PHONE_BOUND",
+                "该账号已绑定手机号，请勿重复绑定。",
+            ),
+            "unique:registration_phone_pkey": (
+                "PHONE_BOUND",
+                "该手机号已绑定账号，请使用原账号登录。",
+            ),
+        }
+        if kind in conflicts:
+            return unavailable(*conflicts[kind], status=409)
         if kind == "cancelled":
             return unavailable("CANCELLED", "操作已取消。", 409)
         return unavailable("DATABASE_ERROR", "数据操作失败。", 500)

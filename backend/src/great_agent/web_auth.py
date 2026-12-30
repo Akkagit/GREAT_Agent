@@ -346,7 +346,9 @@ class AuthStore:
             try:
                 db.execute("""UPDATE account SET username=?, salt=?, password=?,
                               version=version+1 WHERE id=?""", (username, salt, digest, row["id"]))
-            except sqlite3.IntegrityError:
+            except pg.INTEGRITY_ERRORS as exc:
+                if not pg.unique_violation(exc, "uq_account_1", "account.username"):
+                    raise
                 fail(409, "用户名已存在，请换一个用户名。")
             db.execute("DELETE FROM session WHERE account_id=?", (row["id"],))
 
@@ -430,7 +432,9 @@ class AuthStore:
                     version=version+1 WHERE id=?""",
                            (username, salt if new_password else target["salt"],
                             digest if new_password else target["password"], int(enabled), user_id))
-            except sqlite3.IntegrityError:
+            except pg.INTEGRITY_ERRORS as exc:
+                if not pg.unique_violation(exc, "uq_account_1", "account.username"):
+                    raise
                 fail(409, "用户名已存在，请换一个用户名。")
             db.execute("DELETE FROM session WHERE account_id=?", (user_id,))
             if not target["enabled"] and enabled:

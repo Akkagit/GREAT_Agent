@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sqlite3
+import threading
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from math import ceil
 from pathlib import Path
+from time import perf_counter
 
 from cryptography.fernet import Fernet
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError as DBAPIError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import sessionmaker
 
@@ -91,16 +97,69 @@ def postgres(unit):
     return getattr(getattr(unit, "dialect", None), "name", "") == "postgresql"
 
 
-def lock(unit, *, gate="writer"):
-    """S2 uses one conservative writer gate to preserve cross-store ordering."""
+class LockMetrics:
+    """Bounded samples per gate. Labels never include accounts or version IDs."""
+
+    def __init__(self):
+        self.mutex = threading.Lock()
+        self.samples = defaultdict(lambda: deque(maxlen=512))
+        self.counts = Counter()
+
+    def record(self, key, ms=None):
+        with self.mutex:
+            self.counts[key] += 1
+            if ms is not None:
+                self.samples[key].append(ms)
+        if ms is None or ms >= 250:
+            logging.getLogger(__name__).warning(
+                "pg_operation event=%s milliseconds=%s",
+                key,
+                None if ms is None else round(ms, 1),
+            )
+
+    def snapshot(self):
+        with self.mutex:
+            result = {k: {"count": n} for k, n in self.counts.items()}
+            for k, seq in self.samples.items():
+                values = sorted(seq)
+                result[k].update(
+                    p95_ms=round(values[ceil(len(values) * 0.95) - 1], 3),
+                    max_ms=round(values[-1], 3),
+                )
+            return result
+
+
+def lock(unit, *, gate="writer", version_id=None):
+    """Serialize cross-store transitions; index publications coordinate per version."""
     if postgres(unit):
         conn = unit.connection if isinstance(unit, Store) else unit
-        row = conn.execute(
-            text("SELECT name FROM ops.gates WHERE name=:gate FOR UPDATE"),
-            {"gate": gate},
-        ).first()
+        if hasattr(conn, "get_bind"):
+            conn = conn.connection()
+        context = getattr(conn.engine, "great_database", None)
+        label = "publication" if version_id is not None else gate
+        if version_id is not None:
+            stmt = (
+                "SELECT id FROM app.knowledge_versions WHERE id=:key FOR NO KEY UPDATE"
+            )
+            key = version_id
+        else:
+            stmt = "SELECT name FROM ops.gates WHERE name=:key FOR UPDATE"
+            key = gate
+        start = perf_counter()
+        try:
+            row = conn.execute(text(stmt), {"key": key}).first()
+        except DBAPIError as exc:
+            if context:
+                context.metrics.record(
+                    label + "." + failure(exc), (perf_counter() - start) * 1000
+                )
+            raise
         if not row:
-            raise RuntimeError("missing database gate")
+            raise RuntimeError("missing database lock target")
+        if context:
+            now = perf_counter()
+            context.metrics.record(label + ".wait", (now - start) * 1000)
+            conn.info.setdefault("great_locks", {}).setdefault(label, now)
     elif hasattr(unit, "get_bind"):
         unit.execute(text("BEGIN IMMEDIATE"))
     elif hasattr(unit, "exec_driver_sql"):
@@ -139,6 +198,16 @@ def failure(exc):
     return "internal"
 
 
+INTEGRITY_ERRORS = (sqlite3.IntegrityError, IntegrityError)
+
+
+def unique_violation(exc, index: str, sqlite_column: str) -> bool:
+    """Translate only the identified conflict, never a check or a foreign key."""
+    if isinstance(exc, sqlite3.IntegrityError):
+        return str(exc) == "UNIQUE constraint failed: " + sqlite_column
+    return failure(exc) == "unique:" + index
+
+
 class PermitLost(RuntimeError):
     pass
 
@@ -171,10 +240,18 @@ class DatabaseContext:
                 "-c timezone=UTC -c lock_timeout=2000 -c statement_timeout=15000",
             },
         )
+        self.metrics = LockMetrics()
         self.engine.great_database = self
         self.sessions = sessionmaker(self.engine, expire_on_commit=False)
         from sqlalchemy import event
         from sqlalchemy.orm.attributes import set_committed_value
+
+        @event.listens_for(self.engine.pool, "checkin")
+        def measure_until_checkin(dbapi_connection, record):
+            for label, started in record.info.pop("great_locks", {}).items():
+                self.metrics.record(
+                    label + ".until_checkin", (perf_counter() - started) * 1000
+                )
 
         base = (run_root or instance / "runs").resolve()
 

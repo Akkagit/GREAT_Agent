@@ -5,7 +5,6 @@ import hmac
 import logging
 import re
 import secrets
-import sqlite3
 import time
 
 from fastapi import HTTPException
@@ -262,6 +261,10 @@ class RegistrationSms:
             raise SmsError(409, "PHONE_RESERVED", "该号码已预留，请使用初始密码登录并激活。")
         try:
             db.execute("INSERT INTO registration_phone VALUES (?,?,?)", (digest, account_id, now))
-        except sqlite3.IntegrityError:
-            raise SmsError(409, "PHONE_BOUND", "该手机号已绑定账号，请使用原账号登录。") from None
+        except pg.INTEGRITY_ERRORS as exc:
+            if pg.unique_violation(exc, "registration_phone_pkey", "registration_phone.phone"):
+                raise SmsError(409, "PHONE_BOUND", "该手机号已绑定账号，请使用原账号登录。") from None
+            if pg.unique_violation(exc, "uq_registration_phone_2", "registration_phone.account_id"):
+                raise SmsError(409, "ACCOUNT_PHONE_BOUND", "该账号已绑定手机号，请勿重复绑定。") from None
+            raise
         db.execute("INSERT INTO account_phone_tail(account_id,tail) VALUES (?,?) ON CONFLICT(account_id) DO UPDATE SET tail=excluded.tail", (account_id, phone[-4:]))

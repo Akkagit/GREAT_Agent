@@ -168,9 +168,85 @@ def scope(base, docs, versions=None):
     )
 
 
-def lexical(session, base, query, limit, docs=None, versions=None):
-    terms = list(dict.fromkeys(" ".join(tokens(query)).split()))[:100]
-    if not terms:
+# Additional Chinese technical expressions for cross-language search. Keep
+# English multiword expansions adjacent, e.g. "reference satellite" is one hit.
+_DOMAIN_PHRASES = {
+    "模糊度": ("ambiguity", "ambiguities"),
+    "宽巷": ("wide lane", "wl"),
+    "窄巷": ("narrow lane", "nl"),
+    "多频": ("multi frequency", "multifrequency"),
+    "多路径": ("multipath",),
+    "周跳": ("cycle slip", "cycle slips"),
+    "参考站": ("reference station", "reference stations"),
+    "参考卫星": ("reference satellite",),
+    "流动站": ("rover", "rovers"),
+    "收敛": ("convergence",),
+    "静态": ("static",),
+    "动态": ("kinematic", "dynamic"),
+    "水平": ("horizontal",),
+    "伪距": ("pseudorange", "pseudoranges"),
+    "单差": ("single difference", "sd"),
+    "时变": ("time varying",),
+    "时间变化": ("time varying",),
+    "整数性": ("integer property",),
+    "整数特性": ("integer property",),
+    "实时": ("real time",),
+    "历元": ("epoch", "epochs"),
+    "观测方程": ("observation equation", "observation equations"),
+    "斜距": ("slant range",),
+    "载波相位": ("carrier phase",),
+}
+
+
+_FUNCTION_WORDS = frozenset(
+    "a an the and or for in of to with by at on as is are was were which how what where why does do".split()
+)
+
+
+def query_parts(query, expanded=None):
+    """Only lexer-produced tokens enter tsquery. Keep multiword aliases as phrases."""
+    if expanded is None:
+        from great_agent.db.knowledge_repository import _lexical_terms
+
+        expanded = _lexical_terms(query)
+    exact, words, pairs = tokens(query)
+    terms = dict.fromkeys((exact + " " + words + " " + pairs).split())
+    if len(terms) > 1:
+        terms = {word: None for word in terms if word not in _FUNCTION_WORDS} or terms
+    domain = [
+        term
+        for key, aliases in _DOMAIN_PHRASES.items()
+        if key in query
+        for term in aliases
+    ]
+    for alias in (*expanded, *domain):
+        if (
+            alias.casefold() in query.casefold()
+            and " " not in alias
+            and "-" not in alias
+        ):
+            continue
+        ids, parts, chinese = tokens(alias)
+        terms.update(dict.fromkeys(ids.split()))
+        for phrase in (parts, chinese):
+            if phrase:
+                terms["(" + " <-> ".join(phrase.split()) + ")"] = None
+    # Short CJK queries cannot be served by the bigram index. Keep the fallback
+    # inside the exact same ACL and fixed-version predicate, without a rebuild.
+    singles = list(
+        dict.fromkeys(
+            re.findall(
+                r"(?<![\u3400-\u9fff])[\u3400-\u9fff](?![\u3400-\u9fff])",
+                unicodedata.normalize("NFKC", query),
+            )
+        )
+    )[:4]
+    return " | ".join(list(terms)[:128]), singles
+
+
+def lexical(session, base, query, limit, docs=None, versions=None, *, expanded=None):
+    expression, singles = query_parts(query, expanded)
+    if not expression and not singles:
         return []
     if docs is None:
         docs = list(
@@ -180,19 +256,73 @@ def lexical(session, base, query, limit, docs=None, versions=None):
             )
         )
     args = scope(base, docs, versions)
-    args.update(q=" | ".join(terms), lim=limit)
-    result = session.execute(
-        text(
-            """SELECT c.id,ts_rank_cd(i.terms,q) AS score """
+    # First restrict to the authorized snapshot. Statistics computed from other
+    # libraries would change the ranks when a private document is added.
+    args.update(lim=limit)
+    if not expression:
+        args["single"] = singles
+        stmt = (
+            """SELECT c.id, sum((strpos(body.text,ch)>0)::int+
+                    2*(strpos(body.section,ch)>0)::int) AS score """
             + SCOPE
-            + """JOIN app.knowledge_terms i ON i.chunk_id=body.id AND i.generation=1
-             CROSS JOIN to_tsquery('simple',:q) q """
+            + """
+                    CROSS JOIN unnest(CAST(:single AS text[])) AS ch """
             + FILTER
-            + """ AND i.terms @@ q ORDER BY score DESC,c.ordinal,c.id LIMIT :lim"""
-        ),
-        args,
+            + """
+                    AND (strpos(body.text,ch)>0 OR strpos(body.section,ch)>0)
+                    GROUP BY c.id,c.ordinal ORDER BY score DESC,c.ordinal,c.id LIMIT :lim"""
+        )
+        return list(session.execute(text(stmt), args))
+
+    args.update(expression=expression, parts=expression.split(" | "))
+    # GIN is still eligible for candidate selection. Each matched term contributes
+    # once per chunk, with a saturating BM25 frequency and a local rarity factor.
+    # Use byte lengths as a cheap length proxy without retokenizing every chunk.
+    # Repeated section labels alone get half a hit. Bound the length bonus
+    # for short formula fragments. A match in both body and section keeps B.
+    singles_sql = ""
+    if singles:
+        args["single"] = singles
+        singles_sql = """ UNION ALL
+            SELECT id,ordinal,dl,'single:'||ch,
+                   (strpos(body_text,ch)>0)::int+2*(strpos(section,ch)>0)::int
+            FROM visible CROSS JOIN unnest(CAST(:single AS text[])) AS ch
+            WHERE strpos(body_text,ch)>0 OR strpos(section,ch)>0 """
+    stmt = (
+        """WITH visible AS NOT MATERIALIZED (
+          SELECT c.id,c.ordinal,body.id AS source_id,body.text AS body_text,body.section,
+                 (octet_length(body.text)+octet_length(body.section))::float8 AS dl
+          """
+        + SCOPE
+        + FILTER
+        + """
+        ), corpus AS (
+          SELECT count(*) AS n, greatest(1,avg(dl)) AS avgdl FROM visible
+        ), queries AS MATERIALIZED (
+          SELECT part,to_tsquery('simple',part) AS question
+          FROM unnest(CAST(:parts AS text[])) AS part
+        ), candidates AS MATERIALIZED (
+          SELECT v.id,v.ordinal,v.dl,i.terms FROM visible v
+          JOIN app.knowledge_terms i ON i.chunk_id=v.source_id AND i.generation=1
+          WHERE i.terms @@ to_tsquery('simple',:expression)
+        ), frequencies AS (
+          SELECT c.id,c.ordinal,c.dl,q.part,
+                 CASE WHEN ts_filter(c.terms,'{A,C,D}') @@ q.question THEN
+                     ts_rank_cd(ARRAY[0.2,0.2,0.4,1.0]::real[],c.terms,q.question)*5
+                 ELSE 0.5 END AS tf
+          FROM candidates c JOIN queries q ON c.terms @@ q.question
+          """
+        + singles_sql
+        + """
+        ), hits AS (
+          SELECT *,count(*) OVER(PARTITION BY part) AS df FROM frequencies
+        )
+        SELECT id,sum(ln(1+(n-df+0.5)/(df+0.5)) * tf*2.2 /
+                       (tf+1.2*(0.5+0.5*greatest(0.5,dl/avgdl)))) AS score
+        FROM hits CROSS JOIN corpus
+        GROUP BY id,ordinal ORDER BY score DESC,ordinal,id LIMIT :lim"""
     )
-    return list(result)
+    return list(session.execute(text(stmt), args))
 
 
 class PgVectorIndex:
@@ -255,13 +385,19 @@ class PgVectorIndex:
 
         def parents():
             with self.repository.sessions() as session:
-                return session.execute(
+                previous = session.scalar(
+                    text(
+                        "SELECT generation_id FROM app.knowledge_publications WHERE version_id=:v"
+                    ),
+                    dict(v=version),
+                )
+                return previous, session.execute(
                     text("""SELECT id,text FROM app.knowledge_chunks
                    WHERE version_id=:v AND text<>'' ORDER BY ordinal,id"""),
                     {"v": version},
                 ).all()
 
-        rows = await asyncio.to_thread(parents)
+        previous, rows = await asyncio.to_thread(parents)
         generation = str(uuid4())
         entries = []
         for parent, body in rows:
@@ -298,13 +434,8 @@ class PgVectorIndex:
             from .runtime import lock
 
             with self.repository.sessions.begin() as session:
-                lock(session)
-                current = session.execute(
-                    text("""SELECT id,text FROM app.knowledge_chunks
-                    WHERE version_id=:v AND text<>'' ORDER BY ordinal,id"""),
-                    {"v": version},
-                ).all()
-                require(rows == current and not self.closed, "generation changed")
+                # Staged rows stay invisible until commit. No global writer lock
+                # during vector inserts. A failure rolls back even the staging rows.
                 session.execute(
                     text("""INSERT INTO app.knowledge_index_generations
                     (id,version_id,embedding_fingerprint,tokenizer_fingerprint,config_fingerprint,status,dimensions,
@@ -329,6 +460,20 @@ class PgVectorIndex:
                     VALUES (:id,CAST(:vec AS public.vector))"""),
                     entries,
                 )
+                lock(session, version_id=version)
+                current = session.execute(
+                    text("""SELECT id,text FROM app.knowledge_chunks
+                    WHERE version_id=:v AND text<>'' ORDER BY ordinal,id"""),
+                    {"v": version},
+                ).all()
+                require(rows == current and not self.closed, "generation changed")
+                live = session.scalar(
+                    text(
+                        "SELECT generation_id FROM app.knowledge_publications WHERE version_id=:v"
+                    ),
+                    dict(v=version),
+                )
+                require(previous == live, "superseded publication")
                 session.execute(
                     text("""INSERT INTO app.knowledge_publications(version_id,generation_id) VALUES (:v,:g)
                     ON CONFLICT (version_id) DO UPDATE SET generation_id=excluded.generation_id,published_at=now()"""),

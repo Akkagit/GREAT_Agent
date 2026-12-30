@@ -4,7 +4,6 @@ from great_agent.pg import runtime as pg
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import hashlib
 import hmac
 import base64
 import json
@@ -259,10 +258,13 @@ class ConnectorRepository:
                 raise ConnectorError("AUTHORIZATION_PENDING" if row["status"] == "pending" else "AUTHORIZATION_REJECTED", "请先在网页确认本次设备授权。", 409)
             self._account(row["owner"])
             identifier = str(uuid4())
-            try:
-                db.execute("INSERT INTO connector_devices VALUES (?,?,?,?,?,?,?,'active',?)",
-                           (identifier, row["owner"], row["installation_id"], digest(token), row["name"], row["platform"], row["version"], self.clock()))
-            except sqlite3.IntegrityError:
+            # Two already approved authorizations may carry the same commitment.
+            # Only a token collision is a user error; all other constraints propagate.
+            result = db.execute("INSERT INTO connector_devices VALUES (?,?,?,?,?,?,?,'active',?) "
+                                "ON CONFLICT(token_hash) DO NOTHING",
+                                (identifier, row["owner"], row["installation_id"], digest(token),
+                                 row["name"], row["platform"], row["version"], self.clock()))
+            if result.rowcount != 1:
                 raise ConnectorError("TOKEN_ALREADY_BOUND", "此凭据已绑定另一设备。", 409) from None
             db.execute("UPDATE connector_authorizations SET status='activated',device_id=? WHERE request_id=?", (identifier, row["request_id"]))
             return self._device_public(self._device(db, identifier, row["owner"]))

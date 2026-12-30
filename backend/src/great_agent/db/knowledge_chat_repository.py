@@ -18,7 +18,7 @@ from great_agent.adapters.model_provider import MODEL_ERROR_MESSAGES
 from great_agent.db import knowledge_artifacts as artifacts
 from great_agent.db.knowledge_schema import ensure_lexical_generation
 from great_agent.db.conversation_models import (
-    ConversationModel as Conversation, ConversationRunModel as Run,
+    ConversationModel as Conversation,
     ConversationMessageModel as Message, ConversationEventModel as Event,
 )
 from great_agent.db.conversation_repository import ConversationRepository, ConversationConflict
@@ -625,7 +625,7 @@ class KnowledgeChatRepository:
                 from great_agent.pg.search import lexical
                 pairs = snapshot["document_versions"]
                 matches = lexical(session, snapshot["base_id"], query, limit,
-                                  [p["document_id"] for p in pairs], [p["version_id"] for p in pairs])
+                                  [p["document_id"] for p in pairs], [p["version_id"] for p in pairs], expanded=terms)
             else:
                 ensure_lexical_generation(session.connection())
                 parameters = {'match': ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms),

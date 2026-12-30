@@ -1,0 +1,24 @@
+[Unit]
+Description=Prepare offline GREAT file access as the instance owner
+ConditionPathExists=/run/great-gateway/maintenance
+After=great-api.service
+OnFailure=great-failure@%n.service
+
+[Service]
+Type=oneshot
+User=great-api
+Group=great-api
+UMask=0077
+Environment=GREAT_API_USER=great-api
+Environment=GREAT_BACKUP_READER=great-backup
+Environment=INSTANCE=/srv/great/instance
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/usr/bin/test -f /run/great-gateway/maintenance
+ExecStartPre=/usr/bin/bash -ec 'test "$$(systemctl show --property=ActiveState --value great-api.service)" = inactive'
+ExecStart=/srv/great/current/.venv/bin/python -I -B -m great_agent.pg.file_access prepare
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/great/instance
+RestrictAddressFamilies=AF_UNIX

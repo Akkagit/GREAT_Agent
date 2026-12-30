@@ -82,6 +82,9 @@ class KnowledgeStorage:
             target = self.original_path(relative)
             target.parent.mkdir(parents=True, exist_ok=True)
             target = self.original_path(relative)
+            if os.environ.get("GREAT_BACKUP_READER"):
+                from great_agent.pg.file_access import publish_access
+                publish_access(self.root, temporary, target)
             try:
                 # A hard link publishes the complete file without replacing an original.
                 os.link(temporary, target)

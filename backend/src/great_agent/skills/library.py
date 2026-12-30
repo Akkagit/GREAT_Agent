@@ -87,8 +87,9 @@ class SkillLibrary:
         with self._db(write=True) as db:
             db.execute("DELETE FROM previews WHERE created < ?", (time.time() - 1800,))
             # Keep recent abandoned previews bounded per account.
-            db.execute("""DELETE FROM previews WHERE id IN (SELECT id FROM previews
-                       WHERE actor=? ORDER BY created DESC LIMIT -1 OFFSET 4)""", (actor,))
+            db.execute("""DELETE FROM previews WHERE actor=? AND id NOT IN (
+                       SELECT id FROM previews WHERE actor=? ORDER BY created DESC,id DESC LIMIT 4
+                       )""", (actor, actor))
             db.execute("INSERT INTO previews VALUES (?,?,?,?,?)",
                        (preview_id, actor, time.time(), json.dumps(data), package.archive))
             for candidate in candidates:
@@ -142,6 +143,9 @@ class SkillLibrary:
                 if not prior:
                     destination = self.versions / (digest + ".zip")
                     if not destination.exists():
+                        if self.database is not None:
+                            from great_agent.pg.file_access import publish_access
+                            publish_access(self.root, stage_path, destination)
                         stage_path.replace(destination)
                     db.execute("INSERT INTO versions VALUES (?,?,?,?,?)",
                                (version_id, skill_id, digest, json.dumps(meta), actor))

@@ -68,4 +68,8 @@ def readiness(request: Request, require_worker: bool = True):
 
 @router.get('/diagnostics')
 def diagnostic_details(request: Request):
-    return diagnostics(getattr(request.app.state, 'services', None))
+    result = diagnostics(getattr(request.app.state, 'services', None))
+    settings = getattr(request.app.state, "settings", None)
+    if getattr(settings, "database", None) and getattr(request.state, "web_auth_role", None) == "admin":
+        result["pg_locks"] = settings.store.metrics.snapshot()
+    return result

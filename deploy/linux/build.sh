@@ -14,6 +14,6 @@ package=$(.venv/bin/python -c 'import great_agent,pathlib;print(pathlib.Path(gre
 [[ "$package" == .venv/*/great_agent ]]
 export LC_ALL=C
 find "$package" backend/alembic_pg.ini backend/alembic_pg deploy/linux scripts/pg_rehearsal.py scripts/pg_gateway_rehearsal.py \
-  config/agent config/connector-release-keys.json frontend/dist uv.lock pyproject.toml backend/src/great_agent \
+  config/agent config/connector-release-keys.json frontend/dist frontend/package-lock.json uv.lock pyproject.toml backend/src/great_agent \
   -type f ! -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum > release.sha256
 sha256sum --quiet -c release.sha256

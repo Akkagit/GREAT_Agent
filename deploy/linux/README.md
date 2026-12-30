@@ -57,21 +57,60 @@ python deploy/linux/check_uploads.py
 
 这些测试会新增账号、转交资源、修改短信测试状态、轮换游标、写入模拟事件、重建部分索引和撤销设备。第一项依赖本次业务快照的固定样本，须用全新克隆。故障测试要求本机所有者连接参数与配置一致。负载测试须在已安装虚拟环境内运行。网关测试使用真实 Caddy 与回环 HTTP，SSE 与请求体由测试处理器提供，授权和下载走真实服务。限值以完整请求体计算，4、34、52、65 MiB 分别保护配置、技能、文献和附件，应用仍独立执行文件限制。
 
-## 维护、备份和恢复
+## S3.1 的 PostgreSQL 回归
 
-`great-api.service`、`great-backup.service` 和 `great-failure@.service` 是模板。先替换路径和角色，用 `systemd-analyze verify` 验证。失败事件仅写本机日志。网关 `Caddyfile` 默认绑定回环，演练设 `GREAT_LISTEN=http://:端口`，使用指定 Host，禁止直达 API 的外部连接。创建 `GREAT_STATUS` 下的 `maintenance` 文件后确认 HTML 和 JSON 均为 503，带 Retry-After 和 no-store。等待在途请求排空，停止 API 与所有写入者，关闭数据库写许可并检查无活动连接。
+仅在安装了 PostgreSQL 18、pgvector、libacl、GnuPG 的隔离 Linux 构建机上运行。不要把真实归档放入 CI。运行 `bash deploy/linux/check_pg.sh` 将创建新的私有 Unix socket 集群、两个普通数据库角色和合成文件，退出时清理。GitHub 的 Linux 作业另外用独立的非特权用户 `nobody` 检查 ACL。测试覆盖真实授权重试、重复 Token、用户名和手机号冲突、技能 ZIP 安装与预览隔离、30 组双入口词法检索、撤权、同版本并发发布、写锁超时、归档拒绝条件及还原后的权限。CI 使用确定性的向量替身，真实模型对照单独在本地做。
 
-使用 `PGDATABASE`、`PGHOST`、`PGPORT`、`INSTANCE`、`RELEASE`、`MODEL`、`APP_KEY_VERSION`、`BACKUP_KEY_VERSION` 和私有的 `CREDENTIALS_DIRECTORY/backup_key`。密钥版本只是标识。备份用户须可读实例和发布文件，不能改动应用。systemd 模板的 `backup.env` 还需指定 `BACKUP_ARCHIVE` 为备份用户可写的绝对新路径，可置于 StateDirectory。每批独立命名，保留上一验证成功的批次。
+在已授权、允许写入的一次性 `great_lab_*` 副本上运行下列检查。API 进程须先停止。PG 所有者连接参数和配置中的库名、socket、端口须一致。评测会新增测试会话。模型只使用本机 E5。
 
 ```bash
-bash deploy/linux/offline-backup.sh "$BACKUP_ARCHIVE"
+python deploy/linux/check_retrieval.py "$LAB_CONFIG" "$SNAP" "$LABELS" "$NEW_REPORT"
+python deploy/linux/check_mixed.py "$LAB_CONFIG" --seconds 600 --repeats 3
+python deploy/linux/check_mixed.py "$LAB_CONFIG" --seconds 60 --repeats 1 --largest
+```
+
+单文献对照要求标注文件的 `document_sha256` 唯一对应已授权的共享文献，`cases` 至少 30 项，各含唯一 `id`、`query` 和正确片段的 `expected` 序号数组（从 0 起）。可用 `critical=true` 标记关键题。脚本核对两端版本、片段 ID、序号、原文与章节，在临时 SQLite 副本重建 Qdrant。报告中 `rank` 为正确证据在前五条中的首个排名，0 表示未命中。比较 SQLite FTS5 与 PG 词法、旧混合与 PG 混合。任一混合通道降级、命中数下降或关键题在 PG 漏检均失败。真实标注和报告保存在项目外的私有目录。合成样例与自动拟题不代替人工审定。
+
+PG 检索沿用既有的技术词表，额外识别中英文 GNSS 表达和连续短语。单个汉字通过原有文献、版本、权限过滤后匹配正文或章节，每次最多 4 个不同单字。候选使用原索引，按当前允许范围的逆文档频率和饱和词频计分，以字节长度近似文段长度。重复章节标签单独命中时降权。原有 RRF 参数 60 和旧 SQLite 流程保持不变。单字扫描和按范围计算统计量仍需在更大语料上测开销。科研执行保持暂停。
+
+混合负载使用进程内 ASGI、桌面续期、真实 PDF 子进程裁剪和本地向量重建。默认对小文献反复发布，`--largest` 改测最大点数文献。每轮各跑一次单用户和 5 并发，另跑最多 60 秒的 10 并发压力档。不要把这些延时当作公网 SLA。管理员可从 `/api/v1/diagnostics` 的 `pg_locks` 读取进程内计数。p95 和最大值仅取每类最近 512 个样本，毫秒计。`wait` 表示取锁耗时，`until_checkin` 从拿锁量到连接归还，包含提交和池操作。`writer.busy` 与 `pool.timeout` 要分别检查。索引发布按版本复核原发布指针及正文，竞争失败会整体回滚。账号转交、权限变更和设备操作仍按原事务顺序执行。写锁等待超时仍为 2 秒。
+
+## 维护、备份和恢复
+
+安装并核对 `great-api.service`、`great-backup-access.service`、`great-backup.service` 与 `great-failure@.service` 模板。先替换路径、服务账号和环境值，再运行 `systemd-analyze verify`。Linux 账号 `great-api` 和 `great-backup` 均为非 root，UID 必须不同。数据库账号分别是 `great_api` 与 `great_backup`。先由数据库所有者预置两个独立的普通 LOGIN 角色，禁止继承其他写权限，用 `pg_ident.conf` 配合本地 peer 认证或独立的私有凭据。备份账号须可读发布树与模型，不能修改它们。不向它提供 API 凭据。
+
+保持 `UMask=0077`。使用支持 POSIX ACL 的文件系统与 `libacl.so.1`。实例父目录须能由两个服务用户穿越。由 API 用户在新实例部署完毕、核过文件清单后执行一次初始化。它会建立缺少的空业务目录并设置专用 ACL，覆盖原有访问 ACL。只在专用实例目录使用。实例根与 `data` 仅授予穿越权限。备份用户只读 `runs`、`data/knowledge`、`data/skills`、`data/releases`、`data/distributions`。所有凭据和其他私密内容须留在五棵目录之外。不要放入软链接、硬链接、设备文件或旧数据库。
+
+```bash
+export GREAT_API_USER=great-api GREAT_BACKUP_READER=great-backup
+"$RELEASE/.venv/bin/python" -I -B -m great_agent.pg.file_access initialize
+```
+
+1. 网关演练只绑定回环，使用指定 Host。创建 `GREAT_STATUS` 下的 `maintenance` 文件，确认 HTML 和 JSON 均为 503 且有 Retry-After、no-store。排空请求，停止 API 和所有写入者，由所有者关闭数据库写许可，确认无其他客户端。备份模板要求 `/run/great-gateway/maintenance` 存在。
+2. 备份单元先以 API 身份执行 `prepare`，补齐运行日志等新增文件的 ACL。准备阶段不会创建缺失的业务目录。PDF 和技能 ZIP 使用临时文件发布前显式设 ACL，保留严格 umask。备份单元再以只读备份账号执行，任一目录不可访问或缺失、引用失配、重复硬链接、复制前后文件变化均拒绝生成最终包。文献和技能校验 SHA-256，结果文件另核对数据库长度，日志按引用核对存在，所有文件核对实际摘要。
+3. 配置 `PGDATABASE`、`PGHOST`、`PGPORT`、`INSTANCE`、`RELEASE`、`MODEL`、`APP_KEY_VERSION`、`BACKUP_KEY_VERSION` 与 `CREDENTIALS_DIRECTORY/backup_key`。密钥版本只是标识。`backup.env` 需指定备份用户可写的新绝对路径 `BACKUP_ARCHIVE`，例如放在 `/var/lib/great-backup` 下。每批独立命名，保留上一份已验证的归档。单元会自动先执行权限准备。手工演练时依次切换对应的 Linux 账号。
+
+```bash
+# API 用户
+"$RELEASE/.venv/bin/python" -I -B -m great_agent.pg.file_access prepare
+# 只读备份用户
+PGUSER=great_backup bash "$RELEASE/deploy/linux/offline-backup.sh" "$BACKUP_ARCHIVE"
+```
+
+恢复使用独立的数据库所有者连接，须能安装 vector 扩展。文件操作以目标 API 用户或受控恢复管理员执行。恢复时只向该进程临时提供所需凭据，禁止把所有者凭据放进 API 服务环境。目标目录必须不存在，父目录必须存在且可信。两个普通数据库角色须预先存在。保留维护状态。
+
+```bash
 export PGDATABASE=great_restore_lab
 export INSTANCE="$NEW_EMPTY_INSTANCE_PATH"
 export EXPECTED_SITE=lab EXPECTED_BATCH="$BATCH"
+export GREAT_API_USER=great-api GREAT_BACKUP_READER=great-backup
 createdb "$PGDATABASE"
-bash deploy/linux/restore.sh "$BACKUP_ARCHIVE"
-python deploy/linux/instance_files.py verify "$SNAP" "$INSTANCE"
+bash "$RELEASE/deploy/linux/restore.sh" "$BACKUP_ARCHIVE"
+# 以下两步只适用于尚未产生业务写入的原始批次
+python "$RELEASE/deploy/linux/instance_files.py" verify "$SNAP" "$INSTANCE"
 run_migration verify
 ```
 
-恢复由能安装扩展的受控恢复角色执行。解密后先核对加密包内的清单、发布和模型摘要、密钥版本、数据库转储、文件和路径，再在单事务内恢复。恢复库保持禁止写入，不继承角色授权。备份格式针对离线演练，不覆盖外部密钥、完整发布物和模型本体，它们须另外保全。校验失败则隔离该批次和新目录，不覆盖旧库、不复用残留目录、不自动重发外部操作。已有新写入时只从最新可信 PG 数据继续恢复。
+恢复前校验归档格式、站点、批次、密钥版本、发布与模型摘要、转储和文件清单。数据库在单事务中还原，保持 `writable=false`。随后对实际目标文件重新比对数据库引用，交接文件属主和 ACL，自动执行 `roles.sql` 并检查权限。单独实测 API 能读业务表且不能改 `ops.site`、备份用户能读取却不能改业务数据。任何失败均隔离新库和目录，不覆盖原库，不重用半成品，不自动重发外部操作。
+
+新归档使用格式 2。旧归档须用匹配的旧发布物离线恢复，独立核对完整快照、补授权后再生成新格式。归档不含完整发布物、模型本体或密钥。另存可信的源提交、发布物、构建依赖和工具链版本、`release.sha256`、模型和独立密钥。目标机可以重新构建，必须通过原清单摘要和逐文件校验。清单不覆盖全部系统库与解释器，迁移时不要直接复制含绝对路径的虚拟环境。异机复建和业务放写仍需单独验收。

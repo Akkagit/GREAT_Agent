@@ -14,6 +14,8 @@ WorkingDirectory=/srv/great/current
 LoadCredential=db_password:/etc/great/credentials/api-db
 LoadCredential=app_key:/etc/great/credentials/app-v1
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=GREAT_API_USER=great-api
+Environment=GREAT_BACKUP_READER=great-backup
 Environment=OMP_NUM_THREADS=1
 Environment=OPENBLAS_NUM_THREADS=1
 ExecStart=/srv/great/current/.venv/bin/great-agent api --config /etc/great/api.toml

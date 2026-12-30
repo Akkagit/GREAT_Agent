@@ -905,7 +905,7 @@ class KnowledgeRepository:
                 return {"mode": "lexical", "items": []}
             if pg.postgres(session):
                 from great_agent.pg.search import lexical
-                matches = lexical(session, base_id, query, limit, document_ids)
+                matches = lexical(session, base_id, query, limit, document_ids, expanded=terms)
             else:
                 ensure_lexical_generation(session.connection())
                 match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
