@@ -20,7 +20,7 @@ def artifact(request):
     root = request.app.state.settings.project_root
     # Trust is provisioned independently of downloaded distribution artifacts.
     # Replacing a package or its manifest must never introduce a new publisher.
-    keys = root / 'config/connector-release-keys.json'
+    keys = (getattr(request.app.state.settings, 'release_root', None) or root) / 'config/connector-release-keys.json'
     try:
         if keys.is_symlink() or keys.stat().st_size > 65536:
             return None

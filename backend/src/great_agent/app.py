@@ -50,6 +50,8 @@ def create_app(
         knowledge_translation = getattr(services, 'knowledge_translation_service', None) if services else None
         cleanup = None
         imports = None
+        if settings.database:
+            await asyncio.to_thread(settings.store.acquire_api)
         try:
             if knowledge is not None:
                 await knowledge.start()
@@ -58,7 +60,7 @@ def create_app(
                 start_indexing()
             if services is not None:
                 from great_agent.api.connectors import cleanup_loop
-                cleanup = asyncio.create_task(cleanup_loop(settings.database_path))
+                cleanup = asyncio.create_task(cleanup_loop(settings.store))
             if knowledge is not None:
                 from great_agent.connectors.operations import SourceImportRunner
                 from great_agent.api.knowledge import parser_registry
@@ -80,33 +82,37 @@ def create_app(
                 if knowledge_chat is not None:
                     await knowledge_chat.close()
             finally:
-                if knowledge is not None:
-                    await knowledge.stop()
+                try:
+                    if knowledge is not None:
+                        await knowledge.stop()
+                finally:
+                    if settings.database:
+                        await asyncio.to_thread(settings.store.release_api)
 
     app = FastAPI(title="GREAT Agent", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     from great_agent.monitoring.usage import UsageStore, UsageMiddleware
-    app.state.usage_store = UsageStore(settings.database_path)
+    app.state.usage_store = UsageStore(settings.store)
     from great_agent.tools.store import ToolStore
-    app.state.tool_store = ToolStore(settings.database_path)
+    app.state.tool_store = ToolStore(settings.store)
     from great_agent.api.connectors import repository as connector_repository
     connector_repository(Request({'type': 'http', 'app': app}))
     from great_agent.knowledge.access import initialize as initialize_access, AccessMiddleware
-    initialize_access(settings.database_path)
+    initialize_access(settings.store)
     from great_agent.knowledge.creation import initialize as initialize_creation
-    initialize_creation(settings.database_path)
+    initialize_creation(settings.store)
     app.add_middleware(AccessMiddleware,settings=settings)
     if services is not None and getattr(services,'knowledge_chat_service',None) is not None:
         services.knowledge_chat_service.tool_store = app.state.tool_store
     app.add_middleware(UsageMiddleware, store=app.state.usage_store)
-    frontend_dist = settings.project_root / "frontend" / "dist"
-    public_paths = install_public_site(app, frontend_dist, settings.project_root / "data" / "releases")
+    frontend_dist = (settings.release_root or settings.project_root) / "frontend" / "dist"
+    public_paths = install_public_site(app, frontend_dist, settings.project_root / "data" / "releases", direct_only=bool(settings.database))
     if settings.web_auth_enabled:
         from great_agent.web_auth import install_web_auth
 
         install_web_auth(
             app, settings.project_root,
-            database_path=settings.database_path.with_name("web_auth.db"),
+            database_path=settings.store if settings.database else settings.database_path.with_name("web_auth.db"),
             local_port=settings.port,
             public_paths=public_paths,
             registration_enabled=settings.web_registration_enabled,
@@ -115,14 +121,17 @@ def create_app(
     app.include_router(diagnostics_router)
     from great_agent.api.usage import router as usage_router
     app.include_router(usage_router)
-    app.state.cloud_model_registry = model_registry or CloudModelRegistry(settings.database_path, settings.model)
+    app.state.cloud_model_registry = model_registry or CloudModelRegistry(settings.store, settings.model)
     app.include_router(admin_models_router)
     from great_agent.api.solver_configurations import router as solver_configurations_router
     from great_agent.solver_config.store import ConfigurationStore
     limits = settings.solver_configuration
     app.state.solver_configuration_store = ConfigurationStore(
         settings.run_root / "_solver_configurations", max_file_bytes=limits.max_file_bytes,
-        max_files=limits.max_files, max_total_bytes=limits.max_total_bytes,
+        max_files=min(200,limits.max_files) if settings.database else limits.max_files,
+        max_total_bytes=limits.max_total_bytes,
+        **(dict(owner_limit=512*1024**2,station_limit=2*1024**3,reserve_bytes=6*1024**3)
+           if settings.database else {}),
     )
     app.include_router(solver_configurations_router)
     if services is not None:
@@ -292,9 +301,12 @@ def create_app(
 
     @app.get("/api/v1/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "mode": "local"}
+        return {"status": "ok", "mode": settings.profile}
 
     if frontend_dist.is_dir():
         app.mount("/", FrontendStaticFiles(directory=frontend_dist, html=True, home=bool(public_paths)), name="frontend")
 
+    if settings.database:
+        from great_agent.pg.policy import install
+        install(app, settings)
     return app

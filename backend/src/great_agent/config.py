@@ -1,4 +1,5 @@
 from __future__ import annotations
+from great_agent.pg.runtime import DatabaseSettings, RuntimePaths
 
 import re
 import tomllib
@@ -152,13 +153,43 @@ class RegistrationSmsSettings(BaseModel):
 class AppSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["local"] = "local"
+    mode: Literal["local", "cloud"] = "local"
+    profile: Literal["local", "cloud"] = "local"
+    release_root: Path | None = None
+    database: DatabaseSettings | None = None
+    _pg: object = PrivateAttr(default=None)
+
+    @property
+    def store(self):
+        if self.database is not None and self._pg is None:
+            raise RuntimeError("database context unavailable")
+        return self._pg if self.database else self.database_path
+
+    def model_post_init(self, context):
+        if "mode" in self.model_fields_set and self.mode != self.profile:
+            raise ValueError("conflicting mode and profile")
+        self.mode = self.profile
+        if self.profile == "cloud":
+            if not self.database or not self.release_root or not self.web_auth_enabled or self.host != "127.0.0.1":
+                raise ValueError("cloud requires PG, authentication, release and loopback")
+            if self.web_registration_enabled or self.registration_sms.required or self.pppflt:
+                raise ValueError("registration, SMS and local solver disabled during rehearsal")
+            self.release_root = RuntimePaths(self.release_root,self.project_root).validate()
+            self.solver_configuration.max_file_bytes = min(self.solver_configuration.max_file_bytes,64*1024**2)
+            self.solver_configuration.max_total_bytes = min(self.solver_configuration.max_total_bytes,256*1024**2)
+        elif not self.pppflt or self.database is not None:
+            raise ValueError("local requires solver configuration and SQLite")
+        if not self.database_path:
+            if not self.database:
+                raise ValueError("database_path missing")
+            self.database_path = self.project_root / "data" / "pg-runtime"
+
     web_auth_enabled: bool = False
     web_registration_enabled: bool = Field(default=False, strict=True)
     registration_sms: RegistrationSmsSettings = Field(default_factory=RegistrationSmsSettings)
     project_root: Path
     run_root: Path
-    database_path: Path
+    database_path: Path | None = None
     host: str = "127.0.0.1"
     port: int = Field(default=8765, ge=1, le=65535)
     max_concurrency: int = Field(default=2, ge=1, le=8)
@@ -167,12 +198,15 @@ class AppSettings(BaseModel):
     conversation: ConversationSettings = Field(default_factory=ConversationSettings)
     knowledge: KnowledgeSettings = Field(default_factory=KnowledgeSettings)
     research: ResearchSettings = Field(default_factory=ResearchSettings)
-    pppflt: PppfltSettings
+    pppflt: PppfltSettings | None = None
     solver_configuration: SolverConfigurationSettings = Field(default_factory=SolverConfigurationSettings)
 
     @classmethod
     def load(cls, path: Path, environ: Mapping[str, str]) -> AppSettings:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        if raw.get("profile") == "cloud":
+            # A local rehearsal must not inherit a developer's billable keys.
+            environ = {}
         raw.setdefault("model", {})["api_key"] = environ.get(
             "GREAT_AGENT_MODEL_API_KEY", ""
         )
@@ -210,7 +244,7 @@ class AppSettings(BaseModel):
         if any(not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name) for name in self.research.code_roots):
             raise ValueError('research code source IDs must be simple identifiers')
         self.research.code_roots = {name: path.resolve() for name, path in
-                                   (self.research.code_roots or {'project': project_root}).items()}
+                                   (self.research.code_roots or ({} if self.database else {'project': project_root})).items()}
         if self.knowledge.docling_artifacts is not None:
             self.knowledge.docling_artifacts = self.knowledge.docling_artifacts.resolve()
         if self.knowledge.embedding_model_path is not None:

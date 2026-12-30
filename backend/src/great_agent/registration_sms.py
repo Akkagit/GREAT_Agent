@@ -1,4 +1,5 @@
 """Single-use SMS challenges and shared send quotas for registration and login."""
+from great_agent.pg import runtime as pg
 from datetime import datetime, timedelta, timezone
 import hmac
 import logging
@@ -25,6 +26,8 @@ class SmsError(HTTPException):
 
 
 def has_sms(db):
+    if pg.postgres(db):
+        return db.execute("SELECT 1 FROM registration_sms WHERE id=1").fetchone() is not None
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='registration_sms'").fetchone() is not None
 
 
@@ -54,7 +57,10 @@ class RegistrationSms:
         self.store, self.settings = store, settings
         self.key, self.provider = key, provider
         with store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
+            if pg.postgres(db):
+                self._ensure_key(db)
+                return
             if not has_sms(db):
                 db.execute("""CREATE TABLE registration_sms(
                     id INTEGER PRIMARY KEY CHECK(id=1), key_id BLOB NOT NULL)""")
@@ -96,8 +102,11 @@ class RegistrationSms:
     def _reserve(self, phone, source, *, purpose="register", ticket=None):
         # Count attempts before contacting PNVS. A timeout may still have sent a billable message.
         with self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db, gate="sms")
             self._ensure_key(db)
+            if pg.postgres(db) and db.execute(
+                    "SELECT 1 FROM registration_send WHERE phone=? AND state IN ('unknown','sending')", (phone,)).fetchone():
+                raise SmsError(503, "SMS_UNCONFIRMED", UNAVAILABLE)
             if purpose == "login":
                 self._login_account(db, phone)
             if purpose in {"register", "activate"}:
@@ -114,7 +123,7 @@ class RegistrationSms:
             count, = db.execute("SELECT count(*) FROM registration_send WHERE sent_at>=?", (month,)).fetchone()
             if count >= self.settings.monthly_limit:
                 raise SmsError(429, "SMS_MONTHLY_LIMIT", "本月短信验证额度已用完，请联系管理员。")
-            last, daily = db.execute("SELECT max(sent_at),sum(sent_at>=?) FROM registration_send WHERE phone=?",
+            last, daily = db.execute("SELECT max(sent_at),count(*) FILTER (WHERE sent_at>=?) FROM registration_send WHERE phone=?",
                                      (int(day.timestamp()), phone)).fetchone()
             if daily and daily >= self.settings.daily_per_phone:
                 raise SmsError(429, "SMS_DAILY_LIMIT", "该手机号今天的短信次数已用完，请明天再试。")
@@ -161,7 +170,7 @@ class RegistrationSms:
         try:
             self.provider.send(phone, reference)
         except Exception:
-            self._transition(reference, "sending", "closed")
+            self._transition(reference, "sending", "unknown" if pg.postgres(self.store.path) else "closed")
             raise SmsError(503, "SMS_UNAVAILABLE", UNAVAILABLE) from None
         if not self._transition(reference, "sending", "ready"):
             _expired()
@@ -177,7 +186,7 @@ class RegistrationSms:
         if not re.fullmatch("[0-9a-f]{32}", sms_id) or not re.fullmatch("[0-9]{6}", code):
             _expired()
         with self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db, gate="sms")
             self._ensure_key(db)
             if purpose == "login":
                 try:
@@ -233,7 +242,7 @@ class RegistrationSms:
         def complete(db):
             self._consume(db, sms_id, digest, "login")
             row = self._login_account(db, digest)
-            db.execute("INSERT OR REPLACE INTO account_phone_tail VALUES (?,?)", (row["id"], phone[-4:]))
+            db.execute("INSERT INTO account_phone_tail(account_id,tail) VALUES (?,?) ON CONFLICT(account_id) DO UPDATE SET tail=excluded.tail", (row["id"], phone[-4:]))
             return row["id"], row["version"]
 
         return complete
@@ -255,4 +264,4 @@ class RegistrationSms:
             db.execute("INSERT INTO registration_phone VALUES (?,?,?)", (digest, account_id, now))
         except sqlite3.IntegrityError:
             raise SmsError(409, "PHONE_BOUND", "该手机号已绑定账号，请使用原账号登录。") from None
-        db.execute("INSERT OR REPLACE INTO account_phone_tail VALUES (?,?)", (account_id, phone[-4:]))
+        db.execute("INSERT INTO account_phone_tail(account_id,tail) VALUES (?,?) ON CONFLICT(account_id) DO UPDATE SET tail=excluded.tail", (account_id, phone[-4:]))

@@ -1,4 +1,5 @@
 """Versioned additive tool tables in the backed-up primary database."""
+from great_agent.pg import runtime as pg
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
@@ -37,11 +38,15 @@ SCHEMA = [
 
 class ToolStore:
     def __init__(self, path, *, protect=None, unprotect=None):
-        self.path = Path(path)
+        self.path = (path if pg.postgres(path) else Path(path))
         self.protect = protect or credentials.protect
         self.unprotect = unprotect or credentials.unprotect
+        if pg.postgres(path):
+            self.protect = protect or path.credentials.protect
+            self.unprotect = unprotect or path.credentials.unprotect
+            return
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             for sql in SCHEMA: db.execute(sql)
             versions = [r[0] for r in db.execute('SELECT version FROM tool_schema')]
             if versions and versions not in ([1],[2],[3]): raise RuntimeError('Unsupported tool schema')
@@ -57,6 +62,10 @@ class ToolStore:
 
     @contextmanager
     def db(self):
+        if pg.postgres(self.path):
+            with self.path.store() as db:
+                yield db
+            return
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         try:
@@ -109,7 +118,7 @@ class ToolStore:
         conn=self.get(connection_id,owner)
         if conn['backend']!='web': raise ToolError('报告写回请使用云端连接。')
         with self.db() as db:
-            db.execute('INSERT OR REPLACE INTO tool_write_grants VALUES (?,?)',(connection_id,int(enabled)))
+            db.execute('INSERT INTO tool_write_grants(connection_id,enabled) VALUES (?,?) ON CONFLICT(connection_id) DO UPDATE SET enabled=excluded.enabled',(connection_id,int(enabled)))
 
     def shared_notes(self, document_ids):
         if not document_ids or not self.service_enabled(): return []
@@ -160,7 +169,7 @@ class ToolStore:
         backend = body.get('backend')
         if backend not in ('local', 'web') or body.get('library_type') not in ('users', 'groups'):
             raise ToolError('连接类型无效。')
-        if backend == 'local' and not admin: raise ToolError('本机 Zotero 仅管理员可配置和使用。', 403)
+        if backend == 'local' and (pg.postgres(self.path) or not admin): raise ToolError('本机 Zotero 仅管理员可配置和使用。', 403)
         library_id = str(body.get('library_id', ''))
         if not re.fullmatch(r'\d{1,20}', library_id) or (backend == 'web' and int(library_id) == 0):
             raise ToolError('请填写有效文献库 ID。')

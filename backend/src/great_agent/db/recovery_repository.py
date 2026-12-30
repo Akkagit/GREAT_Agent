@@ -1,4 +1,5 @@
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import json
 from dataclasses import dataclass
@@ -100,7 +101,7 @@ class RecoveryRepository:
               reason: str | None, identity=None, checked: bool = True) -> bool:
         """Only a matching active attempt/owner/version can change state or free quota."""
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             task = session.get(DailyTaskModel, expected.task_id)
             if task is None or task.status != 'running' or task.active_attempt_id != expected.attempt_id:
                 return False
@@ -181,7 +182,7 @@ class RecoveryRepository:
         if action not in ('recheck', 'stop'):
             raise ValueError('unknown recovery action')
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             task = session.get(DailyTaskModel, str(task_id))
             if task is None:
                 raise LookupError(f'unknown task: {task_id}')

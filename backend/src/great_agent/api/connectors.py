@@ -1,5 +1,6 @@
 """Device endpoints use their own Bearer/code authority; browser endpoints use identity."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import asyncio
 import hashlib
@@ -28,20 +29,20 @@ def repository(request: Request):
     settings = request.app.state.settings
     validator = None
     if settings.web_auth_enabled:
-        path = settings.database_path.with_name("web_auth.db")
+        path = getattr(settings,'store',None) or settings.database_path
 
         def validator(owner):
             if not owner.startswith("account:") or not owner[8:].isdigit():
                 return False
             try:
-                with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+                with pg.account_reader(path) as db:
                     row = db.execute("SELECT enabled FROM account WHERE id=?", (int(owner[8:]),)).fetchone()
                     return bool(row and row[0])
             except sqlite3.Error:
                 return False
     # Constructed once at application startup; all requests share a stateless
     # repository whose methods open their own short-lived SQLite connections.
-    value = ConnectorRepository(settings.database_path, account_validator=validator)
+    value = ConnectorRepository(getattr(settings,'store',None) or settings.database_path, account_validator=validator)
     request.app.state.connector_repository = value
     return value
 
@@ -250,7 +251,7 @@ async def cleanup_loop(path, interval=60):
     while True:
         try:
             await run_in_threadpool(repo.cleanup)
-        except (sqlite3.OperationalError, OSError):
+        except (sqlite3.OperationalError, OSError, pg.PoolTimeout, pg.DBAPIError):
             import logging
             # Transient locks must not silently stop cleanup; don't log private paths.
             logging.getLogger(__name__).warning("Connector staging cleanup failed; retrying next interval")

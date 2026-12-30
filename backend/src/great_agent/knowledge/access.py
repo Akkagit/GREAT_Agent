@@ -3,6 +3,7 @@
 The request identity is installed inside authenticated middleware and propagated
 to threadpool tasks. None denotes trusted internal workers, never HTTP callers.
 """
+from great_agent.pg import runtime as pg
 from contextvars import ContextVar
 import sqlite3
 from sqlalchemy import text
@@ -39,8 +40,10 @@ DOCUMENT_TITLE_SCHEMA = """CREATE TABLE IF NOT EXISTS knowledge_document_titles 
 def initialize(path):
     from great_agent.db.file_display_titles import SCHEMA as FILE_DISPLAY_TITLE_SCHEMA
 
+    if pg.postgres(path):
+        return
     with sqlite3.connect(path) as db:
-        db.execute('BEGIN IMMEDIATE')
+        pg.lock(db)
         db.execute(CONVERSATION_SCHEMA)
         db.execute(BASE_SCHEMA)
         db.execute(DOCUMENT_TITLE_SCHEMA)
@@ -54,11 +57,13 @@ def initialize(path):
 
 
 def policy(session, base_id):
-    if session.execute(text("SELECT 1 FROM sqlite_master WHERE name='knowledge_base_access'")).first():
+    if (pg.postgres(session) or session.execute(text("SELECT 1 FROM sqlite_master WHERE name='knowledge_base_access'")).first()):
         row = session.execute(text("SELECT * FROM knowledge_base_access WHERE base_id=:id"),
                               {'id':str(base_id)}).mappings().first()
         if row:
             return dict(row)
+    if pg.postgres(session):
+        raise KnowledgeForbidden('缺少文献库访问规则。')
     return {'owner':'','visibility':'shared','source_type':'local_files','publication_status':'published'}
 
 
@@ -124,11 +129,11 @@ def require_document(session, document_id):
 def conversation_policy(session, conversation_id):
     """Explicit conversation privacy wins; legacy conversations inherit the library."""
     owner_rule=None
-    if session.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_conversation_access'")).first():
+    if (pg.postgres(session) or session.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_conversation_access'")).first()):
         owner_rule=session.execute(text('SELECT owner,visibility FROM knowledge_conversation_access WHERE conversation_id=:id'),{'id':str(conversation_id)}).mappings().first()
         if owner_rule and owner_rule['visibility']=='private':
             return dict(owner_rule)
-    if session.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_conversation_bindings'")).first():
+    if (pg.postgres(session) or session.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_conversation_bindings'")).first()):
         binding=session.execute(text('SELECT base_id FROM knowledge_conversation_bindings WHERE conversation_id=:id'),{'id':str(conversation_id)}).first()
         if binding and binding[0] is None:
             # No library can grant access to a general chat, even if an ACL needs repair.
@@ -147,7 +152,7 @@ def require_conversation(session,conversation_id):
     if not conversation_allowed(session,conversation_id):
         from great_agent.db.knowledge_repository import KnowledgeNotFound
         raise KnowledgeNotFound('knowledge conversation unavailable')
-    if session.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_conversation_bindings'")).first():
+    if (pg.postgres(session) or session.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_conversation_bindings'")).first()):
         binding=session.execute(text('SELECT base_id FROM knowledge_conversation_bindings WHERE conversation_id=:id'),{'id':str(conversation_id)}).first()
         if binding and binding[0] is not None:require_base(session,binding[0])
 
@@ -158,7 +163,7 @@ def require_row(session,row):
     # validate the owning conversation first, before their resource lineage.
     if table=='conversations':require_conversation(session,row.id)
     elif hasattr(row,'conversation_id'):require_conversation(session,row.conversation_id)
-    elif hasattr(row,'run_id') and session.execute(text("SELECT 1 FROM sqlite_master WHERE name='conversation_runs'")).first():
+    elif hasattr(row,'run_id') and (pg.postgres(session) or session.execute(text("SELECT 1 FROM sqlite_master WHERE name='conversation_runs'")).first()):
         run=session.execute(text('SELECT conversation_id FROM conversation_runs WHERE id=:id'),{'id':str(row.run_id)}).first()
         if run:require_conversation(session,run[0])
     if table=='knowledge_bases':require_base(session,row.id)

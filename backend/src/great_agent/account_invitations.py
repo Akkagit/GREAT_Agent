@@ -1,4 +1,5 @@
 """Invitation state in the same SQLite transaction as the authentication records."""
+from great_agent.pg import runtime as pg
 import hmac
 import secrets
 import time
@@ -82,7 +83,7 @@ def invite(store, token, sms, username, password, phone, current_password):
     salt = secrets.token_bytes(32)
     password_value = password_hash(password, salt)
     with store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        pg.lock(db)
         actor = store.require_admin(token, db)
         expire(db)
         digest = available(db, sms, phone)
@@ -135,7 +136,7 @@ def activate(store, sms, activation_key, phone, code, sms_id, password, desktop)
     value = password_hash(password, salt)
     sms._check(phone, sms_id, code, purpose="activate")
     with store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        pg.lock(db)
         live = invitation_for(db, activation_key, digest, sms_id)
         now = sms._consume(db, sms_id, digest, "activate")
         user_id = live["account_id"]
@@ -154,7 +155,7 @@ def rotate_admin(store, username, current, replacement, *, expected_id=None):
     if current == replacement:
         raise HTTPException(400, "新密码不能与原密码相同。")
     with store.connect() as db:
-        db.execute("BEGIN IMMEDIATE")
+        pg.lock(db)
         row = db.execute("SELECT * FROM account WHERE role='admin' AND username=? AND enabled=1",
                          (username,)).fetchone()
         if (not row or (expected_id is not None and row["id"] != expected_id)

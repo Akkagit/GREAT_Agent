@@ -3,6 +3,7 @@
 Only this module chooses a transport. Provider implementations still own their
 wire protocol; callers cannot silently fall back from a device to a cloud API.
 """
+from great_agent.pg import runtime as pg
 from contextlib import contextmanager
 import sqlite3
 import time
@@ -15,12 +16,14 @@ _lock = Lock()
 
 
 def local_allowed(store, owner):
+    if pg.postgres(getattr(store,"path",None)):
+        return False
     if owner == 'local':
         return True
     if not owner.startswith('account:') or not owner[8:].isdigit():
         return False
     try:
-        with sqlite3.connect(store.path.with_name('web_auth.db').as_uri() + '?mode=ro', uri=True) as db:
+        with pg.account_reader(store.path) as db:
             row = db.execute('SELECT role,enabled FROM account WHERE id=?', (int(owner[8:]),)).fetchone()
         return bool(row and row[0] == 'admin' and row[1])
     except sqlite3.Error:
@@ -39,7 +42,7 @@ class SourceGateway:
         if connection['backend'] not in {'local', 'web', 'bridge', 'connector'}:
             raise ToolError('此来源的连接类型不受支持。', 409, code='SOURCE_BACKEND_UNSUPPORTED')
         allowed = self.allow_local() if callable(self.allow_local) else self.allow_local
-        if connection['backend'] == 'local' and not (local_allowed(self.store, self.owner) if allowed is None else allowed):
+        if connection['backend'] == 'local' and (pg.postgres(getattr(self.store,'path',None)) or not (local_allowed(self.store, self.owner) if allowed is None else allowed)):
             raise ToolError('本机连接仅管理员可用，请使用已配对设备。', 403)
         return connection
 
@@ -47,7 +50,7 @@ class SourceGateway:
         if not owner.startswith('account:'):
             return True
         try:
-            with sqlite3.connect(self.store.path.with_name('web_auth.db').as_uri() + '?mode=ro', uri=True) as db:
+            with pg.account_reader(self.store.path) as db:
                 row = db.execute('SELECT enabled FROM account WHERE id=?', (int(owner[8:]),)).fetchone()
             if row and row[0]:
                 return True

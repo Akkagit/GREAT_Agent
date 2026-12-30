@@ -97,7 +97,7 @@ async def overview(request:Request, start:date|None=None, end:date|None=None,
         return Response('\ufeff'+stream.getvalue(), media_type='text/csv',headers={'Content-Disposition':'attachment; filename="model-usage.csv"','Cache-Control':'no-store'})
     buckets = {}
     for r in rows:
-        key = datetime.fromisoformat(r['started']).astimezone(LOCAL).strftime('%Y-%m-%d' if interval=='day' else '%Y-%m-%d %H:00')
+        key = (r['started'] if isinstance(r['started'],datetime) else datetime.fromisoformat(r['started'])).astimezone(LOCAL).strftime('%Y-%m-%d' if interval=='day' else '%Y-%m-%d %H:00')
         buckets.setdefault(key,[]).append(r)
     grouped = {}
     for field in ('account','model'):

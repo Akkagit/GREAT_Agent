@@ -40,17 +40,20 @@ def build_app(
     settings: AppSettings, *, command_factory: CommandFactory | None = None
 ):
     settings.assert_safe_paths()
-    engine, session_factory = create_engine_and_session_factory(
-        settings.database_path
-    )
-    if not inspect(engine).get_table_names():
-        Base.metadata.create_all(engine)
-    require_runtime_schema(engine)
-    # A shared catalog independent of the experiment database migration chain.
-    skill_library = SkillLibrary(settings.database_path.parent / 'skills')
-    adapter = GreatPppfltAdapter(settings.pppflt)
+    cloud = settings.profile == "cloud"
+    if cloud:
+        from great_agent.pg.runtime import DatabaseContext
+        settings._pg = DatabaseContext(settings.database, settings.project_root, settings.run_root)
+        engine, session_factory = settings.store.engine, settings.store.sessions
+    else:
+        engine, session_factory = create_engine_and_session_factory(settings.database_path)
+        if not inspect(engine).get_table_names():
+            Base.metadata.create_all(engine)
+        require_runtime_schema(engine)
+    skill_library = SkillLibrary(settings.database_path.parent / "skills", database=settings._pg)
+    adapter = None if cloud else GreatPppfltAdapter(settings.pppflt)
     plan_service = PlanService(session_factory, validation_service=PlanValidationService(
-        max_concurrency=settings.max_concurrency, profiles=adapter.profiles,
+        max_concurrency=settings.max_concurrency, profiles=adapter.profiles if adapter else None,
     ))
     storage = RunStorage(settings.run_root)
     repository = TaskRepository(session_factory)
@@ -60,7 +63,7 @@ def build_app(
         adapter=adapter,
         run_storage=storage,
     )
-    worker = Worker(
+    worker = None if cloud else Worker(
         repository=repository,
         plan_service=plan_service,
         adapter=adapter,
@@ -72,7 +75,7 @@ def build_app(
         convergence_hold_seconds=settings.convergence_hold_seconds,
         execution_service=task_service.execution_service,
     )
-    model_registry = CloudModelRegistry(settings.database_path, settings.model)
+    model_registry = CloudModelRegistry(settings.store, settings.model)
     chat_service = ChatService(
         model_registry=model_registry,
         plan_service=plan_service,
@@ -87,7 +90,7 @@ def build_app(
             session_factory, model_registry=model_registry, plan_service=plan_service,
             execution_service=task_service.execution_service,
             engine=AgentScopeConversationEngine(
-                settings.model, resource_root=settings.project_root / "config" / "agent",
+                settings.model, resource_root=(settings.release_root or settings.project_root) / "config" / "agent",
                 max_model_requests=conversation_settings.max_model_requests,
                 max_tool_calls=conversation_settings.max_tool_calls,
                 timeout_seconds=conversation_settings.timeout_seconds,
@@ -165,7 +168,7 @@ def build_app(
     app = create_app(settings, services=services, model_registry=model_registry)
     app.state.worker = worker
     app.state.task_repository = repository
-    if research_service is not None:
+    if research_service is not None and not cloud:
         from great_agent.research.worker import ResearchWorker
         app.state.research_worker = ResearchWorker(research_service)
     return app
@@ -283,6 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     analyze.add_argument("--hold-seconds", type=float)
     args = parser.parse_args(argv)
     settings = _load_settings(args.config)
+    if getattr(settings, "profile", "local") == "cloud" and args.command != "api":
+        parser.error("local solver, research worker and SQLite maintenance are disabled")
     if args.command == "migrate":
         try:
             with WorkerLock(settings.database_path), WorkerLock(Path(str(settings.database_path) + '.research')):
@@ -312,6 +317,7 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(
             build_app(settings), host=settings.host, port=settings.port,
             log_config=build_api_logging_config(settings.run_root),
+            **({"proxy_headers":True,"forwarded_allow_ips":"127.0.0.1"} if getattr(settings, "database", None) else {}),
         )
         return 0
     if args.command == "worker":

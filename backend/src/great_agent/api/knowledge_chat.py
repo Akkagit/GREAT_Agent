@@ -119,6 +119,10 @@ def chat_service(services=Depends(get_services)):
 def public_error(error):
     if isinstance(error, CloudModelsPausedError):
         return HTTPException(error.status_code, detail={'code': error.code, 'message': error.message})
+    from great_agent.pg.runtime import failure
+    if failure(error) in ("busy","timeout","retry_transaction","unknown_commit"):
+        return HTTPException(503,detail={"code":"knowledge_db_busy","message":"暂时无法确认结果，请先刷新。"},
+                             headers={"Retry-After":str(DB_BUSY_RETRY_SECONDS)})
     database_error = error.orig if isinstance(error, OperationalError) else error
     if isinstance(database_error, sqlite3.OperationalError):
         # Extended SQLite codes such as BUSY_SNAPSHOT share the low byte.

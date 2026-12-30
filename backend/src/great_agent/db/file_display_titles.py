@@ -1,4 +1,5 @@
 """Account-scoped display names for files outside the literature catalog."""
+from great_agent.pg import runtime as pg
 
 from sqlalchemy import bindparam, text
 
@@ -18,9 +19,9 @@ def read_titles(session, kind, ids):
     owner = principal.get()
     if owner in (None, 'anonymous') or not ids:
         return {}
-    if not session.scalar(text(
+    if not (pg.postgres(session) or session.scalar(text(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_display_titles'"
-    )):
+    ))):
         return {}
     query = text("""
         SELECT file_id, custom_title FROM file_display_titles

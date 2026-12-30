@@ -1,4 +1,6 @@
 from __future__ import annotations
+from great_agent.pg import runtime as pg
+from great_agent.pg.runs import run_type
 
 import hashlib
 import json
@@ -154,7 +156,7 @@ class PlanService:
     ) -> RevisionPreview | None:
         validated = self._validated_copy(candidate)
         with self._session_factory.begin() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             repository = PlanRepository(session)
             experiment = repository.require_experiment(str(experiment_id))
             if experiment.status == "ready":
@@ -194,7 +196,7 @@ class PlanService:
             session.flush()
             if conversation_run_id is not None:
                 from great_agent.db.conversation_models import ConversationRunModel
-                session.get(ConversationRunModel, conversation_run_id).proposal_id = proposal.id
+                session.get(run_type(session), conversation_run_id).proposal_id = proposal.id
             return self._proposal_record(session, proposal)
 
     def validate_candidate(
@@ -227,7 +229,7 @@ class PlanService:
 
     def reject_proposal(self, experiment_id: UUID, proposal_id: UUID) -> RevisionPreview:
         with self._session_factory.begin() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             proposal = self._require_proposal(session, experiment_id, proposal_id)
             if proposal.status not in {"pending", "rejected"}:
                 raise RevisionConflictError("proposal is no longer pending")
@@ -238,7 +240,7 @@ class PlanService:
         self, experiment_id: UUID, proposal_id: UUID, *, expected_revision: int,
     ) -> RevisionRecord:
         with self._session_factory.begin() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             repository = PlanRepository(session)
             experiment = repository.require_experiment(str(experiment_id))
             proposal = self._require_proposal(session, experiment_id, proposal_id)
@@ -276,7 +278,7 @@ class PlanService:
         validated = self._validated_copy(candidate)
         try:
             with self._session_factory.begin() as session:
-                session.execute(text("BEGIN IMMEDIATE"))
+                pg.lock(session)
                 repository = PlanRepository(session)
                 experiment = repository.require_experiment(str(experiment_id))
                 if experiment.status == "ready":
@@ -301,7 +303,7 @@ class PlanService:
     ) -> RevisionRecord:
         if session is None:
             with self._session_factory.begin() as owned_session:
-                owned_session.execute(text("BEGIN IMMEDIATE"))
+                pg.lock(owned_session)
                 return self.freeze_revision(experiment_id, expected_revision=expected_revision, session=owned_session)
         # The preview publisher supplies its writer transaction so a failed
         # preview insert also rolls back this freeze. Never commit it here.
@@ -343,7 +345,7 @@ class PlanService:
 
     def rename_experiment(self, experiment_id: UUID, *, title: str) -> dict:
         with self._session_factory.begin() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             experiment = PlanRepository(session).require_experiment(str(experiment_id))
             experiment.custom_title = title
             return {"id": experiment.id, "custom_title": experiment.custom_title}

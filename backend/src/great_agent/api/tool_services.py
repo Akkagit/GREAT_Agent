@@ -1,4 +1,5 @@
 """Authenticated tool gateway, with explicit confirmed note writes only."""
+from great_agent.pg import runtime as pg
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -301,9 +302,10 @@ def collection_items(connection_id:UUID, collection:str, request:Request, includ
         with sync_write(s,knowledge,base_id,connection_id,account.key) as db:
             keys = [key(item['key']) for item in items]
             slots = ','.join('?' for _ in keys)
-            imported = db.execute(f"""SELECT json_extract(provenance,'$.item_key') AS parent,attachment_key
+            parent_expr = "provenance::jsonb->>'item_key'" if pg.postgres(db) else "json_extract(provenance,'$.item_key')"
+            imported = db.execute(f"""SELECT {parent_expr} AS parent,attachment_key
                 FROM tool_imports WHERE connection_id=? AND owner=? AND base_id=?
-                AND json_extract(provenance,'$.item_key') IN ({slots}) GROUP BY parent,attachment_key""",
+                AND {parent_expr} IN ({slots}) GROUP BY parent,attachment_key""",
                 (str(connection_id),account.key,str(base_id),*keys)).fetchall()
             for item in items:
                 item['imported_attachment_keys']=[row['attachment_key'] for row in imported if row['parent']==item['key']]

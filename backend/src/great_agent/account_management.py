@@ -1,4 +1,5 @@
 """Authorized account management, with server-side preconditions for each transition."""
+from great_agent.pg import runtime as pg
 from contextlib import nullcontext
 import sqlite3
 import time
@@ -42,9 +43,10 @@ def list_accounts(app, store, token, *, self_only=False):
         else:
             store.require_admin(token, db)
             if db.execute("SELECT 1 FROM account_invitation WHERE expires<=?", (time.time(),)).fetchone():
-                db.execute("BEGIN IMMEDIATE")
+                pg.lock(db)
                 invites.expire(db)
-                db.commit()
+                if not pg.postgres(db):
+                    db.commit()
         workspace.attach(db)
         db.execute("BEGIN")
         if self_only:
@@ -67,7 +69,7 @@ def process(app, store, token, sms, user_id, action, current_password, revision,
     configurations = getattr(app.state, "solver_configuration_store", None)
     with getattr(configurations, "lock", nullcontext()), store.connect() as db:
         workspace.attach(db)
-        db.execute("BEGIN IMMEDIATE")
+        pg.lock(db)
         store.require_admin(token, db)
         invites.expire(db)
         user = db.execute("SELECT * FROM account WHERE id=?", (user_id,)).fetchone()
@@ -129,7 +131,7 @@ def install_actions(app, store, sms, session_response):
                 fail(403, "请先退出当前账户。")
             invites.require_sms(sms)
             data = await read_json(request, {"activation_key": 43, "phone": 11, "consent": bool})
-            store.rate_limit("activation-sms:" + data["activation_key"])
+            await run_in_threadpool(store.rate_limit, "activation-sms:" + data["activation_key"])
             if not data["consent"]:
                 fail(400, "请先确认手机号码用途。")
             source = request.client.host if request.client else "unknown"
@@ -149,7 +151,7 @@ def install_actions(app, store, sms, session_response):
                 fail(403, "请先退出当前账户。")
             data = await read_json(request, {"activation_key": 43, "phone": 11, "sms_id": 32,
                                              "code": 6, "password": 128})
-            store.rate_limit("activation:" + data["activation_key"])
+            await run_in_threadpool(store.rate_limit, "activation:" + data["activation_key"])
             desktop = request.headers.getlist("x-great-client") == ["desktop"]
             token = await run_in_threadpool(invites.activate, store, sms, **data, desktop=desktop)
             return session_response(request, token)
@@ -165,7 +167,7 @@ def install_actions(app, store, sms, session_response):
         try:
             token = request.cookies.get(COOKIE, "")
             await run_in_threadpool(store.require_admin, token)
-            store.rate_limit(f"mutation:{request.state.web_auth_user_id}", limit=30)
+            await run_in_threadpool(store.rate_limit, f"mutation:{request.state.web_auth_user_id}", limit=30)
             extra = {"correct": {"phone": 11}, "cancel": {}, "notify": {}, "archive": {}, "revoke": {},
                      "transfer": {"recipient": 19, "authorized": bool}, "delete": {}}
             if action not in extra:

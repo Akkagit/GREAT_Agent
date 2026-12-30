@@ -1,4 +1,5 @@
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import json
 import re
@@ -8,7 +9,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, select, text
-from sqlalchemy.dialects.sqlite import insert
+from great_agent.pg.runtime import dialect_insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from great_agent.db.models import DailyTaskModel, ExperimentModel, ResultFileModel, TaskAttemptModel
@@ -29,7 +30,7 @@ class CursorResetRequired(CursorError):
 def _state(session: Session) -> MonitorStateModel:
     state = session.get(MonitorStateModel, 1)
     if state is None:
-        session.execute(insert(MonitorStateModel).values(
+        session.execute(dialect_insert(session, MonitorStateModel).values(
             id=1, epoch=str(uuid4()), retention_floor_json="{}",
         ).on_conflict_do_nothing(index_elements=["id"]))
         state = session.get(MonitorStateModel, 1)
@@ -156,7 +157,7 @@ def register_result_files(repository, task_id: UUID, attempt_id: UUID, files: tu
     own_transaction = session is None
     with repository._session_factory.begin() if own_transaction else nullcontext(session) as session:
         if own_transaction:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
         attempt = session.get(TaskAttemptModel, str(attempt_id))
         if attempt is None or attempt.task_id != str(task_id):
             raise LookupError(f"unknown attempt: {attempt_id}")

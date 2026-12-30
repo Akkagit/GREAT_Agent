@@ -165,7 +165,7 @@ class ResearchMaterials:
     def _roots(self):
         research=getattr(self.settings,'research',None)
         roots=getattr(research,'code_roots',None)
-        roots = {'project': self.settings.project_root} if roots is None else roots
+        roots = ({} if getattr(self.settings, 'database', None) else {'project': self.settings.project_root}) if roots is None else roots
         return {str(k):Path(v) for k,v in roots.items() if scope(self.settings, 'code', k)}
 
     def _code_path(self,source_id,path):

@@ -1,4 +1,5 @@
 """Device routes authenticate their own scoped Bearer token, never website cookies."""
+from great_agent.pg import runtime as pg
 import hashlib
 import json
 from pathlib import Path
@@ -13,7 +14,9 @@ from great_agent.tools.zotero import ToolError
 
 router=APIRouter(prefix='/api/v1/tool-bridge',tags=['tool-bridge'])
 
-def store(request:Request):return BridgeStore(request.app.state.settings.database_path)
+def store(request:Request):
+    settings=request.app.state.settings
+    return BridgeStore(getattr(settings,'store',None) or settings.database_path)
 
 class PairConfig(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -113,9 +116,9 @@ def device(request:Request,authorization:str=Header(default=''),s=Depends(store)
         import sqlite3
         owner=value['owner']
         if not owner.startswith('account:') or not owner[8:].isdigit():raise ToolError('设备所属账号不可用。',401)
-        auth_path=s.path.with_name('web_auth.db')
+        auth_path=s.path
         try:
-            with sqlite3.connect(auth_path.as_uri()+'?mode=ro',uri=True) as db:
+            with pg.account_reader(auth_path) as db:
                 row=db.execute('SELECT enabled FROM account WHERE id=?',(int(owner[8:]),)).fetchone()
         except sqlite3.Error:raise ToolError('设备所属账号不可用。',401) from None
         if not row or not row[0]:raise ToolError('设备所属账号已停用。',401)

@@ -1,0 +1,25 @@
+[Unit]
+Description=GREAT offline encrypted backup
+ConditionPathExists=/run/great-gateway/maintenance
+After=great-api.service postgresql.service
+OnFailure=great-failure@%n.service
+
+[Service]
+Type=oneshot
+User=great-backup
+Group=great-backup
+UMask=0077
+EnvironmentFile=/etc/great/backup.env
+Environment=RELEASE=/srv/great/current
+Environment=MODEL=/srv/great/models/e5/onnx
+Environment=PGHOST=/run/postgresql
+Environment=INSTANCE=/srv/great/instance
+Environment=HOME=/var/lib/great-backup
+StateDirectory=great-backup
+LoadCredential=backup_key:/etc/great/credentials/backup
+ExecStart=/usr/bin/bash /srv/great/current/deploy/linux/offline-backup.sh ${BACKUP_ARCHIVE}
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX

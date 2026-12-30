@@ -17,7 +17,7 @@ class AppServices:
     plan_service: PlanService
     task_service: TaskService
     task_repository: TaskRepository
-    worker: Worker
+    worker: Worker | None
     run_storage: RunStorage
     chat_service: ChatService | None = None
 
@@ -29,7 +29,8 @@ class AppServices:
     skill_library: object | None = None
 
     def __post_init__(self) -> None:
-        self.worker.execution_service = self.task_service.execution_service
+        if self.worker is not None:
+            self.worker.execution_service = self.task_service.execution_service
 
 
 def get_services(request: Request) -> AppServices:

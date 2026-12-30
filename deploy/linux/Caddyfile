@@ -1,0 +1,65 @@
+{
+    admin off
+    auto_https disable_redirects
+}
+
+{$GREAT_LISTEN:https://great-assistant.com} {
+    bind {$GREAT_BIND:127.0.0.1}
+    @foreign not host great-assistant.com
+    @paused_api {
+        path /api/v1 /api/v1/*
+        file {
+            root {$GREAT_STATUS:/run/great-gateway}
+            try_files /maintenance
+        }
+    }
+    @paused file {
+        root {$GREAT_STATUS:/run/great-gateway}
+        try_files /maintenance
+    }
+    @document path /api/v1/knowledge/bases/*/documents /api/v1/knowledge/creation-sessions/*/files
+    @skill path /api/v1/skills/upload
+    @config path /api/v1/solver-configurations
+    @attachment path /api/v1/solver-configurations/*/files
+    route {
+        respond @foreign 421
+        handle @paused_api {
+            header Content-Type application/json
+            header Cache-Control no-store
+            header Retry-After 30
+            respond `{"error":{"code":"MAINTENANCE","message":"系统升级维护中，请稍后重试。"}}` 503
+        }
+        handle @paused {
+            header Content-Type "text/html; charset=utf-8"
+            header Cache-Control no-store
+            header Retry-After 30
+            respond `<!doctype html><html lang="zh"><meta charset="utf-8"><title>系统维护</title><h1>系统升级维护中，请稍后重试。</h1></html>` 503
+        }
+        request_body @config {
+            max_size 4194304
+        }
+        request_body @document {
+            max_size 54525952
+        }
+        request_body @skill {
+            max_size 35651584
+        }
+        request_body @attachment {
+            max_size 68157440
+        }
+        reverse_proxy 127.0.0.1:{$GREAT_PORT:8765} {
+            transport http {
+                response_header_timeout 180s
+            }
+        }
+    }
+    handle_errors {
+        @oversize expression `{http.error.status_code} == 413 || {http.error.message}.contains("request body too large")`
+        handle @oversize {
+            header Content-Type application/json
+            header Cache-Control no-store
+            respond `{"error":{"code":"UPLOAD_TOO_LARGE","message":"上传内容超过限制。"}}` 413
+        }
+        respond "Gateway unavailable" {http.error.status_code}
+    }
+}

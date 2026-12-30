@@ -4,6 +4,7 @@ Material capture and provider calls deliberately happen outside this repository.
 Only completed, validated runs may advance the canonical research state.
 """
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -68,7 +69,7 @@ class ResearchRepository:
     def _write(self):
         with self.sessions.begin() as session:
             # SQLite serializes only the brief metadata transition, never network I/O.
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             yield session
 
     @staticmethod
@@ -304,6 +305,8 @@ class ResearchRepository:
         return self._run(run)
 
     def create_run(self, session_id, *, request_id, expected_version, message, followup_target=None, budget=None, turn_skills=None, desktop=None):
+        if self.sessions.kw["bind"].dialect.name == "postgresql":
+            raise ResearchError("research_paused", "科研执行暂停，历史记录可查看。", 503)
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
             raise ResearchError('invalid_request', 'A request ID of at most 128 characters is required.', 422)
         if not isinstance(message, str) or not message.strip():
@@ -368,6 +371,8 @@ class ResearchRepository:
             raise ResearchError('ownership_lost', 'This worker no longer owns the research run.')
 
     def claim_next(self, owner_id, *, lease_seconds=60, max_concurrency=1):
+        if self.sessions.kw["bind"].dialect.name == "postgresql":
+            raise ResearchError("research_paused", "科研执行暂停，历史记录可查看。", 503)
         if lease_seconds <= 0 or max_concurrency < 1:
             raise ValueError('positive research lease and concurrency are required')
         # Empty polls must not contend with chat writes. The transaction below
@@ -651,6 +656,8 @@ class ResearchRepository:
             return self._run(row)
 
     def recover_expired(self, *, now=None):
+        if self.sessions.kw["bind"].dialect.name == "postgresql":
+            raise ResearchError("research_paused", "科研执行暂停，历史记录可查看。", 503)
         now = _utc(now or utc_now())
         expired = select(Run).where(Run.status == 'running', Run.lease_expires_at <= now)
         with self.sessions() as session:
@@ -675,6 +682,8 @@ class ResearchRepository:
             return len(rows)
 
     def retry_run(self, run_id, *, request_id):
+        if self.sessions.kw["bind"].dialect.name == "postgresql":
+            raise ResearchError("research_paused", "科研执行暂停，历史记录可查看。", 503)
         if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
             raise ResearchError('invalid_request', 'A request ID of at most 128 characters is required.', 422)
         request = {'retry_of': str(run_id), 'request_id': request_id}

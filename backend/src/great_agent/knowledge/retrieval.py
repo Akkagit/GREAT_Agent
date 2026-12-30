@@ -33,7 +33,12 @@ class KnowledgeRetriever:
             tokenizer = getattr(self.settings, "embedding_tokenizer_path", None)
             if model and tokenizer and Path(model).is_file() and Path(tokenizer).is_file():
                 embedding = OnnxE5Embedding(model, tokenizer, min_available_mb=getattr(self.settings, "embedding_min_available_mb", 384))
-                self.dense = QdrantVectorIndex(repository, embedding, self.root / "vectors")
+                sessions = getattr(repository,"sessions",None)
+                if getattr(getattr(getattr(sessions,"kw",{}).get("bind"),"dialect",None),"name",None) == "postgresql":
+                    from great_agent.pg.search import PgVectorIndex
+                    self.dense = PgVectorIndex(repository, embedding)
+                else:
+                    self.dense = QdrantVectorIndex(repository, embedding, self.root / "vectors")
             else:
                 self._unavailable = True
 
@@ -51,7 +56,7 @@ class KnowledgeRetriever:
         return chunk
 
     def start_indexing(self):
-        if isinstance(self.dense, QdrantVectorIndex):
+        if callable(getattr(self.dense, "start", None)):
             self.dense.start()
 
     async def search(self, snapshot: dict, query: str, limit=8):

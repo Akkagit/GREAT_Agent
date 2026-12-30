@@ -3,6 +3,7 @@
 Publication is fenced in KnowledgeRepository's transaction. Polling or closing
 the browser neither owns the work nor determines whether an import commits.
 """
+from great_agent.pg import runtime as pg
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -37,7 +38,7 @@ class SourceImports:
     def create(self, owner, instance, payload, request_id):
         request_digest = digest(encoded({'source_id': instance['source_id'], 'payload': payload}))
         with self.repo.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             _, grant = self.repo._authorized_service(db, owner, instance['id'])
             if 'zotero_prepare_attachment' not in json.loads(grant['allowed_tools']):
                 raise ConnectorError('ATTACHMENT_PERMISSION_REQUIRED', '请先在助手中批准附件读取目录。', 403)
@@ -66,7 +67,7 @@ class SourceImports:
     def cancel(self, owner, identifier):
         self.get(owner, identifier)
         with self.repo.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             row = db.execute('SELECT * FROM source_import_operations WHERE id=? AND owner=?', (identifier, owner)).fetchone()
             if row['state'] in ACTIVE:
                 db.execute("UPDATE source_import_operations SET state='cancelled',error_code='IMPORT_CANCELLED' WHERE id=?", (identifier,))
@@ -85,7 +86,7 @@ class SourceImportRunner:
         from great_agent.knowledge.access import principal, revalidate, admin_role, KnowledgeForbidden
         def current_account():
             try:
-                with sqlite3.connect(self.repo.path.with_name('web_auth.db').as_uri() + '?mode=ro', uri=True) as db:
+                with pg.account_reader(self.repo.path) as db:
                     row = db.execute('SELECT id,role,enabled FROM account WHERE id=?', (int(owner[8:]),)).fetchone()
                 return {'id': row[0], 'role': row[1]} if row and row[2] else None
             except (sqlite3.Error, ValueError):
@@ -109,6 +110,10 @@ class SourceImportRunner:
                     raise ConnectorError('IMPORT_EXPIRED', '导入等待超时，请重试。')
                 with self.identity(row['owner']):
                     self.advance(dict(row))
+            except pg.DBAPIError as exc:
+                if pg.failure(exc) not in {"busy","timeout","retry_transaction","unknown_commit"}:
+                    raise
+                continue
             except sqlite3.OperationalError:
                 continue  # Transient database contention; durable work is retried.
             except Exception as error:

@@ -1,4 +1,5 @@
 """Read only ownership metadata. Never copy private contents into account responses."""
+from great_agent.pg import runtime as pg
 from dataclasses import dataclass
 import hashlib
 import json
@@ -23,8 +24,14 @@ class Workspace:
         if (not getattr(settings, "database_path", None) or
                 not getattr(self.app.state, "solver_configuration_store", None)):
             raise HTTPException(503, "无法确认业务数据位置，操作已中止。")
-        db.execute("ATTACH DATABASE ? AS work", (settings.database_path.resolve().as_uri() + "?mode=rw",))
-        self.tables = {row[0] for row in db.execute("SELECT name FROM work.sqlite_master WHERE type='table'")}
+        if pg.postgres(db):
+            if settings.store.engine is not db.connection.engine:
+                raise HTTPException(503, "交接目标库不一致。")
+            from great_agent.pg.migrate import TABLES
+            self.tables = set(TABLES)
+        else:
+            db.execute("ATTACH DATABASE ? AS work", (settings.database_path.resolve().as_uri() + "?mode=rw",))
+            self.tables = {row[0] for row in db.execute("SELECT name FROM work.sqlite_master WHERE type='table'")}
         required = {"knowledge_base_access", "connector_devices", "connector_jobs", "tool_connections",
                     "tool_bridge_devices", "tool_bridge_jobs", "tool_mcp_services", "source_import_operations",
                     "service_grants", "service_instances", "tool_write_grants", "tool_bridge_pairs",
@@ -39,7 +46,9 @@ class Workspace:
         owner = f"account:{user_id}"
 
         def ids(sql):
-            return sorted(row[0] for row in db.execute(sql, (owner,)))
+            if pg.postgres(db):
+                sql = sql.replace("work.", "app.")
+            return sorted(row[0] for row in db.execute(sql, (owner, int(time.time())) if "j.expires" in sql else (owner,)))
 
         libraries = ids("SELECT base_id FROM work.knowledge_base_access WHERE owner=? AND visibility='private'")
         devices = ids("SELECT device_id FROM work.connector_devices WHERE owner=? AND status!='revoked'")
@@ -53,7 +62,7 @@ class Workspace:
                      AND state IN ('queued','waiting_file','materializing')""")
         jobs += ids("""SELECT j.id FROM work.tool_bridge_jobs j JOIN work.tool_bridge_devices d
                      ON j.connection_id=d.connection_id WHERE d.owner=? AND j.status IN ('queued','leased')
-                     AND j.expires>strftime('%s','now')+0""")
+                     AND j.expires>?""")
         if {"knowledge_documents", "knowledge_jobs"} <= self.tables:
             jobs += ids("""SELECT j.id FROM work.knowledge_jobs j
                 JOIN work.knowledge_documents d ON j.document_id=d.id
@@ -77,17 +86,17 @@ class Workspace:
 
 def revoke(db, owner):
     # Invalidate outstanding pairing codes too. Service history and imported files survive.
-    db.execute("UPDATE work.connector_devices SET status='revoked' WHERE owner=?", (owner,))
-    db.execute("UPDATE work.service_instances SET enabled=0 WHERE owner=?", (owner,))
-    db.execute("DELETE FROM work.service_grants WHERE owner=?", (owner,))
-    db.execute("DELETE FROM work.connector_requests WHERE owner=?", (owner,))
-    db.execute("UPDATE work.connector_authorizations SET expires=0 WHERE owner=?", (owner,))
-    db.execute("DELETE FROM work.tool_bridge_pairs WHERE owner=?", (owner,))
-    db.execute("UPDATE work.tool_bridge_devices SET revoked=1 WHERE owner=?", (owner,))
-    db.execute("""DELETE FROM work.tool_write_grants WHERE connection_id IN
-                  (SELECT id FROM work.tool_connections WHERE owner=?)""", (owner,))
+    db.execute(f"UPDATE {pg.workspace(db)}.connector_devices SET status='revoked' WHERE owner=?", (owner,))
+    db.execute(f"UPDATE {pg.workspace(db)}.service_instances SET enabled=0 WHERE owner=?", (owner,))
+    db.execute(f"DELETE FROM {pg.workspace(db)}.service_grants WHERE owner=?", (owner,))
+    db.execute(f"DELETE FROM {pg.workspace(db)}.connector_requests WHERE owner=?", (owner,))
+    db.execute(f"UPDATE {pg.workspace(db)}.connector_authorizations SET expires=0 WHERE owner=?", (owner,))
+    db.execute(f"DELETE FROM {pg.workspace(db)}.tool_bridge_pairs WHERE owner=?", (owner,))
+    db.execute(f"UPDATE {pg.workspace(db)}.tool_bridge_devices SET revoked=1 WHERE owner=?", (owner,))
+    db.execute(f"""DELETE FROM {pg.workspace(db)}.tool_write_grants WHERE connection_id IN
+                  (SELECT id FROM {pg.workspace(db)}.tool_connections WHERE owner=?)""", (owner,))
     for table in ("tool_connections", "tool_mcp_services"):
-        db.execute(f"UPDATE work.{table} SET enabled=0,credential='' WHERE owner=?", (owner,))
+        db.execute(f"UPDATE {pg.workspace(db)}.{table} SET enabled=0,credential='' WHERE owner=?", (owner,))
 
 
 def handle(db, action, user, tasks, revision, recipient, authorized):
@@ -95,7 +104,7 @@ def handle(db, action, user, tasks, revision, recipient, authorized):
     owner = f"account:{user_id}"
     if not tasks:
         raise HTTPException(409, "已无待交接事项，请刷新。")
-    db.execute("INSERT OR IGNORE INTO account_handover(account_id) VALUES(?)", (user_id,))
+    db.execute("INSERT INTO account_handover(account_id) VALUES(?) ON CONFLICT(account_id) DO NOTHING", (user_id,))
     if action == "notify" and user["enabled"]:
         db.execute("UPDATE account_handover SET notified=? WHERE account_id=?", (time.time(), user_id))
         return
@@ -105,12 +114,12 @@ def handle(db, action, user, tasks, revision, recipient, authorized):
         return
     if action == "revoke" and tasks.get("devices"):
         revoke(db, owner)
-        db.execute("""UPDATE work.connector_jobs SET state='cancelled',finished_at=? WHERE owner=?
+        db.execute(f"""UPDATE {pg.workspace(db)}.connector_jobs SET state='cancelled',finished_at=? WHERE owner=?
                       AND state IN ('queued','leased','running')""", (time.time(), owner))
-        db.execute("""UPDATE work.source_import_operations SET state='cancelled',error_code='IMPORT_CANCELLED'
+        db.execute(f"""UPDATE {pg.workspace(db)}.source_import_operations SET state='cancelled',error_code='IMPORT_CANCELLED'
                       WHERE owner=? AND state IN ('queued','waiting_file','materializing')""", (owner,))
-        db.execute("""UPDATE work.tool_bridge_jobs SET status='cancelled' WHERE status IN ('queued','leased')
-                      AND connection_id IN (SELECT connection_id FROM work.tool_bridge_devices WHERE owner=?)""", (owner,))
+        db.execute(f"""UPDATE {pg.workspace(db)}.tool_bridge_jobs SET status='cancelled' WHERE status IN ('queued','leased')
+                      AND connection_id IN (SELECT connection_id FROM {pg.workspace(db)}.tool_bridge_devices WHERE owner=?)""", (owner,))
         return
     if action == "transfer" and tasks.get("libraries"):
         if not authorized:
@@ -120,7 +129,7 @@ def handle(db, action, user, tasks, revision, recipient, authorized):
         if not recipient or recipient == user_id or not db.execute(
                 "SELECT id FROM account WHERE enabled=1 AND id=?", (recipient,)).fetchone():
             raise HTTPException(409, "请选择其他已启用的接收账户。")
-        db.execute("""UPDATE work.knowledge_base_access SET owner=?
+        db.execute(f"""UPDATE {pg.workspace(db)}.knowledge_base_access SET owner=?
                    WHERE owner=? AND visibility='private'""", (f"account:{recipient}", owner))
         return
     raise HTTPException(409, "当前状态不能执行这项操作，请刷新清单。")

@@ -1,0 +1,34 @@
+[Unit]
+Description=GREAT Assistant API
+After=postgresql.service
+ConditionPathExists=!/run/great-gateway/maintenance
+OnFailure=great-failure@%n.service
+
+[Service]
+Type=simple
+User=great-api
+Group=great-api
+UMask=0077
+RuntimeDirectory=great
+WorkingDirectory=/srv/great/current
+LoadCredential=db_password:/etc/great/credentials/api-db
+LoadCredential=app_key:/etc/great/credentials/app-v1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+ExecStart=/srv/great/current/.venv/bin/great-agent api --config /etc/great/api.toml
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/great/instance
+ReadOnlyPaths=/srv/great/instance/data/releases /srv/great/instance/data/distributions
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryHigh=4G
+MemoryMax=5G
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,5 @@
 """Durable per-account staging. Only commit creates library/document/job rows."""
+from great_agent.pg import runtime as pg
 import hashlib
 import json
 import os
@@ -14,6 +15,8 @@ from great_agent.knowledge.access import principal, require_current_account, req
 
 
 def initialize(path):
+    if pg.postgres(path):
+        return
     with sqlite3.connect(path) as db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS knowledge_creation_sessions (
@@ -27,7 +30,7 @@ def initialize(path):
                 error TEXT, sha256 TEXT, source_json TEXT, parser_name TEXT NOT NULL DEFAULT 'pdfplumber', UNIQUE(session_id,request_id));
             CREATE INDEX IF NOT EXISTS ix_creation_expiry ON knowledge_creation_sessions(status,expires_at);
         """)
-        db.execute('BEGIN IMMEDIATE')
+        pg.lock(db)
         if 'parser_name' not in {r[1] for r in db.execute('PRAGMA table_info(knowledge_creation_items)')}:
             db.execute("ALTER TABLE knowledge_creation_items ADD COLUMN parser_name TEXT NOT NULL DEFAULT 'pdfplumber'")
 
@@ -66,8 +69,8 @@ class CreationSessions:
 
     def _detail(self,db,identifier):
         row = self._row(db,identifier)
-        items = _run(db,"""SELECT id,request_id,filename,status,error,parser_name FROM knowledge_creation_items
-                           WHERE session_id=:id ORDER BY rowid""",id=identifier).mappings()
+        items = _run(db,f"""SELECT id,request_id,filename,status,error,parser_name FROM knowledge_creation_items
+                           WHERE session_id=:id ORDER BY {pg.creation_order(db)}""",id=identifier).mappings()
         return {**{k:row[k] for k in ('id','name','visibility','source_type','status','expires_at','base_id')},
                 'items':[dict(item) for item in items]}
 
@@ -261,7 +264,7 @@ class CreationSessions:
                 require_manage(db,row['base_id'])
                 return json.loads(row['result_json'])
             self._row(db,identifier,open_only=True)
-            items = list(_run(db,"SELECT * FROM knowledge_creation_items WHERE session_id=:id ORDER BY rowid",
+            items = list(_run(db,f"SELECT * FROM knowledge_creation_items WHERE session_id=:id ORDER BY {pg.creation_order(db)}",
                               id=identifier).mappings())
             # 只提交用户明确选中的已接收文件，仍在同一事务中验证。
             if ready_request_ids is not None:

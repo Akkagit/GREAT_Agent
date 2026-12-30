@@ -1,4 +1,5 @@
 """Outbound-only, account-scoped Zotero device queue. No arbitrary RPC methods."""
+from great_agent.pg import runtime as pg
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -20,6 +21,8 @@ def digest(value): return hashlib.sha256(value.encode()).hexdigest()
 
 
 def initialize_bridge(path):
+    if pg.postgres(path):
+        return
     with sqlite3.connect(path) as db:
         db.executescript('''
         CREATE TABLE IF NOT EXISTS tool_bridge_pairs(code_hash TEXT PRIMARY KEY,owner TEXT NOT NULL,name TEXT NOT NULL,
@@ -36,11 +39,15 @@ def initialize_bridge(path):
 
 class BridgeStore:
     def __init__(self,path):
-        self.path=Path(path); initialize_bridge(path)
+        self.path=(path if pg.postgres(path) else Path(path)); initialize_bridge(path)
         self.files=self.path.parent/'tool_bridge_staging'
 
     @contextmanager
     def db(self):
+        if pg.postgres(self.path):
+            with self.path.store() as db:
+                yield db
+            return
         db=sqlite3.connect(self.path,timeout=15);db.row_factory=sqlite3.Row
         try:
             with db: yield db
@@ -53,7 +60,7 @@ class BridgeStore:
         if not name.strip() or len(name)>100:raise ToolError('设备名称无效。')
         code=secrets.token_urlsafe(24);pairing_id=str(uuid4());expires=time.time()+300
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             db.execute('DELETE FROM tool_bridge_pairs WHERE expires<?',(time.time(),))
             # Keep a consumed/expired attempt long enough for the originating
             # browser tab to resolve its exact result without guessing by name.
@@ -100,7 +107,7 @@ class BridgeStore:
     def pair(self,code,library_type,library_id,collection_key):
         token=secrets.token_urlsafe(48);identifier=str(uuid4())
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             pair=db.execute('SELECT * FROM tool_bridge_pairs WHERE code_hash=? AND expires>?',(digest(code),time.time())).fetchone()
             if not pair:raise ToolError('配对码无效或已过期。',401)
             if (library_type,str(library_id),collection_key)!=(pair['library_type'],pair['library_id'],pair['collection_key']):
@@ -124,7 +131,7 @@ class BridgeStore:
 
     def revoke(self,identifier,owner):
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             if not db.execute('SELECT 1 FROM tool_bridge_devices WHERE connection_id=? AND owner=?',(identifier,owner)).fetchone():
                 raise ToolError('设备不存在。',404)
             db.execute('UPDATE tool_bridge_devices SET revoked=1 WHERE connection_id=?',(identifier,))
@@ -157,13 +164,13 @@ class BridgeStore:
 
     def claim(self,device):
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             stale=[r[0] for r in db.execute('SELECT id FROM tool_bridge_jobs WHERE expires<? LIMIT 100',(time.time()-600,))]
             for identifier in stale:
                 self.file(identifier).unlink(missing_ok=True)
                 db.execute('DELETE FROM tool_bridge_jobs WHERE id=?',(identifier,))
             db.execute("UPDATE tool_bridge_jobs SET status='expired',result=NULL WHERE expires<? AND status IN ('queued','leased')",(time.time(),))
-            row=db.execute("SELECT * FROM tool_bridge_jobs WHERE connection_id=? AND status='queued' AND expires>? ORDER BY rowid LIMIT 1",(device['connection_id'],time.time())).fetchone()
+            row=db.execute(f"SELECT * FROM tool_bridge_jobs WHERE connection_id=? AND status='queued' AND expires>? ORDER BY {pg.creation_order(db)} LIMIT 1",(device['connection_id'],time.time())).fetchone()
             if not row:return None
             db.execute("UPDATE tool_bridge_jobs SET status='leased' WHERE id=?",(row['id'],))
             return {'id':row['id'],'operation':row['operation'],'arguments':json.loads(row['arguments']),

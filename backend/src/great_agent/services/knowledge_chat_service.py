@@ -1,5 +1,6 @@
 """Read-only knowledge turns; all evidence and model requests remain auditable."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import asyncio
 from contextlib import suppress
@@ -233,10 +234,15 @@ class KnowledgeChatService:
                 if len(matches[number]) != 1:
                     continue
                 source,region=matches[number][0]
-                locations = func.json_each(CHUNKS.c.locations_json).table_valued('value')
-                on_page = select(1).select_from(locations).where(
-                    func.json_extract(locations.c.value, '$.page_index') == region['page_index']
-                ).correlate(CHUNKS).exists()
+                if pg.postgres(session):
+                    from sqlalchemy import cast
+                    from sqlalchemy.dialects.postgresql import JSONB
+                    on_page = cast(CHUNKS.c.locations_json, JSONB).contains([{"page_index":region["page_index"]}])
+                else:
+                    locations = func.json_each(CHUNKS.c.locations_json).table_valued('value')
+                    on_page = select(1).select_from(locations).where(
+                        func.json_extract(locations.c.value, '$.page_index') == region['page_index']
+                    ).correlate(CHUNKS).exists()
                 rows=session.execute(select(CHUNKS.c.id, CHUNKS.c.locations_json, CHUNKS.c.ordinal)
                     .where(CHUNKS.c.document_id==source['document_id'], CHUNKS.c.version_id==source['version_id'], on_page)
                     .order_by(CHUNKS.c.ordinal, CHUNKS.c.id))

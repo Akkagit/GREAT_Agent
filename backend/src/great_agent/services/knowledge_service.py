@@ -35,7 +35,9 @@ class KnowledgeService:
         self.parser_resolver = parser_resolver
         self.poll_interval_seconds = poll_interval_seconds
         self.owner_id = str(uuid4())
-        database = repository.sessions.kw['bind'].url.database
+        bind = repository.sessions.kw['bind']
+        database = bind.great_database.parent / 'knowledge-worker' if hasattr(bind,'great_database') else bind.url.database
+        self._context = getattr(bind,'great_database',None)
         self._owner_lock_path = Path(str(Path(database).resolve()) + '.knowledge')
         self._task = None
         self._lock = None
@@ -44,9 +46,13 @@ class KnowledgeService:
     async def start(self):
         if self._task is not None:
             return
-        lock = WorkerLock(self._owner_lock_path)
-        lock.__enter__()
-        self._lock = lock
+        lock = None
+        if self._context is not None:
+            await asyncio.to_thread(self._context.verify_api)
+        else:
+            lock = WorkerLock(self._owner_lock_path)
+            lock.__enter__()
+            self._lock = lock
         self.owner_id = str(uuid4())
         try:
             recovery = asyncio.create_task(asyncio.to_thread(self.repository.recover_jobs, self.owner_id))
@@ -60,7 +66,8 @@ class KnowledgeService:
                 raise cancellation
             self._task = asyncio.create_task(self._run(), name='knowledge-ingestion')
         except BaseException:
-            lock.__exit__(None, None, None)
+            if lock is not None:
+                lock.__exit__(None, None, None)
             self._lock = None
             raise
 
@@ -81,6 +88,8 @@ class KnowledgeService:
         while True:
             job = None
             try:
+                if self._context is not None:
+                    await asyncio.to_thread(self._context.verify_api)
                 now = asyncio.get_running_loop().time()
                 if now >= next_cleanup:
                     next_cleanup = now + 600
@@ -149,6 +158,12 @@ class KnowledgeService:
             await asyncio.to_thread(self.repository.fail_job, job['id'], self.owner_id, 'parse_failed', str(error)[:1500])
 
     async def _parse(self, job):
+        if self._context is not None:
+            async with self._context.pdf_slot:
+                return await self._parse_one(job)
+        return await self._parse_one(job)
+
+    async def _parse_one(self, job):
         blob = job['blob']
         source = self.storage.original_path(blob['original_relpath'])
         stage = self.storage.original_path(f"staging/{job['id']}/{self.owner_id}/{uuid4()}")
@@ -159,7 +174,7 @@ class KnowledgeService:
                    '--output', str(output), '--max-pages', str(self.max_pages)]
         if self.docling_artifacts is not None:
             command += ['--artifacts', str(self.docling_artifacts)]
-        env = {**os.environ, 'PYTHONIOENCODING':'utf-8', 'HF_HUB_OFFLINE':'1', 'TRANSFORMERS_OFFLINE':'1'}
+        env = {**{k:v for k,v in os.environ.items() if not any(word in k.upper() for word in ('KEY','TOKEN','SECRET','PASSWORD','CREDENTIAL'))}, 'PYTHONIOENCODING':'utf-8', 'HF_HUB_OFFLINE':'1', 'TRANSFORMERS_OFFLINE':'1'}
         # pytest fixtures and source checkouts are supported without depending on
         # an editable install in the child interpreter.
         source_root = str(Path(__file__).resolve().parents[2])

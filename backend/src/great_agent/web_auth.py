@@ -1,4 +1,5 @@
 """Shared-workspace browser accounts; authentication is separate from business data."""
+from great_agent.pg import runtime as pg
 from collections import deque
 from contextlib import closing, contextmanager
 import hashlib
@@ -181,7 +182,7 @@ def upgrade_web_auth(root, *, database_path=None):
     validate_auth_database(path, allow_legacy=True)
     with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db:
         with db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             if _validate_database(db, allow_legacy=True) == SCHEMA_VERSION:
                 return False
             original = db.execute("SELECT * FROM account WHERE id=1").fetchone()
@@ -214,8 +215,10 @@ def _user_summary(row):
 
 class AuthStore:
     def __init__(self, root, *, database_path=None):
-        self.path = _instance_database_path(root, database_path)
+        self.path = database_path if pg.postgres(database_path) else _instance_database_path(root, database_path)
         self.lock, self.attempts, self.buckets = threading.Lock(), deque(), {}
+        if pg.postgres(self.path):
+            return
         # Existing schema/account are mandatory: no fallback to old owner credentials.
         if not self.path.is_file():
             raise RuntimeError("Run initialize_web_auth once before starting the service.")
@@ -225,6 +228,10 @@ class AuthStore:
 
     @contextmanager
     def connect(self):
+        if pg.postgres(self.path):
+            with self.path.store() as db:
+                yield db
+            return
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10)) as db:
             db.execute("PRAGMA foreign_keys=ON")
             db.row_factory = sqlite3.Row
@@ -232,6 +239,17 @@ class AuthStore:
                 yield db
 
     def rate_limit(self, key="default", *, limit=10):
+        if pg.postgres(self.path):
+            bucket = hashlib.sha256(key.encode("utf-8")).digest()
+            with self.connect() as db:
+                pg.lock(db)
+                db.execute("DELETE FROM authn.request_limits WHERE occurred_at <= statement_timestamp()-interval '60 seconds'")
+                total, local = db.execute("SELECT count(*), count(*) FILTER(WHERE bucket=?) FROM authn.request_limits",
+                                          (bucket,)).fetchone()
+                if total >= 120 or local >= limit:
+                    fail(429, "尝试过于频繁，请一分钟后重试。")
+                db.execute("INSERT INTO authn.request_limits(bucket,occurred_at) VALUES (?,clock_timestamp())", (bucket,))
+            return
         now = time.monotonic()
         with self.lock:
             while self.attempts and self.attempts[0] <= now - 60:
@@ -283,7 +301,7 @@ class AuthStore:
         if not valid or row is None or (not row["enabled"] and not activation):
             fail(401, "账号或密码不正确。")
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             live = db.execute("SELECT version, enabled FROM account WHERE id=?", (row["id"],)).fetchone()
             if live is None or live["version"] != row["version"]:
                 fail(401, "账号或密码不正确。")
@@ -293,7 +311,7 @@ class AuthStore:
 
     def login_by_sms(self, complete_sms, *, desktop=False):
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             account_id, version = complete_sms(db)
             return self._issue_session(db, account_id, version, desktop)
 
@@ -303,7 +321,7 @@ class AuthStore:
         with self.connect() as db:
             # Revalidate under the write lock so a concurrent logout, password
             # change or account suspension cannot be undone by a late click.
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             if self.session(token, db) is None:
                 return False
             now = time.time()
@@ -320,7 +338,7 @@ class AuthStore:
         salt = secrets.token_bytes(32) if new_password else row["salt"]
         digest = password_hash(new_password, salt) if new_password else row["password"]
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             live = self.session(token, db)
             if live is None or live["version"] != row["version"]:
                 fail(401, "请重新登录。")
@@ -354,11 +372,12 @@ class AuthStore:
         invites.check_name(db, username)
         cursor = db.execute("""INSERT INTO account
             (username,salt,password,version,role,enabled,created_at)
-            VALUES (?, ?, ?, 1, 'member', ?, ?) ON CONFLICT(username) DO NOTHING""",
+            VALUES (?, ?, ?, 1, 'member', ?, ?) ON CONFLICT(username) DO NOTHING""" +
+            (" RETURNING id" if pg.postgres(db) else ""),
             (username, salt, digest, int(enabled), time.time()))
         if cursor.rowcount != 1:
             fail(409, "用户名已存在，请换一个用户名。")
-        return cursor.lastrowid
+        return cursor.fetchone()[0] if pg.postgres(db) else cursor.lastrowid
 
     def register(self, username, password, *, desktop=False, bind_phone=None):
         _validate_credentials(username, password)
@@ -366,7 +385,7 @@ class AuthStore:
         digest = password_hash(password, salt)
         # 创建普通成员和首次会话一起提交。重名或会话写入失败时均回滚。
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             invites.expire(db)
             if bind_phone is None and has_sms(db):
                 fail(403, "请使用支持短信验证的版本注册。")
@@ -380,7 +399,7 @@ class AuthStore:
         salt = secrets.token_bytes(32)
         digest = password_hash(password, salt)
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             self.require_admin(token, db, current_password=current_password)
             if has_sms(db):
                 fail(403, "请通过手机号邀请创建账户。")
@@ -394,7 +413,7 @@ class AuthStore:
         salt = secrets.token_bytes(32) if new_password else None
         digest = password_hash(new_password, salt) if new_password else None
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             admin = self.require_admin(token, db, current_password=current_password)
             target = db.execute("SELECT * FROM account WHERE id=?", (user_id,)).fetchone()
             if target is None:
@@ -424,7 +443,7 @@ class AuthStore:
             raise ValueError("Probe lifetime must be an integer from 1 to 60 seconds.")
         token = secrets.token_urlsafe(32)
         with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             admin = db.execute("SELECT id,version FROM account WHERE role='admin' AND enabled=1 ORDER BY id LIMIT 1").fetchone()
             if admin is None:
                 fail(503, "没有可用的管理员账号。")
@@ -577,6 +596,8 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
         f"localhost:{local_port}": f"http://localhost:{local_port}",
     }
     from .account_management import install_actions, list_accounts
+    if pg.postgres(database_path):
+        hosts = {"great-assistant.com": "https://great-assistant.com"}
     store = AuthStore(project_root, database_path=database_path)
     sms = None
     if registration_sms is not None and registration_sms.required:
@@ -659,7 +680,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
         try:
             token = request.cookies.get(COOKIE, "")
             await run_in_threadpool(store.require_admin, token)
-            store.rate_limit(f"mutation:{request.state.web_auth_user_id}", limit=30)
+            await run_in_threadpool(store.rate_limit, f"mutation:{request.state.web_auth_user_id}", limit=30)
             data = await read_json(request, {"username": 64, "phone": 11, "password": 128, "current_password": 128})
             uid = await run_in_threadpool(invites.invite, store, token, sms, **data)
         except SmsError as exc:
@@ -675,7 +696,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
         try:
             token = request.cookies.get(COOKIE, "")
             await run_in_threadpool(store.require_admin, token)
-            store.rate_limit(f"mutation:{request.state.web_auth_user_id}", limit=30)
+            await run_in_threadpool(store.rate_limit, f"mutation:{request.state.web_auth_user_id}", limit=30)
             data = await read_json(request, {"username": 64, "new_password": 128,
                                              "enabled": bool, "current_password": 128},
                                    optional={"expected_version": 20})
@@ -709,7 +730,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
         if not registration_enabled or sms is None or request.state.web_auth_user_id is not None:
             return error_response(403, "当前无法发送注册短信。")
         try:
-            store.rate_limit("registration-sms", limit=10)
+            await run_in_threadpool(store.rate_limit, "registration-sms", limit=10)
             data = await read_json(request, {"phone": 11, "consent": bool})
             if not data["consent"]:
                 fail(400, "请先确认手机号的使用说明。")
@@ -732,7 +753,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
             return error_response(403, "请先退出当前账号。")
         try:
             # 共享反向代理下限制整个实例的注册成本，切换用户名也不增加额度。
-            store.rate_limit("registration", limit=10)
+            await run_in_threadpool(store.rate_limit, "registration", limit=10)
             fields = {"username": 64, "password": 128}
             if sms is not None:
                 fields.update(phone=11, sms_id=32, code=6)
@@ -761,8 +782,8 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
             return error_response(403, "当前无法发送登录短信。")
         try:
             source = request.client.host if request.client else "unknown"
-            store.rate_limit("login-sms-send", limit=10)
-            store.rate_limit("login-sms-send:" + source, limit=10)
+            await run_in_threadpool(store.rate_limit, "login-sms-send", limit=10)
+            await run_in_threadpool(store.rate_limit, "login-sms-send:" + source, limit=10)
             data = await read_json(request, {"phone": 11, "consent": bool})
             if data["consent"] is not True:
                 fail(400, "请先确认手机号的使用说明。")
@@ -781,7 +802,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
             return error_response(403, "当前无法使用短信登录。")
         try:
             data = await read_json(request, {"phone": 11, "sms_id": 32, "code": 6})
-            store.rate_limit("login-sms:" + data["phone"], limit=10)
+            await run_in_threadpool(store.rate_limit, "login-sms:" + data["phone"], limit=10)
             desktop = request.headers.getlist("x-great-client") == ["desktop"]
             complete = await run_in_threadpool(sms.verify_login, data["phone"], data["sms_id"], data["code"])
             token = await run_in_threadpool(store.login_by_sms, complete, desktop=desktop)
@@ -797,7 +818,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
     async def login(request: Request):
         try:
             data = await read_json(request, {"username": 64, "password": 128})
-            store.rate_limit("login:" + data["username"])
+            await run_in_threadpool(store.rate_limit, "login:" + data["username"])
             desktop = request.headers.getlist("x-great-client") == ["desktop"]
             token = await run_in_threadpool(store.login, data["username"], data["password"], desktop=desktop,
                                             activation=sms is not None)
@@ -810,7 +831,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
     @app.post("/api/v1/auth/account", include_in_schema=False)
     async def account(request: Request):
         try:
-            store.rate_limit(f"mutation:{request.state.web_auth_user_id}", limit=30)
+            await run_in_threadpool(store.rate_limit, f"mutation:{request.state.web_auth_user_id}", limit=30)
             data = await read_json(request, {"username": 64, "current_password": 128,
                                              "new_password": 128})
             if not USERNAME.fullmatch(data["username"]):

@@ -515,7 +515,8 @@ class ResearchService:
                 result, changes = saved['result'], saved['items']
             else:
                 from great_agent.monitoring.usage import UsageStore, usage_scope
-                usage_store = UsageStore(self.repository.sessions.kw['bind'].url.database)
+                bind = self.repository.sessions.kw['bind']
+                usage_store = UsageStore(getattr(bind,'great_database',None) or bind.url.database)
                 with usage_scope(store=usage_store, module='research', account=budget.get('usage_account'),
                                  source=budget.get('usage_source'), run_id=run['id'], conversation_id=run['session_id'],
                                  skills=[{k:s[k] for k in ('id','name','version_id')} for s in run['context'].get('skills', [])]), model_preview(emit_model_stream, format='json'):

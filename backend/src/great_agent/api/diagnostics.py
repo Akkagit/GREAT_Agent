@@ -21,8 +21,16 @@ def diagnostics(services):
         return result
     sessions = services.task_repository._session_factory
     try:
-        require_runtime_schema(sessions.kw['bind'])
-        result['schema'] = {'ready': True, 'revision': '0009'}
+        engine = sessions.kw['bind']
+        if getattr(engine,'great_database',None) is not None:
+            engine.great_database.check()
+            if engine.great_database._role is None:
+                raise RuntimeError("missing API owner")
+            result['schema'] = {'ready': True, 'revision': 'pg_0001'}
+            result['worker'] = {'ready': False,'reason':'solver_disabled'}
+        else:
+            require_runtime_schema(engine)
+            result['schema'] = {'ready': True, 'revision': '0009'}
         with sessions() as session:
             row = session.get(WorkerHeartbeatModel, 'solver')
             if row is not None:
@@ -51,6 +59,8 @@ def diagnostics(services):
 @router.get('/readiness')
 def readiness(request: Request, require_worker: bool = True):
     result = diagnostics(getattr(request.app.state, 'services', None))
+    if getattr(getattr(request.app.state,'settings',None),'database',None):
+        require_worker = False
     result['ready'] = result['schema']['ready'] and (not require_worker or result['worker']['ready'])
     result['require_worker'] = require_worker
     return JSONResponse(result, status_code=200 if result['ready'] else 503)

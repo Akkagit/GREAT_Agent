@@ -50,6 +50,8 @@ class TaskService:
         return ExecutionService(self)
 
     def materialize(self, experiment_id: UUID) -> tuple[DailyTaskRecord, ...]:
+        if self.adapter is None:
+            raise PreflightError("此站点不提供本机解算。", ())
         revision = self.plan_service.get_current_revision(experiment_id)
         if not revision.is_frozen:
             raise PlanNotFrozenError(

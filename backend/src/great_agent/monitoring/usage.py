@@ -1,4 +1,5 @@
 """Per physical request ledger. No prompts, keys or response text are stored."""
+from great_agent.pg import runtime as pg
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -42,7 +43,9 @@ def observe(chunk):
 
 class UsageStore:
     def __init__(self, path):
-        self.path = str(path)
+        self.path = path if pg.postgres(path) else str(path)
+        if pg.postgres(path):
+            return
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
             first_install = db.execute("SELECT 1 FROM sqlite_master WHERE name='model_usage_calls'").fetchone() is None
@@ -54,7 +57,7 @@ class UsageStore:
                 first_ms REAL, elapsed_ms REAL, finish_reason TEXT, usage_json TEXT, source TEXT)''')
             # 老记录没有可验证的客户端信息。并发启动时加锁后重查，避免重复迁移。
             if not any(r['name'] == 'source' for r in db.execute('PRAGMA table_info(model_usage_calls)')):
-                db.execute('BEGIN IMMEDIATE')
+                pg.lock(db)
                 if not any(r['name'] == 'source' for r in db.execute('PRAGMA table_info(model_usage_calls)')):
                     db.execute('ALTER TABLE model_usage_calls ADD COLUMN source TEXT')
             db.execute('CREATE INDEX IF NOT EXISTS ix_model_usage_started ON model_usage_calls(started)')
@@ -84,6 +87,10 @@ class UsageStore:
 
     @contextmanager
     def db(self):
+        if pg.postgres(self.path):
+            with self.path.store() as db:
+                yield db
+            return
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         try:
@@ -136,11 +143,15 @@ class UsageStore:
     def rows(self, start, end, module='', account='', model='', skill=''):
         sql = 'SELECT * FROM model_usage_calls WHERE started>=? AND started<?'
         args = [start, end]
+        if pg.postgres(self.path):
+            args = [datetime.fromisoformat(v) if isinstance(v,str) else v for v in args]
         for key, value in [('module',module),('account',account),('model',model)]:
             if value:
                 sql += f' AND {key}=?'; args.append(value)
         if skill:
-            sql += " AND EXISTS (SELECT 1 FROM json_each(model_usage_calls.skills) WHERE json_extract(value,'$.id')=?)"
+            sql += (" AND EXISTS (SELECT FROM jsonb_array_elements(skills::jsonb) val WHERE val->>'id'=?)"
+                    if pg.postgres(self.path) else
+                    " AND EXISTS (SELECT 1 FROM json_each(model_usage_calls.skills) WHERE json_extract(value,'$.id')=?)")
             args.append(skill)
         with self.db() as db:
             rows = [dict(r) for r in db.execute(sql+' ORDER BY started DESC,id', args)]

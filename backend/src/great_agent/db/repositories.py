@@ -1,4 +1,5 @@
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import json
 from pathlib import Path
@@ -134,11 +135,13 @@ class TaskRepository:
         self, worker_id: str, *, max_concurrency: int | None = None,
         owner_session_id: str | None = None,
     ) -> ClaimedTask | None:
+        if pg.postgres(self._session_factory.kw["bind"]):
+            raise RuntimeError("local solver disabled")
         now = utc_now()
         with self._session_factory.begin() as session:
             # Acquire SQLite's writer lock before reading any quota. Independent
             # repositories wait here, then observe the preceding claim's commit.
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             if max_concurrency is not None:
                 running = session.scalar(
                     select(func.count()).select_from(DailyTaskModel).where(
@@ -221,7 +224,7 @@ class TaskRepository:
 
     @staticmethod
     def _require_owned_attempt(session, task_id, attempt_id, owner_session_id, expected_version=None):
-        session.execute(text("BEGIN IMMEDIATE"))
+        pg.lock(session)
         task = session.get(DailyTaskModel, str(task_id))
         attempt = session.get(TaskAttemptModel, str(attempt_id))
         if (task is None or attempt is None or task.status != "running"
@@ -323,6 +326,8 @@ class TaskRepository:
         register_result_files(self, task_id, attempt_id, files)
 
     def retry_task(self, task_id: UUID) -> None:
+        if pg.postgres(self._session_factory.kw["bind"]):
+            raise RuntimeError("local solver disabled")
         with self._session_factory.begin() as session:
             changed = session.execute(
                 update(DailyTaskModel)
@@ -441,7 +446,7 @@ class TaskRepository:
         from great_agent.db.monitor_repository import append_monitor_event
 
         with self._session_factory.begin() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             attempt = self._require_attempt(session, task_id, attempt_id)
             if attempt.custom_title != title:
                 attempt.custom_title = title
@@ -458,7 +463,7 @@ class TaskRepository:
         from great_agent.db.file_display_titles import write_title
 
         with self._session_factory.begin() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             write_title(session, kind, identity, title)
         return {"id": identity, "custom_title": title}
 
@@ -515,7 +520,7 @@ class TaskRepository:
         self, task_id: UUID, kind: str, payload: dict[str, Any]
     ) -> None:
         with self._session_factory.begin() as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            pg.lock(session)
             self._publish_event(session, str(task_id), kind, payload)
 
     def list_tasks(self, experiment_id: UUID) -> tuple[TaskRecord, ...]:

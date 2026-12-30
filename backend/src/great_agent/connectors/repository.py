@@ -1,5 +1,6 @@
 """Durable, fenced outbound jobs. No transport or local filesystem authority is inferred."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -61,11 +62,11 @@ CREATE TABLE IF NOT EXISTS connector_migrations (
 
 class ConnectorRepository:
     def __init__(self, path, *, account_validator=None, clock=time.time, initialize=True):
-        self.path = Path(path)
+        self.path = (path if pg.postgres(path) else Path(path))
         self.account_validator = account_validator
         self.clock = clock
         self.files = self.path.parent / "connector_staging"
-        if not initialize:
+        if not initialize or pg.postgres(path):
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Existing tool tables remain authoritative for the legacy global switch.
@@ -80,6 +81,10 @@ class ConnectorRepository:
 
     @contextmanager
     def db(self):
+        if pg.postgres(self.path):
+            with self.path.store() as db:
+                yield db
+            return
         db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
         try:
@@ -102,12 +107,12 @@ class ConnectorRepository:
         now = self.clock()
         bucket = digest(key)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             db.execute("DELETE FROM connector_rate_limits WHERE expires<=?", (now,))
             row = db.execute("SELECT count FROM connector_rate_limits WHERE bucket=?", (bucket,)).fetchone()
             if row and row[0] >= limit:
                 raise ConnectorError("RATE_LIMITED", "请求过于频繁，请稍后重试。", 429)
-            db.execute("INSERT INTO connector_rate_limits VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=count+1", (bucket, now + seconds))
+            db.execute("INSERT INTO connector_rate_limits VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET count=connector_rate_limits.count+1", (bucket, now + seconds))
 
     def create_request(self, owner):
         self._account(owner)
@@ -131,7 +136,7 @@ class ConnectorRepository:
 
     def acknowledge_request(self, device, identifier, boot_id):
         with self.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            pg.lock(db)
             self._device(db, device['device_id'], device['owner'], active=False)
             row = db.execute('SELECT * FROM connector_requests WHERE id=? AND owner=?', (identifier, device['owner'])).fetchone()
             if not row:
@@ -164,7 +169,7 @@ class ConnectorRepository:
             short = ''.join(alphabet[b % len(alphabet)] for b in raw[:8])
         expires = self.clock() + 600
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             old = db.execute('SELECT * FROM connector_authorizations WHERE device_code_hash=?', (digest(code),)).fetchone()
             if old:
                 return {'request_id': old['request_id'], 'device_code': code, 'user_code': short[:4] + '-' + short[4:],
@@ -204,7 +209,7 @@ class ConnectorRepository:
             row = db.execute("SELECT * FROM connector_authorizations WHERE user_code_hash=?", (digest(code),)).fetchone()
             if not row or row["owner"] not in (None, owner):
                 raise ConnectorError("INVALID_USER_CODE", "短码无效或不属于当前账号。", 404)
-            db.execute("INSERT OR IGNORE INTO connector_authorization_views VALUES (?,?)", (row["request_id"], owner))
+            db.execute("INSERT INTO connector_authorization_views(request_id,owner) VALUES (?,?) ON CONFLICT(request_id,owner) DO NOTHING", (row["request_id"], owner))
             return {**self._auth_public(row), "user_code": code[:4] + "-" + code[4:]}
 
     def authorization(self, owner, identifier):
@@ -220,7 +225,7 @@ class ConnectorRepository:
     def approve_authorization(self, owner, identifier, label="", *, reject=False):
         self.authorization(owner, identifier)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = db.execute("SELECT * FROM connector_authorizations WHERE request_id=?", (identifier,)).fetchone()
             if row["owner"] not in (None, owner):
                 raise ConnectorError("NOT_FOUND", "授权请求不存在。", 404)
@@ -242,7 +247,7 @@ class ConnectorRepository:
         if not 40 <= len(token) <= 256:
             raise ConnectorError("INVALID_TOKEN", "设备凭据长度无效。", 422)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = db.execute("SELECT * FROM connector_authorizations WHERE device_code_hash=?", (digest(device_code),)).fetchone()
             if not row or not secrets.compare_digest(row["token_commitment"], digest(token)):
                 raise ConnectorError("INVALID_DEVICE_CODE", "设备授权或凭据无效。", 401)
@@ -290,7 +295,7 @@ class ConnectorRepository:
     def list_devices(self, owner):
         self._account(owner)
         with self.db() as db:
-            values = [self._device_public(r) for r in db.execute("SELECT * FROM connector_devices WHERE owner=? ORDER BY rowid", (owner,))]
+            values = [self._device_public(r) for r in db.execute(f"SELECT * FROM connector_devices WHERE owner=? ORDER BY {pg.creation_order(db)}", (owner,))]
             for value in values:
                 runtime = db.execute('SELECT build_id,boot_id FROM connector_runtime WHERE device_id=?', (value['device_id'],)).fetchone()
                 if runtime:
@@ -300,7 +305,7 @@ class ConnectorRepository:
     def update_device(self, owner, identifier, *, name=None, status=None):
         self._account(owner)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = db.execute("SELECT * FROM connector_devices WHERE device_id=? AND owner=?", (identifier, owner)).fetchone()
             if not row:
                 raise ConnectorError("DEVICE_NOT_FOUND", "设备不存在。", 404)
@@ -327,7 +332,7 @@ class ConnectorRepository:
         scope = self._scope(scope or {})
         request_digest = digest(encoded({"device_id": device_id, "provider_id": provider_id, "name": name, "scope": scope}))
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             self._global(db)
             self._device(db, device_id, owner)
             if request_id:
@@ -384,7 +389,7 @@ class ConnectorRepository:
         if not allowed_tools or set(allowed_tools) - TOOLS.keys() or not re.fullmatch(r"[a-f0-9]{64}", local_approval_digest):
             raise ConnectorError("INVALID_GRANT", "本机授权无效。", 422)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             self._device(db, device["device_id"], device["owner"])
             self._global(db)
             row = db.execute("SELECT * FROM service_instances WHERE id=? AND device_id=? AND owner=?", (identifier, device["device_id"], device["owner"])).fetchone()
@@ -397,7 +402,7 @@ class ConnectorRepository:
             if grant and grant["allowed_tools"] == tools_json and grant["local_approval_digest"] == local_approval_digest:
                 return self._service_public(db, row)
             revision = grant["revision"] + 1 if grant else 1
-            db.execute("INSERT OR REPLACE INTO service_grants VALUES (?,?,?,?,?,?)", (identifier, device["owner"], revision, tools_json, encoded(scope), local_approval_digest))
+            db.execute("INSERT INTO service_grants(instance_id,owner,revision,allowed_tools,scope,local_approval_digest) VALUES (?,?,?,?,?,?) ON CONFLICT(instance_id) DO UPDATE SET owner=excluded.owner,revision=excluded.revision,allowed_tools=excluded.allowed_tools,scope=excluded.scope,local_approval_digest=excluded.local_approval_digest", (identifier, device["owner"], revision, tools_json, encoded(scope), local_approval_digest))
             db.execute("UPDATE service_instances SET status='ready' WHERE id=?", (identifier,))
             db.execute("UPDATE tool_connections SET status='connected' WHERE id=?", (row["legacy_connection_id"],))
             db.execute("UPDATE connector_jobs SET state='cancelled',finished_at=? WHERE service_instance_id=? AND state IN ('queued','leased','running')", (self.clock(), identifier))
@@ -406,7 +411,7 @@ class ConnectorRepository:
     def set_service_enabled(self, owner, identifier, enabled):
         self.service(owner, identifier)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             db.execute("UPDATE service_instances SET enabled=? WHERE id=? AND owner=?", (int(enabled), identifier, owner))
             db.execute("UPDATE tool_connections SET enabled=? WHERE id=(SELECT legacy_connection_id FROM service_instances WHERE id=?)", (int(enabled), identifier))
             if not enabled:
@@ -415,19 +420,19 @@ class ConnectorRepository:
 
     def heartbeat(self, device, services=(), *, version=None, build_id=None, boot_id=None):
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             current = self._device(db, device["device_id"], device["owner"], active=False)
             db.execute("UPDATE connector_devices SET last_seen=? WHERE device_id=?", (self.clock(), current["device_id"]))
             if version:
                 db.execute('UPDATE connector_devices SET version=? WHERE device_id=?', (version, current['device_id']))
             if build_id or boot_id:
-                db.execute('INSERT OR REPLACE INTO connector_runtime VALUES (?,?,?,?)', (current['device_id'], build_id, boot_id, self.clock()))
+                db.execute('INSERT INTO connector_runtime(device_id,build_id,boot_id,observed_at) VALUES (?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET build_id=excluded.build_id,boot_id=excluded.boot_id,observed_at=excluded.observed_at', (current['device_id'], build_id, boot_id, self.clock()))
             for health in services:
                 if health.get('policy_digest'):
                     instance = db.execute('SELECT id FROM service_instances WHERE id=? AND device_id=? AND owner=?',
                         (health['id'], current['device_id'], current['owner'])).fetchone()
                     if instance:
-                        db.execute('INSERT OR REPLACE INTO connector_service_runtime VALUES (?,?,?,?)',
+                        db.execute('INSERT INTO connector_service_runtime(instance_id,provider_version,policy_digest,catalog_digest) VALUES (?,?,?,?) ON CONFLICT(instance_id) DO UPDATE SET provider_version=excluded.provider_version,policy_digest=excluded.policy_digest,catalog_digest=excluded.catalog_digest',
                             (health['id'], health.get('provider_version'), health['policy_digest'], health.get('catalog_digest')))
                     if health['policy_digest'] != CATALOG['policy_digest']:
                         health = {**health, 'status': 'error', 'error_code': 'PROVIDER_POLICY_MISMATCH'}
@@ -457,7 +462,7 @@ class ConnectorRepository:
     def enqueue(self, owner, service_id, tool_name, arguments, request_id):
         validate_arguments(tool_name, arguments)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             service, grant = self._authorized_service(db, owner, service_id)
             if tool_name not in json.loads(grant["allowed_tools"]):
                 raise ConnectorError("TOOL_NOT_ALLOWED", "此工具未获本机批准。", 403)
@@ -501,15 +506,15 @@ class ConnectorRepository:
             if not available:
                 return None
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             self._device(db, device["device_id"], device["owner"])
             self._global(db)
             self._expire(db)
             active = db.execute("SELECT COUNT(*) FROM connector_jobs WHERE device_id=? AND state IN ('leased','running')", (device["device_id"],)).fetchone()[0]
             if active >= 2:
                 return None
-            rows = db.execute("""SELECT * FROM connector_jobs j WHERE device_id=? AND owner=? AND state='queued' AND NOT EXISTS
-                (SELECT 1 FROM connector_jobs a WHERE a.service_instance_id=j.service_instance_id AND a.state IN ('leased','running')) ORDER BY created_at,rowid""", (device["device_id"], device["owner"])).fetchall()
+            rows = db.execute(f"""SELECT * FROM connector_jobs j WHERE device_id=? AND owner=? AND state='queued' AND NOT EXISTS
+                (SELECT 1 FROM connector_jobs a WHERE a.service_instance_id=j.service_instance_id AND a.state IN ('leased','running')) ORDER BY created_at,{pg.creation_order(db)}""", (device["device_id"], device["owner"])).fetchall()
             for row in rows:
                 try:
                     self._authorized_service(db, row["owner"], row["service_instance_id"], revision=row["grant_revision"])
@@ -560,7 +565,7 @@ class ConnectorRepository:
 
     def renew(self, device, identifier, lease_id, attempt, *, started=False):
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = self._lease(db, device, identifier, lease_id, attempt)
             expires = min(self.clock() + 45, row["deadline_at"])
             db.execute("UPDATE connector_jobs SET lease_expires_at=?,state=? WHERE job_id=?", (expires, "running" if started else row["state"], identifier))
@@ -581,7 +586,7 @@ class ConnectorRepository:
             raise ConnectorError("RESULT_TOO_LARGE", "任务结果超过限制。", 413)
         result_digest = digest(payload)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = self._lease(db, device, identifier, lease_id, attempt, completed=True)
             if row["state"] in {"succeeded", "failed"}:
                 if row["result_digest"] != result_digest:
@@ -652,7 +657,7 @@ class ConnectorRepository:
     def cancel(self, owner, identifier):
         self._account(owner)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = db.execute("SELECT * FROM connector_jobs WHERE job_id=? AND owner=?", (identifier, owner)).fetchone()
             if not row:
                 raise ConnectorError("JOB_NOT_FOUND", "任务不存在。", 404)
@@ -675,7 +680,7 @@ class ConnectorRepository:
             raise ConnectorError("INVALID_ARTIFACT", "附件元数据无效。", 422)
         target = self.artifact_file(artifact_id)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = self._lease(db, device, identifier, lease_id, attempt)
             if row["tool_name"] != "zotero_prepare_attachment":
                 raise ConnectorError("ARTIFACT_NOT_ALLOWED", "此任务不接受附件。", 403)
@@ -709,7 +714,7 @@ class ConnectorRepository:
     def cleanup(self):
         """Run periodically, independently of device activity. Active uploads have fresh .part mtimes."""
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             self._expire(db)
             stale = db.execute("SELECT artifact_id FROM connector_artifacts WHERE job_id IN (SELECT job_id FROM connector_jobs WHERE finished_at<?)", (self.clock() - 86400,)).fetchall()
             for row in stale:
@@ -745,13 +750,13 @@ class ConnectorRepository:
                                       request_id="migration:" + old["connection_id"])
         # Preserve the existing connection ID only after local approval; until then v1 remains the executor.
         with self.db() as db:
-            db.execute("INSERT OR IGNORE INTO connector_migrations VALUES (?,?,?,?,?,'pending_local')", (old["connection_id"], device["owner"], service["id"], self.clock(), service["legacy_connection_id"]))
+            db.execute("INSERT INTO connector_migrations(legacy_connection_id,owner,instance_id,created_at,replacement_connection_id,state) VALUES (?,?,?,?,?,'pending_local') ON CONFLICT(legacy_connection_id) DO NOTHING", (old["connection_id"], device["owner"], service["id"], self.clock(), service["legacy_connection_id"]))
         return {**service, "migration_legacy_connection_id": old["connection_id"], "migration_status": "pending_local"}
 
     def commit_migration(self, device, instance_id):
         """Switch the stable legacy connection only after a successful v2 health job."""
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             instance, _ = self._authorized_service(db, device["owner"], instance_id)
             if instance["device_id"] != device["device_id"]:
                 raise ConnectorError("SERVICE_NOT_FOUND", "服务实例不存在。", 404)
@@ -782,7 +787,7 @@ class ConnectorRepository:
     def rollback_migration(self, owner, instance_id):
         self._account(owner)
         with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
+            pg.lock(db)
             row = db.execute("SELECT * FROM connector_migrations WHERE instance_id=? AND owner=?", (instance_id, owner)).fetchone()
             if not row:
                 raise ConnectorError("MIGRATION_NOT_FOUND", "迁移记录不存在。", 404)

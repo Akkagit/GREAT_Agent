@@ -98,6 +98,8 @@ class _Flight:
 
 class FormulaRecognitionService:
     def __init__(self, repo, storage, model_settings, transport=None, *, allow_remote=False):
+        bind = getattr(getattr(repo, "sessions", None), "kw", {}).get("bind")
+        self._pdf_slot = getattr(getattr(bind, "great_database", None), "pdf_slot", None)
         self.repo, self.storage, self.model_settings, self.transport = repo, storage, model_settings, transport
         self._flights, self._closed = {}, False
         self.allow_remote = allow_remote is True
@@ -344,6 +346,12 @@ class FormulaRecognitionService:
         return image
 
     async def _process_strip(self, source, region, *, extract=False):
+        if getattr(self, "_pdf_slot", None) is not None:
+            async with self._pdf_slot:
+                return await self._strip(source, region, extract=extract)
+        return await self._strip(source, region, extract=extract)
+
+    async def _strip(self, source, region, *, extract=False):
         stage = self.storage.original_path(f'staging/formula-{uuid4().hex}')
         stage.mkdir(parents=True, exist_ok=False)
         process = None

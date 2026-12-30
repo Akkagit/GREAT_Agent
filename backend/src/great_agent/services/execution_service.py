@@ -1,4 +1,5 @@
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import hashlib
 import shutil
@@ -48,6 +49,8 @@ class ExecutionService:
     def prepare(
         self, experiment_id: UUID, *, expected_revision: int, task_id: UUID | None = None,
     ) -> ExecutionPreview:
+        if self.adapter is None:
+            raise ExecutionReviewError("此站点不提供本机解算。")
         revision = self.plans.get_current_revision(experiment_id)
         if revision.number != expected_revision:
             raise RevisionConflictError("计划已变化，请重新载入后生成 XML。")
@@ -116,7 +119,7 @@ class ExecutionService:
             # Reserve it only to compare the state again and atomically persist
             # the freeze and review record. No failure path ever thaws a plan.
             with self.sessions.begin() as session:
-                session.execute(text("BEGIN IMMEDIATE"))
+                pg.lock(session)
                 plans = PlanRepository(session)
                 experiment = plans.require_experiment(str(experiment_id))
                 current = plans.require_current_revision(experiment)
@@ -175,6 +178,8 @@ class ExecutionService:
         self, experiment_id: UUID, *, preview_id: UUID, expected_revision: int, confirmed: bool,
         session=None,
     ) -> tuple[DailyTaskRecord, ...]:
+        if self.adapter is None:
+            raise ExecutionReviewError("此站点不提供本机解算。")
         if confirmed is not True:
             raise ExecutionReviewError("请明确确认本次执行配置。", "execution_confirmation_required")
         # SQLite writer reservation serializes competing previews and retry approvals.
@@ -183,7 +188,7 @@ class ExecutionService:
         owns_transaction = session is None
         with self.sessions.begin() if owns_transaction else nullcontext(session) as session:
             if owns_transaction:
-                session.execute(text("BEGIN IMMEDIATE"))
+                pg.lock(session)
             model = session.get(ExecutionPreviewModel, str(preview_id))
             if model is None or model.experiment_id != str(experiment_id):
                 raise ExecutionReviewError("执行预览不存在或不属于当前实验。")
@@ -236,6 +241,8 @@ class ExecutionService:
             return tuple(records)
 
     def approved_job(self, task_id: UUID, attempt_number: int) -> ExecutionJob:
+        if self.adapter is None:
+            raise ExecutionReviewError("此站点不提供本机解算。")
         with self.sessions() as session:
             approval = session.get(ExecutionApprovalModel, (str(task_id), attempt_number))
             if approval is None:

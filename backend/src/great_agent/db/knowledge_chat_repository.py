@@ -1,5 +1,7 @@
 """Transactional knowledge turns. Evidence is immutable data, never SDK state."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
+from great_agent.pg.runs import run_type
 
 import hashlib
 import json
@@ -75,7 +77,7 @@ class KnowledgeChatRepository:
 
     @staticmethod
     def _begin(session):
-        session.execute(text('BEGIN IMMEDIATE'))
+        pg.lock(session)
 
     @staticmethod
     def _require(session, model, identifier):
@@ -142,7 +144,8 @@ class KnowledgeChatRepository:
             session.add(binding)
             session.flush()
             if principal.get() is not None or (scope_mode=='selected' and not documents):
-                session.execute(text(CONVERSATION_SCHEMA))
+                if not pg.postgres(session):
+                    session.execute(text(CONVERSATION_SCHEMA))
                 session.execute(text('''INSERT INTO knowledge_conversation_access
                     (conversation_id,owner,visibility) VALUES (:id,:owner,'private')'''),
                     {'id':identifier,'owner':principal.get() or 'local'})
@@ -214,6 +217,8 @@ class KnowledgeChatRepository:
                 from pathlib import Path
                 from types import SimpleNamespace
                 from great_agent.tools.live_zotero import local_allowed
+                if pg.postgres(session):
+                    return False
                 database_path = Path(session.get_bind().url.database)
                 if not local_allowed(SimpleNamespace(path=database_path), owner):
                     return False
@@ -226,7 +231,7 @@ class KnowledgeChatRepository:
 
     def _trace_summary(self, session, trace):
         snapshot=json.loads(trace.snapshot_json)
-        run=session.get(Run,trace.run_id)
+        run=session.get(run_type(session),trace.run_id)
         library=session.get(Library,snapshot['base_id']) if snapshot.get('base_id') else None
         summary={'run_id':trace.run_id,'request_id':run.request_id if run else None,
             'base_id':snapshot.get('base_id'),
@@ -374,7 +379,7 @@ class KnowledgeChatRepository:
             self._begin(session)
             conversation, binding = self._conversation(session, conversation_id)
             self.conversations.recover(session, conversation)
-            run = session.scalar(select(Run).where(Run.conversation_id == conversation.id, Run.request_id == request_id))
+            run = session.scalar(select(run_type(session)).where(run_type(session).conversation_id == conversation.id, run_type(session).request_id == request_id))
             if run is not None:
                 if run.input_text != message:
                     raise KnowledgeChatConflict('request ID already used with different content')
@@ -421,12 +426,12 @@ class KnowledgeChatRepository:
                 if snapshot['visibility'] != 'private':
                     raise KnowledgeChatValidationError('external search requires a private conversation')
                 snapshot.update(web_search=web_search, academic_search=academic_search)
-            first_turn = session.scalar(select(Run.id).where(Run.conversation_id == conversation.id).limit(1)) is None
+            first_turn = session.scalar(select(run_type(session).id).where(run_type(session).conversation_id == conversation.id).limit(1)) is None
             snapshot.update(analysis_depth=analysis_depth,
                 generate_title=first_turn and conversation.title == DEFAULT_TITLE)
             if turn_skills and (frozen := turn_skills.freeze(session)):
                 snapshot['skills'] = frozen
-            run = Run(id=str(uuid4()), conversation_id=conversation.id, request_id=request_id,
+            run = run_type(session)(id=str(uuid4()), conversation_id=conversation.id, request_id=request_id,
                       input_text=message, status='started', lease_until=time.time() + lease_seconds, owner_pid=os.getpid())
             session.add(run)
             session.flush()
@@ -437,7 +442,7 @@ class KnowledgeChatRepository:
             return run, None, snapshot
 
     def _owned(self, session, run_id):
-        run = self._require(session, Run, run_id)
+        run = self._require(session, run_type(session), run_id)
         conversation, _ = self._conversation(session, run.conversation_id)
         if (run.status != 'started' or conversation.active_run_id != run.id
                 or run.lease_until <= time.time() or run.owner_pid != os.getpid()):
@@ -616,19 +621,25 @@ class KnowledgeChatRepository:
             terms = _lexical_terms(query)
             if not terms or not snapshot['document_versions']:
                 return {'mode': 'lexical', 'items': []}
-            ensure_lexical_generation(session.connection())
-            parameters = {'match': ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms),
-                          'limit': limit, 'base': snapshot['base_id']}
-            clauses = []
-            for index, source in enumerate(snapshot['document_versions']):
-                parameters[f'd{index}'] = source['document_id']
-                parameters[f'v{index}'] = source['version_id']
-                clauses.append(f'(c.document_id=:d{index} AND c.version_id=:v{index})')
-            matches = session.execute(text('''SELECT c.id, bm25(knowledge_chunks_fts) AS score
-                ''' + artifacts.FTS_FROM + '''
-                WHERE knowledge_chunks_fts MATCH :match AND d.base_id=:base AND d.enabled=1
-                AND v.document_id=d.id AND v.status IN ('ready','completed_with_warnings') AND ('''
-                + ' OR '.join(clauses) + ') ORDER BY score, c.ordinal, c.id LIMIT :limit'), parameters)
+            if pg.postgres(session):
+                from great_agent.pg.search import lexical
+                pairs = snapshot["document_versions"]
+                matches = lexical(session, snapshot["base_id"], query, limit,
+                                  [p["document_id"] for p in pairs], [p["version_id"] for p in pairs])
+            else:
+                ensure_lexical_generation(session.connection())
+                parameters = {'match': ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms),
+                              'limit': limit, 'base': snapshot['base_id']}
+                clauses = []
+                for index, source in enumerate(snapshot['document_versions']):
+                    parameters[f'd{index}'] = source['document_id']
+                    parameters[f'v{index}'] = source['version_id']
+                    clauses.append(f'(c.document_id=:d{index} AND c.version_id=:v{index})')
+                matches = session.execute(text('''SELECT c.id, bm25(knowledge_chunks_fts) AS score
+                    ''' + artifacts.FTS_FROM + '''
+                    WHERE knowledge_chunks_fts MATCH :match AND d.base_id=:base AND d.enabled=1
+                    AND v.document_id=d.id AND v.status IN ('ready','completed_with_warnings') AND ('''
+                    + ' OR '.join(clauses) + ') ORDER BY score, c.ordinal, c.id LIMIT :limit'), parameters)
             items = []
             for identifier, score in matches:
                 item = self._chunk(session, snapshot, identifier)
@@ -823,7 +834,7 @@ class KnowledgeChatRepository:
         _string(category, 'error category', 24)
         with self.sessions.begin() as session:
             self._begin(session)
-            run = self._require(session, Run, run_id)
+            run = self._require(session, run_type(session), run_id)
             conversation, _ = self._conversation(session, run.conversation_id)
             if run.status != 'started' or conversation.active_run_id != run.id:
                 return
@@ -880,7 +891,7 @@ class KnowledgeChatRepository:
             raise KnowledgeChatValidationError('history conversation mismatch')
         self._revalidate(session, snapshot)
         current_ids = {source['document_id'] for source in snapshot['document_versions']}
-        runs = session.scalars(select(Run).where(Run.conversation_id == conversation.id, Run.status == 'completed'))
+        runs = session.scalars(select(run_type(session)).where(run_type(session).conversation_id == conversation.id, run_type(session).status == 'completed'))
         allowed = set()
         formula_sources=set()
         for run in runs:
@@ -909,8 +920,8 @@ class KnowledgeChatRepository:
         with self.sessions() as session:
             conversation, _ = self._conversation(session, conversation_id)
             allowed = self._visible_completed_run_ids(session, conversation, snapshot)
-            responses = session.scalars(select(Run.response_json).join(Message, Message.run_id == Run.id)
-                .where(Run.id.in_(allowed), Message.role == 'assistant', Message.status == 'completed')
+            responses = session.scalars(select(run_type(session).response_json).join(Message, Message.run_id == run_type(session).id)
+                .where(run_type(session).id.in_(allowed), Message.role == 'assistant', Message.status == 'completed')
                 .order_by(Message.sequence.desc()))
             for raw in responses:
                 response = json.loads(raw)

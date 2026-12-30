@@ -1,5 +1,6 @@
 """Shared, per-request cloud model configuration for the API and research worker."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import asyncio
 from contextlib import closing, contextmanager
@@ -45,7 +46,7 @@ CREATE TABLE IF NOT EXISTS cloud_model_audit_logs(
     id TEXT PRIMARY KEY, action TEXT NOT NULL, profile_id TEXT, actor TEXT NOT NULL,
     summary_json TEXT NOT NULL, created_at TEXT NOT NULL);
 """
-_ORDER = ' ORDER BY sort_order, created_at, rowid'
+_ORDER = ' ORDER BY sort_order, created_at, '
 _URL_ERROR = '请使用无账号、查询参数或片段的公网 HTTPS 地址。'
 
 
@@ -189,6 +190,10 @@ class CloudModelRegistry:
         self.path = db_path
         self.protect = protect or credentials.protect
         self.unprotect = unprotect or credentials.unprotect
+        if pg.postgres(db_path):
+            self.protect = protect or db_path.credentials.protect
+            self.unprotect = unprotect or db_path.credentials.unprotect
+            return
         with closing(sqlite3.connect(db_path)) as db:
             db.executescript(_SCHEMA)
         with self._db(write=True) as db:
@@ -200,6 +205,12 @@ class CloudModelRegistry:
 
     @contextmanager
     def _db(self, write=False):
+        if pg.postgres(self.path):
+            with self.path.store() as db:
+                if write:
+                    pg.lock(db)
+                yield db
+            return
         with closing(sqlite3.connect(self.path)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
@@ -259,7 +270,7 @@ class CloudModelRegistry:
             if not db.execute('SELECT enabled FROM cloud_model_service').fetchone()[0]:
                 raise CloudModelError('cloud_models_paused', '管理员已暂时停用全部云端模型服务。')
             rows = db.execute("SELECT * FROM cloud_model_profiles WHERE enabled=1 AND api_key_encrypted!=''"
-                              " ORDER BY is_default DESC, sort_order, created_at, rowid")
+                              f" ORDER BY is_default DESC, sort_order, created_at, {pg.creation_order(db)}")
             return [row for row in rows if module in json.loads(row['modules_json'])]
 
     def list_public_profiles(self, module):
@@ -301,13 +312,13 @@ class CloudModelRegistry:
     def audit(self, limit):
         with self._db() as db:
             return [dict(row) for row in db.execute(
-                'SELECT * FROM cloud_model_audit_logs ORDER BY created_at DESC, rowid DESC LIMIT ?', (limit,))]
+                f'SELECT * FROM cloud_model_audit_logs ORDER BY created_at DESC, {pg.creation_order(db)} DESC LIMIT ?', (limit,))]
 
     def overview(self):
         with self._db() as db:
             service = dict(db.execute('SELECT * FROM cloud_model_service').fetchone())
             service['enabled'] = bool(service['enabled'])
-            items = [_profile(row) for row in db.execute('SELECT * FROM cloud_model_profiles' + _ORDER)]
+            items = [_profile(row) for row in db.execute('SELECT * FROM cloud_model_profiles' + _ORDER + pg.creation_order(db))]
         return dict(service=service, items=items, audit_recent=self.audit(10))
 
     def toggle_service(self, enabled, expected_version, actor):

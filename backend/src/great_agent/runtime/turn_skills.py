@@ -19,6 +19,8 @@ class TurnSkills:
         if self.library is None:
             if self.requested:
                 raise SkillError('skills_unavailable', '共享技能库尚未配置。', 503)
+        elif session.get_bind().dialect.name == "postgresql":
+            self.snapshot = self.library.stage_turn_selection(session.connection(), self.scope, self.requested)
         elif self.requested is None:
             self.snapshot = self.library.freeze_selection(self.scope)
         else:

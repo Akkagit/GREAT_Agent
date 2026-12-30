@@ -1,5 +1,6 @@
 """Internal content addressing. Callers authorize the local version before resolving it."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import hashlib
 import json
@@ -163,8 +164,8 @@ def stored_extraction(db, version_id):
     data["parser"] = {"name": data.pop("parser_name"), "version": data.pop("parser_version"), "config": config}
     data["pages"] = list(stored_rows(db, """SELECT page_index,page_label,width,height,role,raw_text
         FROM knowledge_pages WHERE version_id=? ORDER BY page_index""", version_id))
-    data["elements"] = list(stored_rows(db, """SELECT source_id AS id,kind,text,section,locations_json,
-        quality_flags_json,structure_json FROM knowledge_elements WHERE version_id=? ORDER BY rowid""", version_id))
+    data["elements"] = list(stored_rows(db, f"""SELECT source_id AS id,kind,text,section,locations_json,
+        quality_flags_json,structure_json FROM knowledge_elements WHERE version_id=? ORDER BY {pg.creation_order(db)}""", version_id))
     return data
 
 

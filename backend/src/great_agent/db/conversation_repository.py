@@ -1,4 +1,6 @@
 from __future__ import annotations
+from great_agent.pg import runtime as pg
+from great_agent.pg.runs import run_type
 import json
 import os
 import time
@@ -51,7 +53,7 @@ class ConversationRepository:
     def expired_run(session, conversation):
         if not conversation.active_run_id:
             return None
-        run = session.get(ConversationRunModel, conversation.active_run_id)
+        run = session.get(run_type(session), conversation.active_run_id)
         if run and run.status == 'started' and (
                 run.lease_until <= time.time() or not psutil.pid_exists(run.owner_pid)):
             return run
@@ -64,7 +66,7 @@ class ConversationRepository:
 
     @staticmethod
     def assert_owner(session, run_id):
-        run = session.get(ConversationRunModel, run_id)
+        run = session.get(run_type(session), run_id)
         conversation = session.get(ConversationModel, run.conversation_id)
         if run.status != 'started' or conversation.active_run_id != run.id or run.lease_until <= time.time():
             raise ConversationConflict('conversation turn no longer active')
@@ -78,11 +80,11 @@ class ConversationRepository:
         if request_settings:
             identity = '\0settings:' + json.dumps([identity, request_settings], ensure_ascii=False, sort_keys=True)
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             conversation = self.require(session,conversation_id)
             self.recover(session,conversation)
-            run = session.scalar(select(ConversationRunModel).where(ConversationRunModel.conversation_id==conversation.id,
-                ConversationRunModel.request_id==str(request_id)))
+            run = session.scalar(select(run_type(session)).where(run_type(session).conversation_id==conversation.id,
+                run_type(session).request_id==str(request_id)))
             if run:
                 stored_identity = run.input_text
                 frozen = []
@@ -98,7 +100,7 @@ class ConversationRepository:
             frozen = turn_skills.freeze(session) if turn_skills else []
             if frozen:
                 identity = '\0skills:' + json.dumps([identity, frozen], ensure_ascii=False)
-            run = ConversationRunModel(id=str(uuid4()),conversation_id=conversation.id,request_id=str(request_id),
+            run = run_type(session)(id=str(uuid4()),conversation_id=conversation.id,request_id=str(request_id),
                 input_text=identity,status='started',lease_until=time.time()+lease_seconds,owner_pid=os.getpid())
             session.add(run)
             session.flush()
@@ -109,13 +111,13 @@ class ConversationRepository:
     def model_stream(self, run_id, payload):
         # Preview publication obeys the same lease/cancellation gate as completion.
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             run, _ = self.assert_owner(session, run_id)
             self.event(session, run, 'model_stream', payload)
 
     def events(self, conversation_id, after=0):
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             conversation=self.require(session,conversation_id)
             self.recover(session,conversation)
             session.flush()

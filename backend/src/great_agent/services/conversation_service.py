@@ -1,4 +1,6 @@
 from __future__ import annotations
+from great_agent.pg import runtime as pg
+from great_agent.pg.runs import run_type
 import asyncio
 import json
 import logging
@@ -112,21 +114,21 @@ class ConversationService:
         return list(settings.public_profiles())
 
     @staticmethod
-    def _scope_query(experiment_id):
+    def _scope_query(experiment_id, session=None):
         # SQLite rowid preserves creation order without changing the existing
         # schema. UUID lexical order cannot identify the latest conversation.
         return select(ConversationModel).where(
             ((ConversationModel.scope=='global') | (ConversationModel.scope==ConversationModel.experiment_id)
              | (ConversationModel.scope=='chat:' + ConversationModel.id)),
             ConversationModel.experiment_id==(str(experiment_id) if experiment_id else None)
-        ).order_by(text('conversations.rowid DESC'))
+        ).order_by(text(f'conversations.{pg.creation_order(session)} DESC'))
 
     def ensure_conversation(self, experiment_id=None, *, new_conversation=False):
         scope=str(experiment_id) if experiment_id else 'global'
         if experiment_id: self.plan_service.get_experiment(UUID(str(experiment_id)))
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
-            row=None if new_conversation else session.scalar(self._scope_query(experiment_id).limit(1))
+            pg.lock(session)
+            row=None if new_conversation else session.scalar(self._scope_query(experiment_id,session).limit(1))
             if row is None:
                 identifier = str(uuid4())
                 row=ConversationModel(id=identifier,scope='chat:' + identifier if new_conversation else scope,
@@ -139,10 +141,10 @@ class ConversationService:
     def list_conversations(self, experiment_id=None):
         with self.sessions() as session:
             return [{'id':r.id,'experiment_id':r.experiment_id,'title':r.title,'custom_title':r.custom_title}
-                for r in session.scalars(self._scope_query(experiment_id))]
+                for r in session.scalars(self._scope_query(experiment_id,session))]
     def rename_conversation(self, conversation_id, *, title: str):
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             row = self.repository.require(session, conversation_id)
             if not self._ordinary(row):
                 raise ExperimentNotFoundError('conversation not found')
@@ -159,7 +161,7 @@ class ConversationService:
         return {**message,'blocks':blocks}
     def get_conversation(self, conversation_id):
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             row=self.repository.require(session,conversation_id)
             if not self._ordinary(row):
                 raise ExperimentNotFoundError('conversation not found')
@@ -288,7 +290,7 @@ class ConversationService:
             blocks=[{'type':'text','text':result.text}]
             if saved_proposal: blocks.append({'type':'proposal','proposal':saved_proposal})
             with _stage(run,'persistence'),self.sessions.begin() as session:
-                session.execute(text('BEGIN IMMEDIATE'))
+                pg.lock(session)
                 self.repository.assert_owner(session,run.id)
                 if staged_creation is not None:
                     experiment=self.plan_service.create_experiment(staged_creation,session=session)
@@ -342,7 +344,7 @@ class ConversationService:
         # No model call or await may sit between approval, queueing and receipt.
         # The worker sees the approval only after this transaction commits.
         with _stage(run,'persistence'),self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             self.repository.assert_owner(session,run.id)
             receipt=None
             if context is None:
@@ -369,8 +371,8 @@ class ConversationService:
 
     def _fail(self, run_id, status, category):
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
-            run=session.get(ConversationRunModel,run_id)
+            pg.lock(session)
+            run=session.get(run_type(session),run_id)
             conversation=session.get(ConversationModel,run.conversation_id)
             if run.status!='started' or conversation.active_run_id!=run.id: return
             if status=='interrupted':

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import shutil
 from uuid import UUID, uuid4
 import zipfile
 
@@ -42,7 +43,8 @@ class ConfigurationStore:
     No uploaded XML or file is ever supplied to a process by this service.
     """
 
-    def __init__(self, root: Path, *, max_file_bytes=256 * 1024**2, max_files=1000, max_total_bytes=4 * 1024**3):
+    def __init__(self, root: Path, *, max_file_bytes=256 * 1024**2, max_files=1000, max_total_bytes=4 * 1024**3,
+                 owner_limit=None, station_limit=None, reserve_bytes=0):
         resolved = str(root.resolve())
         # Extended paths support deep user directories and Windows sandbox temp
         # roots without requiring a machine-wide long-path registry setting.
@@ -50,6 +52,9 @@ class ConfigurationStore:
             resolved = "\\\\?\\UNC\\" + resolved[2:] if resolved.startswith("\\\\") else "\\\\?\\" + resolved
         self.root = Path(resolved)
         self.max_file_bytes, self.max_files, self.max_total_bytes = max_file_bytes, max_files, max_total_bytes
+        self.owner_limit = owner_limit or max_total_bytes
+        self.station_limit = station_limit
+        self.reserve_bytes = reserve_bytes
         self.lock = threading.RLock()
 
     def owner_root(self, owner):
@@ -187,8 +192,15 @@ class ConfigurationStore:
             owner_total = 0
             for meta in self.owner_root(owner).glob("*/files/*/*.json"):
                 owner_total += json.loads(meta.read_text(encoding="utf-8"))["size"]
-            if len(entries) >= self.max_files or size_total + size > self.max_total_bytes or owner_total + size > self.max_total_bytes:
+            if len(entries) >= self.max_files or size_total + size > self.max_total_bytes or owner_total + size > self.owner_limit:
                 raise ConfigurationError("文件数量或账号上传总量达到上限，请改用较小的数据集。")
+            if self.station_limit is not None:
+                station = sum(json.loads(p.read_text(encoding="utf-8"))["size"]
+                              for p in self.root.glob("*/*/files/*/*.json"))
+                if station + size > self.station_limit:
+                    raise ConfigurationError("本站配置附件空间已达上限。")
+            if self.reserve_bytes and shutil.disk_usage(directory).free < size + self.reserve_bytes:
+                raise ConfigurationError("磁盘预留空间不足。")
             token = str(uuid4())
             target = directory / "files" / token
             target.mkdir()

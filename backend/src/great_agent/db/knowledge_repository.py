@@ -4,6 +4,7 @@ Document text is inert data. SQL identifiers and FTS syntax are always generated
 here; source content never controls queries, paths, parsers or job ownership.
 """
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 import hashlib
 import json
@@ -111,7 +112,7 @@ def _serialize(row):
 
 def display_metadata(session, document_id):
     # Standalone knowledge deployments can have no tool service installed.
-    if not session.scalar(text("SELECT 1 FROM sqlite_master WHERE name='tool_imports'")):
+    if not (pg.postgres(session) or session.scalar(text("SELECT 1 FROM sqlite_master WHERE name='tool_imports'"))):
         return {}
     record = session.scalar(text("SELECT provenance FROM tool_imports WHERE document_id=:id "
                                  "ORDER BY created_at DESC,id DESC LIMIT 1"), {'id':document_id})
@@ -126,7 +127,7 @@ def require_source_connection(session, source, *, base_id=None):
             {'id':source['connection_id'],'owner':source['owner']})
     if not backend:
         raise KnowledgeValidationError('Zotero 连接已撤销或停用。')
-    if backend=='local' and not can_create_shared():
+    if backend=='local' and (pg.postgres(session) or not can_create_shared()):
         raise KnowledgeForbidden('服务器本机连接需要管理员权限。')
     if backend == 'connector':
         # This runs in the document/publication transaction, under its SQLite
@@ -162,10 +163,11 @@ def require_source_connection(session, source, *, base_id=None):
         operation_id = source.get('connector_import_operation_id')
         if operation_id:
             import time
-            active = session.scalar(text('''SELECT 1 FROM source_import_operations WHERE id=:id AND owner=:owner
+            base_expr = "payload::jsonb->>'base_id'" if pg.postgres(session) else "json_extract(payload,'$.base_id')"
+            active = session.scalar(text(f'''SELECT 1 FROM source_import_operations WHERE id=:id AND owner=:owner
                 AND service_id=:service AND grant_revision=:revision AND job_id=:job
                 AND state='materializing' AND lease_id=:lease AND lease_until>:now
-                AND json_extract(payload,'$.base_id')=:base_id'''),
+                AND {base_expr}=:base_id'''),
                 {'id': operation_id, 'owner': source['owner'], 'service': current['id'], 'revision': current['revision'],
                  'job': source['connector_job_id'], 'lease': source.get('connector_import_lease_id'),
                  'now': time.time(), 'base_id': str(base_id)})
@@ -195,7 +197,7 @@ class KnowledgeRepository:
     def _begin(session):
         # SQLite's write reservation serializes read-then-write decisions and
         # prevents two API processes from claiming the same queued job.
-        session.execute(text("BEGIN IMMEDIATE"))
+        pg.lock(session)
 
     @staticmethod
     def _job(session, row):
@@ -263,7 +265,8 @@ class KnowledgeRepository:
         row = Library(id=str(uuid4()), name=name)
         session.add(row)
         session.flush()
-        session.execute(text(BASE_SCHEMA))
+        if not pg.postgres(session):
+            session.execute(text(BASE_SCHEMA))
         session.execute(text("""INSERT INTO knowledge_base_access
             (base_id,owner,visibility,source_type,publication_status) VALUES (:id,:owner,:visibility,:source,:status)"""),
             {'id':row.id,'owner':principal.get() or 'local','visibility':visibility,'source':source_type,
@@ -385,17 +388,17 @@ class KnowledgeRepository:
         from great_agent.knowledge.access import principal
 
         owner = principal.get()
-        if owner in (None, 'anonymous') or not session.scalar(text(
+        if owner in (None, 'anonymous') or not (pg.postgres(session) or session.scalar(text(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_document_titles'"
-        )):
+        ))):
             return {}
 
         rows = session.execute(text("""
             SELECT t.document_id, t.custom_title
             FROM knowledge_document_titles t
             JOIN knowledge_documents d ON d.id = t.document_id
-            WHERE (:base_id IS NULL OR d.base_id = :base_id) AND t.owner = :owner
-              AND (:document_id IS NULL OR t.document_id = :document_id)
+            WHERE (CAST(:base_id AS text) IS NULL OR d.base_id = :base_id) AND t.owner = :owner
+              AND (CAST(:document_id AS text) IS NULL OR t.document_id = :document_id)
         """), {'base_id': base_id, 'owner': owner, 'document_id': document_id})
         return {row.document_id: row.custom_title for row in rows}
 
@@ -507,6 +510,8 @@ class KnowledgeRepository:
                 return None
         with self.sessions.begin() as session:
             self._begin(session)
+            if pg.postgres(session):
+                queued = queued.with_for_update(skip_locked=True)
             job = session.scalar(queued.order_by(Job.created_at, Job.id).limit(1))
             if job is None:
                 return None
@@ -697,7 +702,7 @@ class KnowledgeRepository:
                 keys = artifacts.processing_keys(blob.sha256, descriptor)
                 if keys[0] != parse_key:
                     continue
-                db = session.connection().connection.driver_connection
+                db = pg.reader(session)
                 parsed = artifacts.stored_extraction(db, source.id)
                 parsed["chunks"] = artifacts.stored_chunks(db, source.id)
                 self._validate_parsed(parsed)
@@ -738,10 +743,10 @@ class KnowledgeRepository:
                 artifact = session.scalar(select(registry)
                     .join(artifacts.Binding, artifacts.Binding.artifact_id == registry.id)
                     .where(registry.chunk_key == keys[1], registry.extraction_hash == extracted.extraction_hash)
-                    .order_by(text("knowledge_artifact_bindings.rowid DESC")).limit(1))
+                    .order_by(text(f"knowledge_artifact_bindings.{pg.creation_order(session)} DESC")).limit(1))
             if artifact:
                 return self._attach(session, job, document, artifact, descriptor, fingerprint)
-            parsed = artifacts.stored_extraction(session.connection().connection.driver_connection, extracted.parse_version_id)
+            parsed = artifacts.stored_extraction(pg.reader(session), extracted.parse_version_id)
             parsed = artifacts.rechunk(parsed, descriptor["config"])
             self._validate_parsed(parsed)
             return self._publish(session, job, document, blob, parsed, descriptor, keys, fingerprint,
@@ -811,6 +816,12 @@ class KnowledgeRepository:
             parse_version_id=extracted.parse_version_id if extracted else version.id)
         session.add(artifact)
         session.flush()
+        if pg.postgres(session):
+            from great_agent.pg.search import INDEX, index_record
+            records = [index_record(row) for row in session.execute(
+                select(Chunk.id, Chunk.text, Chunk.section).where(Chunk.version_id == version.id, Chunk.text != "")).mappings()]
+            if records:
+                session.connection().exec_driver_sql(INDEX, records)
         session.add(artifacts.Binding(version_id=version.id, artifact_id=artifact.id))
         if actual_parse:
             self._promote_extraction(session, artifact)
@@ -892,19 +903,23 @@ class KnowledgeRepository:
             self._require(session, Library, base_id)
             if not terms or document_ids == []:
                 return {"mode": "lexical", "items": []}
-            ensure_lexical_generation(session.connection())
-            match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-            parameters = {"base_id": str(base_id), "match": match, "limit": limit}
-            extra = ""
-            if document_ids is not None:
-                parameters.update({f"doc{index}": value for index, value in enumerate(document_ids)})
-                extra = " AND d.id IN (" + ",".join(f":doc{index}" for index in range(len(document_ids))) + ")"
-            matches = session.execute(text("""SELECT c.id, bm25(knowledge_chunks_fts) AS score
-                """ + artifacts.FTS_FROM + """
-                WHERE knowledge_chunks_fts MATCH :match AND d.base_id=:base_id
-                AND d.enabled=1 AND d.active_version_id=c.version_id
-                AND v.status IN ('ready','completed_with_warnings')""" + extra +
-                " ORDER BY score, c.ordinal, c.id LIMIT :limit"), parameters).all()
+            if pg.postgres(session):
+                from great_agent.pg.search import lexical
+                matches = lexical(session, base_id, query, limit, document_ids)
+            else:
+                ensure_lexical_generation(session.connection())
+                match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+                parameters = {"base_id": str(base_id), "match": match, "limit": limit}
+                extra = ""
+                if document_ids is not None:
+                    parameters.update({f"doc{index}": value for index, value in enumerate(document_ids)})
+                    extra = " AND d.id IN (" + ",".join(f":doc{index}" for index in range(len(document_ids))) + ")"
+                matches = session.execute(text("""SELECT c.id, bm25(knowledge_chunks_fts) AS score
+                    """ + artifacts.FTS_FROM + """
+                    WHERE knowledge_chunks_fts MATCH :match AND d.base_id=:base_id
+                    AND d.enabled=1 AND d.active_version_id=c.version_id
+                    AND v.status IN ('ready','completed_with_warnings')""" + extra +
+                    " ORDER BY score, c.ordinal, c.id LIMIT :limit"), parameters).all()
             items = []
             titles = {}
             for identifier, score in matches:

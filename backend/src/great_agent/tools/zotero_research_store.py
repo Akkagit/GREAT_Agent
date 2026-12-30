@@ -1,4 +1,5 @@
 """Private resumable research checkpoints, never exposed as public chat timings."""
+from great_agent.pg import runtime as pg
 import json
 from pathlib import Path
 import sqlite3
@@ -9,7 +10,9 @@ from .zotero import ToolError
 
 class ZoteroResearchStore:
     def __init__(self, path):
-        self.path = Path(path)
+        self.path = (path if pg.postgres(path) else Path(path))
+        if pg.postgres(path):
+            return
         with sqlite3.connect(self.path) as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS tool_zotero_research (
@@ -23,7 +26,7 @@ class ZoteroResearchStore:
         encoded = json.dumps(state, ensure_ascii=False, separators=(',', ':'))
         if len(encoded.encode('utf-8')) > 24 * 1024 * 1024:
             raise ToolError('检索记录超过单次盘点容量，请缩小文献库范围。', 413)
-        with sqlite3.connect(self.path, timeout=15) as db:
+        with (self.path.store() if pg.postgres(self.path) else sqlite3.connect(self.path, timeout=15)) as db:
             row = db.execute('SELECT owner,conversation_id FROM tool_zotero_research WHERE run_id=?', (run_id,)).fetchone()
             if row and row != (owner, conversation_id):
                 raise ToolError('文献检索记录不可用。', 404)
@@ -31,7 +34,7 @@ class ZoteroResearchStore:
                 (run_id, owner, conversation_id, encoded, time.time()))
 
     def latest(self, owner, conversation_id, run_id=None):
-        with sqlite3.connect(self.path, timeout=15) as db:
+        with (self.path.store() if pg.postgres(self.path) else sqlite3.connect(self.path, timeout=15)) as db:
             sql = 'SELECT run_id,state FROM tool_zotero_research WHERE owner=? AND conversation_id=?'
             args = [owner, conversation_id]
             if run_id:

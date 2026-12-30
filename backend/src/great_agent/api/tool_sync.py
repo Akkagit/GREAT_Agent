@@ -1,3 +1,4 @@
+from great_agent.pg import runtime as pg
 from contextlib import contextmanager
 import json
 import time
@@ -22,7 +23,7 @@ def require_base(knowledge,base_id):
 @contextmanager
 def sync_write(store,knowledge,base_id,connection_id,owner):
     with store.db() as db:
-        db.execute('BEGIN IMMEDIATE')
+        pg.lock(db)
         # Reserve the write before rechecking the actor and connection. Remote
         # reads and attachment imports can outlive a login or permission grant.
         require_base(knowledge,base_id)
@@ -32,7 +33,7 @@ def sync_write(store,knowledge,base_id,connection_id,owner):
         if not connection:
             raise ToolError('连接已撤销或停用。',409)
         from great_agent.knowledge.access import can_create_shared
-        if connection['backend']=='local' and not can_create_shared():
+        if connection['backend']=='local' and (pg.postgres(db) or not can_create_shared()):
             raise ToolError('服务器本机连接需要管理员权限。',403)
         yield db
 
@@ -114,7 +115,7 @@ def check(connection_id:UUID,body:Check,request:Request,s=Depends(store),account
                         source.update(snapshot,item_key=snapshot['parent_item_key'] or attachment)
                         db.execute('UPDATE tool_imports SET provenance=? WHERE id=?',
                                    (json.dumps(source,ensure_ascii=False),record['id']))
-                    db.execute('INSERT OR REPLACE INTO tool_sync_state VALUES (?,?,?,?,?,?)',
+                    db.execute('INSERT INTO tool_sync_state(connection_id,base_id,attachment_key,remote_version,server_id,checked_at) VALUES (?,?,?,?,?,?) ON CONFLICT(connection_id,base_id,attachment_key) DO UPDATE SET remote_version=excluded.remote_version,server_id=excluded.server_id,checked_at=excluded.checked_at',
                                (*binding,version,server,time.time()))
             items.append(item)
     return {'items':items,'total':total,'start':body.start,'limit':10,
@@ -146,7 +147,7 @@ def apply(connection_id:UUID,body:Apply,request:Request,s=Depends(store),account
         registered=json.loads(latest[0]) if latest else {}
         if any(registered.get(k)!=source.get(k) for k in ('sha256','server_id','attachment_version','metadata_hash')):
             raise ToolError('来源已再次更新，请重新检查。',409)
-        db.execute('INSERT OR REPLACE INTO tool_sync_state VALUES (?,?,?,?,?,?)',
+        db.execute('INSERT INTO tool_sync_state(connection_id,base_id,attachment_key,remote_version,server_id,checked_at) VALUES (?,?,?,?,?,?) ON CONFLICT(connection_id,base_id,attachment_key) DO UPDATE SET remote_version=excluded.remote_version,server_id=excluded.server_id,checked_at=excluded.checked_at',
             (str(connection_id),row['base_id'],row['attachment_key'],row['remote_version'],row['server_id'],time.time()))
         db.execute("UPDATE tool_sync_plans SET status='applied' WHERE id=?",(str(body.plan_id),))
     return result

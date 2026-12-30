@@ -93,7 +93,7 @@ def _verified_file(path: Path, size: int, digest: str):
     return None
 
 
-def install_public_site(app, dist: Path, downloads: Path):
+def install_public_site(app, dist: Path, downloads: Path, *, direct_only=False):
     # Old application-only builds must never publish their private index.html.
     if not (dist / 'home.html').is_file():
         return frozenset()
@@ -144,6 +144,8 @@ def install_public_site(app, dist: Path, downloads: Path):
                                         stat_result=current)
             except OSError:
                 pass
+        if direct_only:
+            return Response(status_code=503, headers={"Cache-Control":"no-store","Retry-After":"60"})
         return RedirectResponse(f'{_RELEASES}/v{version}/{filename}', status_code=307)
 
     @app.api_route(checksum_url, methods=['GET', 'HEAD'], include_in_schema=False)

@@ -105,6 +105,8 @@ def create_knowledge_fts(connection):
 
 def ensure_lexical_generation(connection, *, bootstrap=False):
     """Refresh a verified database-wide FTS generation atomically inside the caller's transaction."""
+    if connection.dialect.name == "postgresql":
+        return
     from great_agent.db.knowledge_artifacts import FTS_VERSION, digest
     generation = digest([FTS_VERSION, _normalize(_FTS_SQL), [_normalize(sql) for sql in _TRIGGERS.values()]])
     lookup = "SELECT fingerprint FROM knowledge_lexical_generation WHERE id=1"

@@ -1,5 +1,6 @@
 """Analysis never changes the solver attempt state or grants execution rights."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 from dataclasses import dataclass
 import json
@@ -45,7 +46,7 @@ class AnalysisJobRepository:
 
     def claim(self, owner_session_id):
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             row = session.scalar(select(AnalysisJobModel).where(AnalysisJobModel.status == 'pending')
                                  .order_by(AnalysisJobModel.created_at, AnalysisJobModel.id).limit(1))
             if row is None:
@@ -65,7 +66,7 @@ class AnalysisJobRepository:
             raise ValueError('invalid analysis terminal state')
         from great_agent.db.monitor_repository import register_result_files
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             row = session.get(AnalysisJobModel, str(job.id))
             if (row is None or row.owner_session_id != job.owner_session_id
                     or row.run_count != job.run_count):
@@ -87,7 +88,7 @@ class AnalysisJobRepository:
     def recover(self, owner_session_id):
         """Called only by the single Solver Worker after acquiring WorkerLock."""
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             rows = list(session.scalars(select(AnalysisJobModel).where(
                 AnalysisJobModel.status == 'running', AnalysisJobModel.owner_session_id != owner_session_id)))
             for row in rows:
@@ -115,7 +116,7 @@ class AnalysisJobRepository:
 
     def retry(self, task_id, job_id):
         with self.sessions.begin() as session:
-            session.execute(text('BEGIN IMMEDIATE'))
+            pg.lock(session)
             row = session.get(AnalysisJobModel, str(job_id))
             if row is None or row.task_id != str(task_id):
                 raise LookupError('unknown analysis job')

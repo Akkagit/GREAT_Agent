@@ -127,7 +127,7 @@ def _source_fingerprint(root):
         base = root / directory
         if base.is_dir():
             paths.update(path for path in base.rglob('*') if path.is_file()
-                and path.suffix in ('.py', '.ps1', '.ts', '.tsx', '.css', '.json', '.xml', '.md', '.yml', '.yaml', '.iss')
+                and path.suffix in ('.py', '.ps1', '.ts', '.tsx', '.css', '.json', '.xml', '.md', '.yml', '.yaml', '.iss', '.sql')
                 and '__pycache__' not in path.parts)
     site = root / 'frontend/public/home'
     if site.is_dir():

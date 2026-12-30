@@ -1,0 +1,30 @@
+profile = "cloud"
+project_root = "/srv/great/instance"
+release_root = "/srv/great/current"
+run_root = "/srv/great/instance/runs"
+host = "127.0.0.1"
+port = 8765
+web_auth_enabled = true
+web_registration_enabled = false
+
+[database]
+socket = "/run/postgresql"
+port = 5432
+database = "great_lab_api"
+user = "great_api"
+site = "lab"
+batch = "replace-with-verified-batch"
+permit_writes = false
+
+[model]
+name = "offline"
+base_url = "https://example.invalid"
+
+[knowledge]
+embedding_enabled = true
+embedding_model_path = "/srv/great/models/e5/onnx/model_qint8_avx512_vnni.onnx"
+embedding_tokenizer_path = "/srv/great/models/e5/onnx/tokenizer.json"
+
+[research]
+enabled = true
+code_roots = {}

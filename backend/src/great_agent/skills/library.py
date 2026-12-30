@@ -1,5 +1,6 @@
 """Transactional shared catalog with immutable, content-addressed ZIP versions."""
 from __future__ import annotations
+from great_agent.pg import runtime as pg
 
 from contextlib import closing, contextmanager
 from hashlib import file_digest
@@ -18,10 +19,13 @@ from .runtime import SkillRuntime, is_reference
 
 
 class SkillLibrary:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, database=None):
+        self.database = database
         self.root = Path(root)
         self.versions = self.root / "versions"
         self.versions.mkdir(parents=True, exist_ok=True)
+        if database is not None:
+            return
         with self._db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS skills (
@@ -46,6 +50,12 @@ class SkillLibrary:
 
     @contextmanager
     def _db(self, write=False):
+        if self.database is not None:
+            with self.database.store() as db:
+                if write:
+                    pg.lock(db)
+                yield db
+            return
         db = sqlite3.connect(self.root / "catalog.sqlite3", timeout=30)
         db.row_factory = sqlite3.Row
         try:
@@ -161,7 +171,7 @@ class SkillLibrary:
     def list_skills(self):
         with self._db() as db:
             return [self._detail(db, r["id"]) for r in db.execute(
-                "SELECT id FROM skills WHERE installed=1 ORDER BY rowid DESC")]
+                f"SELECT id FROM skills WHERE installed=1 ORDER BY {pg.creation_order(db)} DESC")]
 
     def detail(self, skill_id):
         with self._db() as db:
@@ -229,11 +239,13 @@ class SkillLibrary:
 
     @staticmethod
     def _save(db, scope, ids, prefix=""):
-        db.execute(f"INSERT OR REPLACE INTO {prefix}selections VALUES (?,?)", (scope, json.dumps(ids)))
+        db.execute(f"INSERT INTO {prefix}selections(scope,ids) VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET ids=excluded.ids", (scope, json.dumps(ids)))
 
     def _remove_selections(self, db, skill_id):
-        rows = db.execute("""SELECT scope,ids FROM selections WHERE EXISTS
-                          (SELECT 1 FROM json_each(selections.ids) WHERE value=?)""", (skill_id,)).fetchall()
+        rows = db.execute(("SELECT scope,ids FROM selections WHERE EXISTS (SELECT FROM "
+                           "jsonb_array_elements_text(ids::jsonb) val WHERE val=?)" if pg.postgres(db) else
+                           "SELECT scope,ids FROM selections WHERE EXISTS (SELECT 1 FROM json_each(selections.ids) WHERE value=?)"),
+                          (skill_id,)).fetchall()
         for row in rows:
             self._save(db, row["scope"], [i for i in json.loads(row["ids"]) if i != skill_id])
 
@@ -255,6 +267,15 @@ class SkillLibrary:
         The caller detaches this connection from its pool, so closing it also
         releases the attached catalog. Only this cursor uses named SQLite rows.
         """
+        if pg.postgres(connection):
+            if self.database is None or self.database.engine is not connection.engine:
+                raise RuntimeError("skill database mismatch")
+            db = pg.Store(connection)
+            ids = self._selected(db, scope, "skill.") if skill_ids is None else skill_ids
+            result = self._freeze(db, ids, "skill.")
+            if skill_ids is not None:
+                self._save(db, scope, ids, "skill.")
+            return result
         prefix = "turn_skill_catalog."
         connection.exec_driver_sql("ATTACH DATABASE ? AS turn_skill_catalog",
                                    (str(self.root.resolve() / "catalog.sqlite3"),))
