@@ -27,6 +27,8 @@ python3 "$helper" unpack "$stage"
 pg_restore --exit-on-error --single-transaction --no-owner --no-privileges \
     --dbname="$PGDATABASE" "$stage/database.dump"
 psql -X -v ON_ERROR_STOP=1 -c 'UPDATE ops.site SET writable=false'
+"$runner" -I -B -m great_agent.pg.migrate verify-archive \
+    --database "$PGDATABASE" --site "$EXPECTED_SITE" --batch "$EXPECTED_BATCH"
 mkdir -m 700 "$INSTANCE"
 cp -a "$stage/files/." "$INSTANCE/"
 python3 "$helper" compare "$stage"

@@ -7,13 +7,14 @@ from __future__ import annotations
 from great_agent.pg import runtime as pg
 
 import hashlib
+from datetime import timedelta
 import json
 import math
 from pathlib import PurePosixPath
 import re
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import bindparam, delete, func, or_, select, text
 
 from great_agent.db import knowledge_artifacts as artifacts
 from great_agent.db.knowledge_schema import ensure_lexical_generation
@@ -202,6 +203,11 @@ class KnowledgeRepository:
     @staticmethod
     def _job(session, row):
         result = _serialize(row)
+        if row.status in _BUSY and row.error_code == "ingestion_retry":
+            # The internal checkpoint is not a parser failure or a public diagnostic.
+            result.update(error_code=None, error_message=None)
+            if row.status == "queued":
+                result["started_at"] = None
         version = session.scalar(select(Version).where(Version.job_id == row.id))
         result["version_id"] = version.id if version else None
         result["warnings"] = json.loads(version.warnings_json) if version else []
@@ -488,14 +494,28 @@ class KnowledgeRepository:
             job = self._require(session, Job, job_id)
             return self._job(session, job)
 
-    def recover_jobs(self, owner_id):
+    def recover_jobs(self, owner_id, *, expired_before=None):
         _string(owner_id, "owner", 128)
+        candidates = select(Job).where(Job.status.in_(_OWNED))
+        if expired_before is not None:
+            # This sweep runs between jobs on the sole worker. Never revoke another
+            # worker's claim here. Startup recovery separately owns the OS/API lock.
+            candidates = candidates.where(Job.owner_id == owner_id, Job.started_at <= expired_before)
+            with self.sessions() as session:
+                if not session.scalar(select(candidates.exists())):
+                    return 0
         with self.sessions.begin() as session:
             self._begin(session)
-            jobs = session.scalars(select(Job).where(Job.status.in_(_OWNED))).all()
+            jobs = session.scalars(candidates).all()
             count = 0
             for job in jobs:
-                if job.owner_id != owner_id:
+                if expired_before is not None:
+                    # A known live owner failed to settle this lease even after
+                    # repeated recovery polls. Retire the job rather than losing
+                    # its retry count and starting the same bad parse forever.
+                    self._fail(session, job, "ingestion_lease_expired", "入库租约已过期，请检查服务状态。")
+                    count += 1
+                elif job.owner_id != owner_id:
                     self._requeue(session, job)
                     count += 1
             return count
@@ -504,7 +524,8 @@ class KnowledgeRepository:
         _string(owner_id, "owner", 128)
         # Idle polls share the database with chat. Recheck under the write
         # lock before claiming, since another worker may have taken the job.
-        queued = select(Job).where(Job.status == "queued")
+        queued = select(Job).where(Job.status == "queued",
+                                   or_(Job.started_at.is_(None), Job.started_at <= utc_now()))
         with self.sessions() as session:
             if not session.scalar(select(queued.exists())):
                 return None
@@ -516,11 +537,16 @@ class KnowledgeRepository:
             if job is None:
                 return None
             job.status, job.owner_id, job.started_at = "parsing", owner_id, utc_now()
-            job.finished_at, job.error_code, job.error_message = None, None, None
+            job.finished_at = None
+            if job.error_code != "ingestion_retry":
+                job.error_code, job.error_message = None, None
             document = session.get(Document, job.document_id)
             document.status = "parsing"
             session.flush()
             result = _serialize(job)
+            if job.error_code == "ingestion_retry":
+                result["_retry"] = json.loads(job.error_message)
+                result.update(error_code=None, error_message=None)
             result["document"] = self._document(session, document)
             result["blob"] = result["document"]["blob"]
             return result
@@ -654,9 +680,38 @@ class KnowledgeRepository:
             return "claimed"
 
     @staticmethod
-    def _finish(session, job, document, version):
+    def _finish(session, job, document, version, blob, artifact, *, promote=False, source_head=None):
+        if pg.postgres(session):
+            # All expensive work is private to this transaction, including COPY.
+            # The index publisher holds the generation's shared advisory lock
+            # through commit. Only serialize the final pointer change. Select
+            # scalar values to avoid reading the pre-staging ORM identity map.
+            session.flush()
+            pg.lock(session)
+            registry = artifacts.Artifact
+            current = session.execute(
+                select(Job.owner_id, Job.status, Job.started_at, Job.parser_name,
+                       Document.id, Document.active_version_id, Blob.id, Blob.sha256,
+                       registry.id)
+                .select_from(Job).join(Document, Document.id == Job.document_id)
+                .join(Blob, Blob.id == Document.blob_id)
+                .join(registry, registry.blob_id == Blob.id)
+                .where(Job.id == job.id, registry.chunk_key == artifact.chunk_key,
+                       registry.content_hash == artifact.content_hash)
+            ).one_or_none()
+            expected = (job.owner_id, job.status, job.started_at, job.parser_name,
+                        document.id, document.active_version_id, blob.id, blob.sha256, artifact.id)
+            if current != expected:
+                raise KnowledgeConflict("publication ownership or source changed")
+            if source_head is not None:
+                from great_agent.db.knowledge_models import KnowledgeExtractionHeadModel as Head
+                if session.scalar(select(Head.artifact_id).where(Head.parse_key == artifact.parse_key)) != source_head:
+                    raise KnowledgeConflict("reused extraction changed")
+        if promote:
+            KnowledgeRepository._promote_extraction(session, artifact)
         document.active_version_id, document.status = version.id, version.status
         job.status = "completed" if version.status == "ready" else version.status
+        job.error_code, job.error_message = None, None
         job.finished_at = utc_now()
         session.execute(delete(ExtractionClaim).where(ExtractionClaim.job_id == job.id))
         return True
@@ -673,7 +728,8 @@ class KnowledgeRepository:
         session.flush()
         return version
 
-    def _attach(self, session, job, document, artifact, descriptor, fingerprint):
+    def _attach(self, session, job, document, blob, artifact, descriptor, fingerprint, *,
+                promote=False, source_head=None):
         source = session.get(Version, artifact.chunk_version_id)
         parser = {"name": source.parser_name, "version": source.parser_version,
                   "config": json.loads(source.parser_config_json)}
@@ -682,7 +738,8 @@ class KnowledgeRepository:
         version = self._new_version(session, job, document, fingerprint, parser, json.loads(source.warnings_json))
         artifacts.add_shells(session, version, artifact.parse_version_id, artifact.chunk_version_id)
         session.add(artifacts.Binding(version_id=version.id, artifact_id=artifact.id))
-        return self._finish(session, job, document, version)
+        return self._finish(session, job, document, version, blob, artifact,
+                            promote=promote, source_head=source_head)
 
     @staticmethod
     def _promote_extraction(session, artifact):
@@ -723,7 +780,8 @@ class KnowledgeRepository:
 
     def reuse_parsed_job(self, job_id, owner_id, descriptor):
         with self.sessions.begin() as session:
-            self._begin(session)
+            if not pg.postgres(session):
+                self._begin(session)
             job = self._owned(session, job_id, owner_id)
             if not job or job.request_id != "upload":
                 return False
@@ -745,7 +803,8 @@ class KnowledgeRepository:
                     .where(registry.chunk_key == keys[1], registry.extraction_hash == extracted.extraction_hash)
                     .order_by(text(f"knowledge_artifact_bindings.{pg.creation_order(session)} DESC")).limit(1))
             if artifact:
-                return self._attach(session, job, document, artifact, descriptor, fingerprint)
+                return self._attach(session, job, document, blob, artifact, descriptor, fingerprint,
+                                    source_head=extracted.id)
             parsed = artifacts.stored_extraction(pg.reader(session), extracted.parse_version_id)
             parsed = artifacts.rechunk(parsed, descriptor["config"])
             self._validate_parsed(parsed)
@@ -754,7 +813,8 @@ class KnowledgeRepository:
 
     def publish_job(self, job_id, owner_id, parsed_dict, *, cache_descriptor=None):
         with self.sessions.begin() as session:
-            self._begin(session)
+            if not pg.postgres(session):
+                self._begin(session)
             job = self._owned(session, job_id, owner_id)
             if job is None:
                 return False
@@ -779,14 +839,14 @@ class KnowledgeRepository:
 
     def _publish(self, session, job, document, blob, parsed, descriptor, keys, fingerprint, extracted=None):
         actual_parse = extracted is None
+        source_head = extracted.id if extracted else None
         extraction_hash, content_hash = artifacts.result_hashes(parsed)
         registry = artifacts.Artifact
         existing = session.scalar(select(registry).where(registry.chunk_key == keys[1],
                                                          registry.content_hash == content_hash))
         if existing:
-            if actual_parse:
-                self._promote_extraction(session, existing)
-            return self._attach(session, job, document, existing, descriptor, fingerprint)
+            return self._attach(session, job, document, blob, existing, descriptor, fingerprint,
+                                promote=actual_parse, source_head=source_head)
         if extracted is None:
             extracted = session.scalar(select(registry).where(registry.parse_key == keys[0],
                 registry.extraction_hash == extraction_hash).limit(1))
@@ -805,8 +865,12 @@ class KnowledgeRepository:
                 session.add(Element(id=element_map[e["id"]], version_id=version.id, source_id=e["id"],
                     kind=e["kind"], text=e["text"], section=e.get("section") or "", locations_json=_json(e["locations"]),
                     quality_flags_json=_json(e["quality_flags"]), structure_json=_json(e.get("structure"))))
+        records = []
         for c in parsed["chunks"]:
-            session.add(Chunk(id=str(uuid4()), document_id=document.id, version_id=version.id,
+            identifier = str(uuid4())
+            if c["text"]:
+                records.append((identifier, c["text"], c.get("section") or ""))
+            session.add(Chunk(id=identifier, document_id=document.id, version_id=version.id,
                 ordinal=c["ordinal"], kind=c["kind"], text=c["text"], section=c.get("section") or "",
                 locations_json=_json(c["locations"]), element_ids_json=_json([element_map[i] for i in c["element_ids"]]),
                 quality_flags_json=_json(c["quality_flags"])))
@@ -816,16 +880,12 @@ class KnowledgeRepository:
             parse_version_id=extracted.parse_version_id if extracted else version.id)
         session.add(artifact)
         session.flush()
-        if pg.postgres(session):
-            from great_agent.pg.search import INDEX, index_record
-            records = [index_record(row) for row in session.execute(
-                select(Chunk.id, Chunk.text, Chunk.section).where(Chunk.version_id == version.id, Chunk.text != "")).mappings()]
-            if records:
-                session.connection().exec_driver_sql(INDEX, records)
+        if pg.postgres(session) and records:
+            from great_agent.pg.lexical_index import index_version
+            index_version(session.connection().connection.driver_connection, version.id, rows=tuple(records))
         session.add(artifacts.Binding(version_id=version.id, artifact_id=artifact.id))
-        if actual_parse:
-            self._promote_extraction(session, artifact)
-        return self._finish(session, job, document, version)
+        return self._finish(session, job, document, version, blob, artifact,
+                            promote=actual_parse, source_head=source_head)
 
     def fail_job(self, job_id, owner_id, error_code, error_message):
         _string(error_code, "error code", 100)
@@ -835,12 +895,16 @@ class KnowledgeRepository:
             job = self._owned(session, job_id, owner_id)
             if job is None:
                 return False
-            session.execute(delete(ExtractionClaim).where(ExtractionClaim.job_id == job.id))
-            job.status, job.error_code, job.error_message, job.finished_at = "failed", error_code, error_message, utc_now()
-            document = session.get(Document, job.document_id)
-            old = session.get(Version, document.active_version_id) if document.active_version_id else None
-            document.status = old.status if old else "failed"
+            self._fail(session, job, error_code, error_message)
             return True
+
+    @staticmethod
+    def _fail(session, job, error_code, error_message):
+        session.execute(delete(ExtractionClaim).where(ExtractionClaim.job_id == job.id))
+        job.status, job.error_code, job.error_message, job.finished_at = "failed", error_code, error_message, utc_now()
+        document = session.get(Document, job.document_id)
+        old = session.get(Version, document.active_version_id) if document.active_version_id else None
+        document.status = old.status if old else "failed"
 
     @staticmethod
     def _requeue(session, job):
@@ -856,6 +920,34 @@ class KnowledgeRepository:
                 return False
             self._requeue(session, job)
             return True
+
+    def defer_job(self, job_id, owner_id, retry, delay):
+        """Release the extraction key and record a due time atomically.
+
+        A queued job has no running lease. Its started_at stores the earliest
+        claim time until claim_job installs a real lease. A retry checkpoint
+        contains counters and content digests only, never extracted text.
+        """
+        with self.sessions.begin() as session:
+            self._begin(session)
+            job = self._owned(session, job_id, owner_id)
+            if not job:
+                return False
+            self._requeue(session, job)
+            job.started_at = utc_now() + timedelta(seconds=delay)
+            job.error_code, job.error_message = "ingestion_retry", _json(retry)
+            return True
+
+    def publication_state(self, job_id, owner_id):
+        """Resolve an uncertain commit in a fresh transaction before replay."""
+        with self.sessions() as session:
+            row = session.execute(select(Job.status, Job.owner_id, Version.id)
+                .outerjoin(Version, Version.job_id == Job.id).where(Job.id == job_id)).one_or_none()
+            if row and row[2] and row[0] in ("completed", "completed_with_warnings"):
+                return "committed"
+            if row and not row[2] and row[0] in _OWNED and row[1] == owner_id:
+                return "owned"
+            return "lost"
 
     def list_chunks(self, document_id, version_id=None, offset=0, limit=50):
         _integer(offset, "offset")
@@ -890,6 +982,49 @@ class KnowledgeRepository:
                 raise KnowledgeNotFound("chunk source is unavailable")
             return _serialize(resolved)
 
+    def _search_pg_items(self, session, base_id, matches, document_ids=None):
+        """Fetch local shells, canonical text and document metadata in batches."""
+        if not matches:
+            return []
+        chunks = artifacts.CHUNKS
+        extraction = Version.__table__.alias("extraction")
+        rows = session.execute(
+            select(chunks, Document.filename, extraction.c.metadata_json.label("document_metadata_json"))
+            .select_from(chunks)
+            .join(Document, Document.id == chunks.c.document_id)
+            .join(Version, Version.id == chunks.c.version_id)
+            .outerjoin(artifacts.Binding, artifacts.Binding.version_id == Version.id)
+            .outerjoin(artifacts.Artifact, artifacts.Artifact.id == artifacts.Binding.artifact_id)
+            .join(extraction, extraction.c.id == func.coalesce(artifacts.Artifact.parse_version_id, Version.id))
+            .where(Document.base_id == str(base_id), Document.enabled.is_(True),
+                   Document.id.in_(document_ids) if document_ids is not None else True,
+                   Document.active_version_id == Version.id, Version.document_id == Document.id,
+                   Version.status.in_(_PUBLISHED), chunks.c.id.in_([key for key, _ in matches]))
+        ).all()
+        if not rows:
+            return []
+        titles = {}
+        latest = text("""
+            SELECT document_id, provenance FROM (
+                SELECT document_id, provenance, row_number() OVER (
+                  PARTITION BY document_id ORDER BY created_at DESC, id DESC) AS import_rank
+                FROM tool_imports WHERE document_id IN :ids
+            ) ranked WHERE import_rank=1
+        """).bindparams(bindparam("ids", expanding=True))
+        for identifier, provenance in session.execute(latest, {"ids": list({r.document_id for r in rows})}):
+            if provenance:
+                titles[identifier] = json.loads(provenance).get("display_metadata", {}).get("title")
+        # A library can be withdrawn while the search is running.
+        self._require(session, Library, base_id)
+        parents = {}
+        for row in rows:
+            item = _serialize(row)
+            metadata = item.pop("document_metadata")
+            title = titles.get(row.document_id) or metadata.get("title") or row.filename
+            item.update(title=title, base_id=str(base_id), chunk_id=row.id)
+            parents[row.id] = item
+        return [{**parents[key], "score": float(score)} for key, score in matches if key in parents]
+
     def search(self, base_id, query, document_ids=None, limit=8):
         _string(query, "query", 4000, empty=True)
         _integer(limit, "limit", 1, 50)
@@ -906,6 +1041,7 @@ class KnowledgeRepository:
             if pg.postgres(session):
                 from great_agent.pg.search import lexical
                 matches = lexical(session, base_id, query, limit, document_ids, expanded=terms)
+                return {"mode": "lexical", "items": self._search_pg_items(session, base_id, matches, document_ids)}
             else:
                 ensure_lexical_generation(session.connection())
                 match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)

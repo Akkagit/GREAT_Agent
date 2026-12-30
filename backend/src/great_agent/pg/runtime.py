@@ -275,6 +275,10 @@ class DatabaseContext:
         self.pdf_slot = asyncio.Semaphore(1)
         self._role = None
         self._pid = None
+        from .lexical_index import ProbeCache
+
+        self._lexical_probe = ProbeCache()
+        self._lexical_generation = None
         self.check()
 
         @event.listens_for(self.engine, "begin")
@@ -325,6 +329,7 @@ class DatabaseContext:
             conn.close()
 
     def check(self):
+        from . import lexical_index
         from .migrate import TABLES, full
 
         s = self.settings
@@ -333,10 +338,15 @@ class DatabaseContext:
                 text("""SELECT 1 FROM ops.site WHERE writable AND
                 site=:site AND batch=:batch AND current_database()=:db
                 AND current_setting('server_version_num')::int/10000=18
-                AND EXISTS(SELECT FROM ops.alembic_version WHERE version_num='pg_0001')
+                AND (SELECT version_num FROM ops.alembic_version)=:revision
                 AND EXISTS(SELECT FROM pg_extension WHERE extname='vector')
                 AND EXISTS(SELECT FROM authn.account WHERE role='admin' AND enabled=1)"""),
-                dict(site=s.site, batch=s.batch, db=s.database),
+                dict(
+                    site=s.site,
+                    batch=s.batch,
+                    db=s.database,
+                    revision=lexical_index.REVISION,
+                ),
             ):
                 raise RuntimeError("site, batch, database or release permit mismatch")
             required = {full(t) for t in TABLES} | {
@@ -355,6 +365,11 @@ class DatabaseContext:
             )
             if not required <= actual:
                 raise RuntimeError("incomplete PG baseline")
+            if not lexical_index.TABLES <= actual:
+                raise RuntimeError("incomplete PG lexical schema")
+            self._lexical_generation = lexical_index.check_lexical(
+                c.connection.driver_connection, s.user, cache=self._lexical_probe
+            )
 
     @contextmanager
     def store(self):

@@ -28,9 +28,18 @@ def artifacts():
     }
 
 
-def metadata():
+def metadata(db=None):
     query = """SELECT json_build_object('site',site,'batch',batch,'writable',writable,
         'revision',(SELECT version_num FROM ops.alembic_version),
+        'lexical_generation',(SELECT generation FROM app.lexical_state WHERE singleton),
+        'lexical_analyzer',(SELECT analyzer FROM app.lexical_state
+                            JOIN app.lexical_generations USING(generation) WHERE singleton),
+        'lexical_generations',(SELECT count(*) FROM app.lexical_generations),
+        'lexical_versions',(SELECT count(*) FROM app.lexical_versions),
+        'lexical_chunks',(SELECT count(*) FROM app.lexical_chunks),
+        'lexical_postings',(SELECT count(*) FROM app.lexical_postings),
+        'lexical_df',(SELECT count(*) FROM app.lexical_df),
+        'phrase_vectors',(SELECT count(*) FROM app.knowledge_terms),
         'pg',current_setting('server_version_num')::int,
         'vector',(SELECT extversion FROM pg_extension WHERE extname='vector'),
         'usage',(SELECT count(*) FROM app.model_usage_calls),
@@ -39,13 +48,17 @@ def metadata():
         'publications',(SELECT count(*) FROM app.knowledge_publications),
         'sources',(SELECT count(*) FROM ops.source_digest))
         FROM ops.site"""
-    response = subprocess.check_output(
-        ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query], text=True
-    )
-    data = json.loads(response)
+    if db is None:
+        data = json.loads(subprocess.check_output(
+            ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query], text=True
+        ))
+    else:
+        data = db.execute(query).fetchone()[0]
     if (
         data["writable"]
-        or data["revision"] != "pg_0001"
+        or data["revision"] != "pg_0002"
+        or not data["lexical_generation"]
+        or data["lexical_analyzer"] not in {"bm25-v2", "bm25-v3", "bm25-v4"}
         or data["pg"] // 10000 != 18
         or not data["vector"]
     ):
@@ -72,7 +85,7 @@ def check_name(key):
     return name
 
 
-def references():
+def references(db=None):
     query = """SELECT json_build_array(area,rel,bytes,sha) FROM (
         SELECT 'data/knowledge' AS area,original_relpath AS rel,size_bytes AS bytes,sha256 AS sha
         FROM app.knowledge_blobs
@@ -80,14 +93,15 @@ def references():
         UNION ALL SELECT 'runs',log_path,NULL,NULL FROM app.task_attempts WHERE log_path IS NOT NULL
         UNION ALL SELECT 'data/skills','versions/'||sha||'.zip',NULL,sha FROM skill.versions
     ) AS refs"""
-    rows = subprocess.check_output(
-        ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query], text=True
-    )
+    if db is None:
+        output = subprocess.check_output(
+            ["psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-c", query], text=True
+        )
+        rows = (json.loads(line) for line in output.split("\n") if line)
+    else:
+        rows = (row[0] for row in db.execute(query))
     expected = {}
-    for line in rows.split("\n"):
-        if not line:
-            continue
-        area, rel, size, sha = json.loads(line)
+    for area, rel, size, sha in rows:
         if sha is not None and not re.fullmatch("[0-9a-f]{64}", sha):
             raise ValueError("invalid database digest")
         name = f"{area}/{check_name(rel)}"
@@ -164,13 +178,42 @@ def instance():
     return Path(os.environ["INSTANCE"])
 
 
-def stage_files(stage):
-    initial = metadata()
-    refs = references()
-    expected = inventory(instance(), refs=refs, destination=stage / "files")
-    (stage / "expected.json").write_text(
-        json.dumps([initial, expected]), encoding="utf-8"
-    )
+def checked_dump(stage):
+    """Keep the exact audited MVCC snapshot alive until pg_dump has finished."""
+    import psycopg
+    from great_agent.pg.lexical_index import require_grants, verify_lexical
+
+    try:
+        with psycopg.connect() as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            allowed = db.execute("""SELECT current_user='great_backup'
+                AND inet_server_addr() IS NULL AND current_database()=%s
+                AND pg_try_advisory_xact_lock(18765,3)
+                AND NOT EXISTS (SELECT FROM pg_stat_activity
+                  WHERE datname=current_database() AND pid<>pg_backend_pid()
+                    AND (backend_type='client backend' OR backend_type IS NULL))""",
+                (os.environ["PGDATABASE"],),
+            ).fetchone()[0]
+            if not allowed:
+                raise RuntimeError("backup requires an isolated local read-only connection")
+            with db.cursor() as cur:
+                require_grants(cur)
+            initial = metadata(db)
+            verify_lexical(db, retained=True)
+            expected = inventory(instance(), refs=references(db), destination=stage / "files")
+            snapshot = db.execute("SELECT pg_export_snapshot()").fetchone()[0]
+            subprocess.run(
+                ["pg_dump", "--format=custom", "--no-owner", "--no-privileges",
+                 "--snapshot", snapshot, "-f", str(stage / "database.dump")],
+                check=True,
+            )
+            (stage / "expected.json").write_text(
+                json.dumps([initial, expected]), encoding="utf-8"
+            )
+    except psycopg.Error as exc:
+        raise RuntimeError("database snapshot or dump failed") from exc
+    # Also re-read the live inventory after the export transaction closes.
+    write_manifest(stage)
 
 
 def files(stage):
@@ -187,7 +230,7 @@ def write_manifest(stage):
     ):
         raise ValueError("database or files changed during backup")
     info = {
-        "format": 2,
+        "format": 3,
         "database": actual,
         "artifacts": artifacts(),
         "app_key_version": os.environ["APP_KEY_VERSION"],
@@ -237,7 +280,7 @@ def unpack(stage):
                 raise ValueError("non-regular archive entry")
     info = json.loads((stage / "manifest.json").read_text("utf-8"))
     if (
-        info["format"] != 2
+        info["format"] != 3
         or info["database"]["writable"]
         or info["database"]["site"] != os.environ["EXPECTED_SITE"]
         or info["database"]["batch"] != os.environ["EXPECTED_BATCH"]
@@ -265,8 +308,7 @@ def compare(stage):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = {
-        "stage": stage_files,
-        "write": write_manifest,
+        "backup": checked_dump,
         "unpack": unpack,
         "compare": compare,
     }

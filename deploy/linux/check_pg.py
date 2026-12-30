@@ -24,6 +24,14 @@ from great_agent.db.knowledge_repository import KnowledgeRepository, _lexical_te
 from great_agent.knowledge.access import principal
 from great_agent.knowledge.storage import KnowledgeStorage
 from great_agent.pg.file_access import prepare
+from great_agent.pg.lexical_index import (
+    activate_lexical,
+    bootstrap_lexical,
+    check_lexical,
+    index_version,
+    rebuild_lexical,
+    verify_lexical,
+)
 from great_agent.pg.runtime import lock
 from great_agent.pg.search import INDEX, PgVectorIndex, index_record
 from great_agent.registration_sms import RegistrationSms, SmsError
@@ -141,6 +149,192 @@ def seed(root, release):
     (root / "config.toml").write_text(config)
 
 
+def publish_later(db):
+    db.execute("SET LOCAL ROLE great_api")
+    db.execute("""INSERT INTO app.knowledge_jobs
+        (id,document_id,parser_name,request_id,status,created_at)
+        VALUES ('later','doc','local','later','ready',now())""")
+    db.execute("""INSERT INTO app.knowledge_versions
+        VALUES ('new','doc','later','ready','hash2','local','1','{}','{}','null','[]',now())""")
+    db.execute("""INSERT INTO app.knowledge_chunks VALUES
+        ('new1','new','doc',0,'text','GNSS','C59 C59 C61','[]','[]','[]'),
+        ('copy','new','doc',1,'text','','','[]','[]','[]')""")
+    assert index_version(db, "new") == index_version(db, "new") == 1
+    assert verify_lexical(db)["chunks"] == len(CASES) + 1
+    db.execute("RESET ROLE")
+
+
+def check_shell_mapping(db):
+    """A local copy must resolve each ordinal to exactly one canonical body."""
+    with db.transaction(force_rollback=True):
+        db.execute(
+            """INSERT INTO app.knowledge_artifacts VALUES
+            ('artifact','blob','p','c','f','e','h',0,0,%s,'ver','ver',now())""",
+            (len(CASES),),
+        )
+        db.execute("""INSERT INTO app.knowledge_jobs
+            (id,document_id,parser_name,request_id,status,created_at)
+            VALUES ('shell-job','doc','local','copy','ready',now())""")
+        db.execute("""INSERT INTO app.knowledge_versions VALUES
+            ('shell','doc','shell-job','ready','hash3','local','1','{}','{}','null','[]',now())""")
+        db.execute("""INSERT INTO app.knowledge_artifact_bindings (version_id,artifact_id)
+            VALUES ('ver','artifact'), ('shell','artifact')""")
+        db.execute("""INSERT INTO app.knowledge_chunks
+            SELECT 'shell-'||id,'shell','doc',ordinal,'','','','[]','[]','[]'
+            FROM app.knowledge_chunks WHERE version_id='ver'""")
+        result = verify_lexical(db)
+        assert result["empty_chunks"] == result["chunks"] == len(CASES)
+        for mutation in (
+            "UPDATE app.knowledge_chunks SET ordinal=9999 WHERE id='shell-0'",
+            "DELETE FROM app.knowledge_artifact_bindings WHERE version_id='shell'",
+            "DELETE FROM app.knowledge_chunks WHERE id='shell-1'",
+        ):
+            with db.transaction(force_rollback=True):
+                db.execute(mutation)
+                try:
+                    verify_lexical(db)
+                except RuntimeError as exc:
+                    assert "mapping" in str(exc)
+                else:
+                    raise AssertionError("invalid local evidence mapping was accepted")
+
+
+def lexical():
+    with psycopg.connect() as db:
+        before = verify_lexical(db)
+        check_shell_mapping(db)
+        assert before["generation"] == 2 and before["chunks"] == len(CASES)
+        assert check_lexical(db, "great_api", None) == 2
+        assert check_lexical(db, "great_api", 2) == 2
+        assert before["versions"] == 1 and before["postings"] > 0
+        assert before["zero_term_chunks"] > 0  # legitimate one-character bodies
+        for mutation, reason in (
+            (
+                "UPDATE app.lexical_postings SET tf=tf+1 WHERE generation=1",
+                "term frequency",
+            ),
+            (
+                "DELETE FROM app.lexical_postings WHERE generation=1; "
+                "DELETE FROM app.lexical_df WHERE generation=1",
+                "missing lexical postings",
+            ),
+            (
+                "UPDATE app.lexical_chunks SET dl=dl+CASE WHEN chunk_id='0' THEN 1 ELSE -1 END "
+                "WHERE generation=1 AND chunk_id IN ('0','1')",
+                "document length",
+            ),
+            ("DELETE FROM app.knowledge_terms WHERE chunk_id='0'", "phrase coverage"),
+            (
+                "UPDATE app.knowledge_terms SET terms=''::tsvector WHERE chunk_id='0'",
+                "phrase record",
+            ),
+            ("DELETE FROM app.knowledge_chunks WHERE id='0'", "coverage"),
+            (
+                "UPDATE app.lexical_generations SET analyzer='unknown' WHERE generation=1",
+                "incompatible",
+            ),
+            ("REVOKE SELECT ON ops.site FROM great_api", "API grants"),
+            ("REVOKE SELECT ON app.lexical_df FROM great_backup", "backup grants"),
+            ("GRANT INSERT ON app.lexical_state TO great_backup", "backup grants"),
+        ):
+            with db.transaction(force_rollback=True):
+                db.execute(mutation)
+                try:
+                    activate_lexical(db, 1)
+                except RuntimeError as exc:
+                    assert reason in str(exc), (reason, str(exc))
+                else:
+                    raise AssertionError(
+                        "invalid generation or grants escaped verification"
+                    )
+                assert db.execute(
+                    "SELECT generation FROM app.lexical_state"
+                ).fetchone() == (2,)
+        with db.transaction(force_rollback=True):
+            db.execute("REVOKE SELECT ON ops.site FROM great_api")
+            for op in (activate_lexical, bootstrap_lexical):
+                try:
+                    op(db)
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError("maintenance masqueraded as a fresh import")
+        with db.transaction(force_rollback=True):
+            db.execute("UPDATE app.lexical_postings SET tf=tf+1 WHERE generation=2")
+            try:
+                index_version(db, "ver")
+            except RuntimeError as exc:
+                assert "term frequency" in str(exc)
+            else:
+                raise AssertionError("conflicting retry accepted bad statistics")
+        with db.transaction(force_rollback=True):
+            # A later publication belongs to generation 2. Reactivating 1 must
+            # fill that version first, skipping the local, empty evidence row.
+            publish_later(db)
+            assert activate_lexical(db, 1)["chunks"] == len(CASES) + 1
+            assert verify_lexical(db)["generation"] == 1
+        assert verify_lexical(db) == before
+        with db.transaction(force_rollback=True):
+            db.execute("REVOKE INSERT ON app.lexical_postings FROM great_api")
+            try:
+                activate_lexical(db, 1)
+            except RuntimeError as exc:
+                assert "grants" in str(exc)
+            else:
+                raise AssertionError("switched generation with missing API grants")
+            assert verify_lexical(db) == before
+        with db.transaction(force_rollback=True):
+            db.execute("UPDATE app.lexical_df SET df=df+1 WHERE generation=1")
+            try:
+                activate_lexical(db, 1)
+            except RuntimeError as exc:
+                assert "document frequencies" in str(exc)
+            else:
+                raise AssertionError("corrupt generation was activated")
+            assert verify_lexical(db) == before
+        with db.transaction(force_rollback=True):
+            db.execute(
+                "DELETE FROM app.lexical_chunks WHERE generation=2 AND chunk_id='0'"
+            )
+            try:
+                check_lexical(db, "great_api", 1)
+            except RuntimeError as exc:
+                assert "coverage" in str(exc)
+            else:
+                raise AssertionError("missing canonical body escaped startup checks")
+    print("PG lexical upgrade, grants, catch-up, rollback and corruption checks OK")
+
+
+def lexical_race():
+    with psycopg.connect() as publisher, psycopg.connect() as builder:
+        assert verify_lexical(publisher)["generation"] == 1
+        publish_later(publisher)
+        builder.execute("SET LOCAL lock_timeout='10s'")
+        pid = builder.info.backend_pid
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(rebuild_lexical, builder)
+            # The unpublished version was invisible to the first backfill.
+            # Wait until the switch actually blocks on the publication lock.
+            deadline = time.monotonic() + 8
+            while (
+                publisher.execute(
+                    """SELECT 1 FROM pg_locks WHERE pid=%s AND locktype='advisory'
+                   AND classid=18765 AND objid=2 AND NOT granted""",
+                    (pid,),
+                ).fetchone()
+                is None
+            ):
+                assert not future.done() and time.monotonic() < deadline
+                time.sleep(0.01)
+            publisher.commit()
+            rebuilt = future.result(timeout=10)
+        assert rebuilt["chunks"] == len(CASES) + 1
+        assert verify_lexical(publisher)["generation"] == 1
+        builder.commit()
+        assert rebuilt["generation"] != 1 and verify_lexical(publisher) == rebuilt
+    print("concurrent lexical publication and atomic generation switch OK")
+
+
 def retrieval(app, ctx, owner):
     repo = app.state.services.knowledge_chat_service.repository
     ordinary = KnowledgeRepository(ctx.sessions)
@@ -169,6 +363,27 @@ def retrieval(app, ctx, owner):
             assert [r["chunk_id"] for r in items] == [r["chunk_id"] for r in hits]
             assert str(i) in [r["chunk_id"] for r in hits], i
         old.close()
+        for query in (
+            "钟？",
+            "GPS 钟",
+            "模 糊 度 固 定 如何实现？",
+            "卫星钟差改正的原理是什么？",
+        ):
+            assert ordinary.search("base", query, limit=5)["items"], query
+        assert not ordinary.search("base", "the nonexistent999999")["items"]
+        from great_agent.pg.search import lexical_coverage
+
+        with ctx.sessions() as session:
+            cov = lexical_coverage(
+                session,
+                "base",
+                "PPP C999999",
+                [str(i) for i in range(len(CASES))],
+                ["doc"],
+                ["ver"],
+            )
+            assert cov and 0 < max(cov.values()) < 1
+
         assert not repo.search_snapshot(snap, "quasar")["items"]
         assert not ordinary.search("base", "钟", ["excluded"])["items"]
         with ctx.engine.begin() as c:
@@ -211,6 +426,9 @@ class Encoder:
             self.barrier.wait(timeout=10)
             self.barrier = None
         return [{"start": 0, "end": len(body), "offset_unit": "unicode_codepoint"}]
+
+    def embed_query(self, q):
+        return self.embed_passage(q)
 
     def embed_passage(self, _):
         return [1.0] + [0.0] * 383
@@ -374,6 +592,27 @@ def verify(root):
         before = ctx.metrics.snapshot()["publication.wait"]["count"]
         assert before == 1
         publication(app, ctx)
+        # Exercise real pgvector, lexical coverage, mapping and fusion SQL.
+        from great_agent.knowledge.retrieval import KnowledgeRetriever
+
+        chat = app.state.services.knowledge_chat_service.repository
+        actor = principal.set(owner)
+        try:
+            conv = chat.create_conversation(base_id="base", document_ids=["doc"])
+            with chat.sessions() as session:
+                snap = chat._snapshot(session, *chat._conversation(session, conv["id"]))
+            dense = PgVectorIndex(chat, Encoder())
+            hybrid = KnowledgeRetriever(chat, config.knowledge, root, dense=dense)
+            result = asyncio.run(hybrid.search(snap, "PPP-B2b 有哪些信号？"))
+            stats = result["semantic_coverage"]
+            assert (
+                stats["fused"]
+                and stats["parent_count"] == 20
+                and stats["vector_count"] == len(CASES)
+            )
+            assert any("fusion_score" in record for record in result["candidates"])
+        finally:
+            principal.reset(actor)
     ctx.engine.dispose()
 
 
@@ -391,6 +630,10 @@ if __name__ == "__main__":
         raise RuntimeError("private test cluster required")
     if sys.argv[1:] == ["seed"]:
         seed(root, Path(os.environ["RELEASE"]))
+    elif sys.argv[1:] == ["lexical"]:
+        lexical()
+    elif sys.argv[1:] == ["lexical-race"]:
+        lexical_race()
     elif sys.argv[1:] == ["verify"]:
         verify(root)
     else:

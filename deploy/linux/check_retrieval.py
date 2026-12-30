@@ -68,6 +68,16 @@ async def evaluate(config, ctx, tmp, labels):
             result["mode"] == "hybrid"
             and result["semantic_coverage"]["searched_count"] == 1
         )
+        if retriever is b:
+            stats = result["semantic_coverage"]
+            assert not stats.get("reason") and stats["parent_count"] > 0
+            assert stats["vector_count"] == stats["expected_segment_count"] > 0
+            channels = {t["channel"] for t in result["candidates"]}
+            assert "dense" in channels
+            if any(t.get("lexical_generation") for t in result["candidates"]):
+                assert stats["fused"] and any(
+                    "fusion_components" in t for t in result["candidates"]
+                )
         return [ordinals[item["id"]] for item in result["items"]]
 
     try:
@@ -139,6 +149,20 @@ def main(args):
         json.dump(dict(channels=CHANNELS, counts=counts, results=results), stream)
     print("paired top-five", len(results), dict(zip(CHANNELS, counts)))
     assert counts[1] >= counts[0] and counts[3] >= counts[2]
+    if args.baseline:
+        prior = json.loads(args.baseline.read_text("utf-8"))
+        assert prior["channels"] == list(CHANNELS)
+        assert [r["id"] for r in prior["results"]] == [r["id"] for r in results]
+        for old, new in zip(prior["results"], results, strict=True):
+            assert old["top5"][::2] == new["top5"][::2], "SQLite control changed"
+        for i in (1, 3):
+            lost = [
+                new["id"]
+                for old, new in zip(prior["results"], results, strict=True)
+                if old["rank"][i] and not new["rank"][i]
+            ]
+            print(CHANNELS[i], "lost against baseline", lost)
+            assert counts[i] >= prior["counts"][i], "PG recall regression"
     for case, result in zip(labels["cases"], results):
         if case.get("critical"):
             assert result["rank"][1] and result["rank"][3], "critical evidence missing"
@@ -148,4 +172,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("config", "snapshot", "labels", "report"):
         parser.add_argument(arg, type=Path)
+    parser.add_argument(
+        "--baseline", type=Path, help="previous accepted report on the same labels"
+    )
     main(parser.parse_args())

@@ -11,21 +11,15 @@ import psycopg
 from psycopg.rows import dict_row
 from sqlalchemy import text
 
+from .lexical_terms import (
+    _DOMAIN_PHRASES,
+    _FUNCTION_WORDS,
+    _FAMILIES,
+    normalize,
+    query_weights,
+    tokens,
+)
 from .migrate import require
-
-
-def tokens(value):
-    value = unicodedata.normalize("NFKC", value or "").lower()
-    words, terms, pairs = [], [], []
-    for word in re.findall(r"[a-z0-9]+(?:[-‐‑–][a-z0-9]+)*|[\u3400-\u9fff]+", value):
-        if "\u3400" <= word[0] <= "\u9fff":
-            pairs.extend(word[i : i + 2] for i in range(min(len(word) - 1, 1024)))
-        else:
-            parts = re.split("[-‐‑–]", word)
-            words.extend(parts)
-            if len(parts) > 1 or any(c.isdigit() for c in word):
-                terms.append("".join(parts))
-    return [" ".join(group[:2048]) for group in (terms, words, pairs)]
 
 
 def vector(values):
@@ -75,8 +69,6 @@ def rebuild(model, database, site, batch):
         segments = list(
             db.execute("SELECT * FROM app.knowledge_index_segments ORDER BY ordinal")
         )
-        with db.cursor() as cur:
-            cur.executemany(INDEX, [index_record(c) for c in chunks.values()])
     total = 0
     for g in generations:
         require(
@@ -140,15 +132,13 @@ SCOPE = """ FROM app.knowledge_documents d
     JOIN app.knowledge_versions v ON v.document_id=d.id
     JOIN app.knowledge_base_access acl ON acl.base_id=d.base_id
     LEFT JOIN app.knowledge_artifact_bindings ab ON ab.version_id=v.id
-    LEFT JOIN app.knowledge_artifacts a ON a.id=ab.artifact_id
-    JOIN app.knowledge_chunks body ON body.version_id=coalesce(a.chunk_version_id,v.id)
-    JOIN app.knowledge_chunks c ON c.version_id=v.id AND c.document_id=d.id AND c.ordinal=body.ordinal """
+    LEFT JOIN app.knowledge_artifacts a ON a.id=ab.artifact_id """
 FILTER = """ WHERE d.base_id=:base AND d.enabled AND v.status IN ('ready','completed_with_warnings')
  AND (acl.owner=:actor OR (acl.visibility='shared' AND acl.publication_status='published')
  OR (:managed AND acl.visibility='shared') OR :internal)
  AND ((:active AND d.active_version_id=v.id) OR (NOT :active AND v.id=ANY(:versions)))
  AND d.id=ANY(:docs) """
-PUBLISHED = """ JOIN app.knowledge_publications p ON p.version_id=body.version_id
+PUBLISHED = """ JOIN app.knowledge_publications p ON p.version_id=coalesce(a.chunk_version_id,v.id)
  JOIN app.knowledge_index_generations g ON g.id=p.generation_id AND g.version_id=p.version_id
  AND g.status='ready' AND g.embedding_fingerprint=:fp AND g.tokenizer_fingerprint=:tk AND g.config_fingerprint=:cfg """
 
@@ -166,41 +156,6 @@ def scope(base, docs, versions=None):
         versions=versions or [],
         docs=docs,
     )
-
-
-# Additional Chinese technical expressions for cross-language search. Keep
-# English multiword expansions adjacent, e.g. "reference satellite" is one hit.
-_DOMAIN_PHRASES = {
-    "模糊度": ("ambiguity", "ambiguities"),
-    "宽巷": ("wide lane", "wl"),
-    "窄巷": ("narrow lane", "nl"),
-    "多频": ("multi frequency", "multifrequency"),
-    "多路径": ("multipath",),
-    "周跳": ("cycle slip", "cycle slips"),
-    "参考站": ("reference station", "reference stations"),
-    "参考卫星": ("reference satellite",),
-    "流动站": ("rover", "rovers"),
-    "收敛": ("convergence",),
-    "静态": ("static",),
-    "动态": ("kinematic", "dynamic"),
-    "水平": ("horizontal",),
-    "伪距": ("pseudorange", "pseudoranges"),
-    "单差": ("single difference", "sd"),
-    "时变": ("time varying",),
-    "时间变化": ("time varying",),
-    "整数性": ("integer property",),
-    "整数特性": ("integer property",),
-    "实时": ("real time",),
-    "历元": ("epoch", "epochs"),
-    "观测方程": ("observation equation", "observation equations"),
-    "斜距": ("slant range",),
-    "载波相位": ("carrier phase",),
-}
-
-
-_FUNCTION_WORDS = frozenset(
-    "a an the and or for in of to with by at on as is are was were which how what where why does do".split()
-)
 
 
 def query_parts(query, expanded=None):
@@ -244,10 +199,140 @@ def query_parts(query, expanded=None):
     return " | ".join(list(terms)[:128]), singles
 
 
-def lexical(session, base, query, limit, docs=None, versions=None, *, expanded=None):
-    expression, singles = query_parts(query, expanded)
-    if not expression and not singles:
-        return []
+# All supported filters select entire immutable versions. Deduplicate canonical
+# bodies before aggregating N and df. A local evidence ID is never a posting ID.
+_VISIBLE = (
+    """WITH visible AS MATERIALIZED (
+    SELECT DISTINCT ON (coalesce(a.chunk_version_id,v.id))
+           coalesce(a.chunk_version_id,v.id) AS version_id,
+           v.id AS local_version,d.id AS local_document """
+    + SCOPE
+    + FILTER
+    + """ ORDER BY coalesce(a.chunk_version_id,v.id),v.id
+) """
+)
+_LEXICAL_SCOPE = _VISIBLE + (
+    """
+, active AS MATERIALIZED (
+    SELECT coalesce(CAST(:generation AS bigint),generation) AS generation
+    FROM app.lexical_state WHERE singleton
+), selected AS MATERIALIZED (
+    SELECT v.* FROM app.lexical_versions v JOIN active USING(generation)
+    WHERE v.version_id IN (SELECT version_id FROM visible)
+), corpus AS MATERIALIZED (
+    SELECT sum(n)::float8 AS n, sum(sum_dl)::float8 / nullif(sum(n),0) AS avgdl
+    FROM selected
+), df AS MATERIALIZED (
+    SELECT d.term,sum(d.df)::float8 AS df FROM app.lexical_df d
+    JOIN selected USING(generation,version_id)
+    WHERE d.term=ANY(CAST(:terms AS text[])) GROUP BY d.term
+), requested AS MATERIALIZED (
+    SELECT term COLLATE "C" term, family COLLATE "C" family, w, required
+    FROM unnest(CAST(:terms AS text[]),CAST(:families AS text[]),
+                CAST(:weights AS float8[]),CAST(:required AS bool[]))
+      AS q(term,family,w,required)
+), weights AS MATERIALIZED (
+    SELECT q.term,q.family,q.w*ln((n+1)/(coalesce(df.df,0)+0.5)) AS weight
+    FROM requested q LEFT JOIN df ON df.term=q.term CROSS JOIN corpus
+    WHERE df.df IS NOT NULL OR q.required
+)
+"""
+)
+
+# Only lexer output enters positional queries. GIN and literal single-character
+# lookups obey the same version, authorization and generation constraints.
+_EXTRA = """
+, positional AS MATERIALIZED (
+    SELECT k.chunk_id,part COLLATE "C" AS term, family COLLATE "C" AS family
+    FROM unnest(CAST(:phrases AS text[]), CAST(:phrase_groups AS text[])) AS q(part,family)
+    JOIN app.knowledge_terms k ON k.generation=1
+        AND k.terms @@ to_tsquery('simple',q.part)
+    JOIN app.knowledge_chunks body ON body.id=k.chunk_id
+    JOIN selected v ON v.version_id=body.version_id AND body.text<>''
+    UNION ALL
+    SELECT body.id, ch COLLATE "C", ch COLLATE "C" FROM unnest(CAST(:singles AS text[])) AS q(ch)
+    CROSS JOIN selected v JOIN app.knowledge_chunks body USING(version_id)
+    WHERE body.text<>'' AND (strpos(body.text,ch)>0 OR strpos(body.section,ch)>0)
+), positional_weights AS MATERIALIZED (
+    SELECT term,family,0.25*ln((n+1)/(freq+0.5)) AS weight
+    FROM (SELECT term,family,count(*)::float8 freq FROM positional GROUP BY term,family) f
+    CROSS JOIN corpus
+)
+"""
+_HITS = """
+, hits AS (
+    SELECT p.chunk_id,p.tf,w.family,w.weight
+    FROM app.lexical_postings p JOIN weights w ON p.term=w.term
+    JOIN selected USING(generation,version_id)
+    WHERE p.term=ANY(CAST(:terms AS text[]))
+    UNION ALL
+    SELECT chunk_id,1,family,weight FROM positional JOIN positional_weights USING(term,family)
+)
+"""
+_LEXICAL_ORDER = """
+, contributions AS (
+    SELECT h.chunk_id,h.family,max(h.weight*h.tf*2.2 /
+        (h.tf+1.2*(0.25+0.75*l.dl/c.avgdl))) AS contribution
+    FROM hits h JOIN app.lexical_chunks l USING(chunk_id)
+    JOIN active USING(generation) CROSS JOIN corpus c
+    GROUP BY h.chunk_id,h.family
+), ranked AS (
+    SELECT chunk_id,sum(contribution) score FROM contributions GROUP BY chunk_id
+), best AS MATERIALIZED (
+   SELECT body.ordinal,body.version_id,body.id,r.score
+   FROM ranked r JOIN app.knowledge_chunks body ON body.id=r.chunk_id
+   ORDER BY r.score DESC,body.ordinal,body.id LIMIT :lim
+)
+SELECT c.id,b.score,(SELECT generation FROM active)
+FROM best b JOIN visible v USING(version_id)
+JOIN app.knowledge_chunks c ON c.version_id=v.local_version
+    AND c.document_id=v.local_document AND c.ordinal=b.ordinal
+ORDER BY b.score DESC,b.ordinal,b.id
+"""
+
+
+def _lexical_params(base, docs, versions, query, expanded=None):
+    value = normalize(query).strip()
+    if expanded is not None and value != query.casefold().strip():
+        expanded = None
+    weights = query_weights(value, expanded)
+    expression, singles = query_parts(value, expanded)
+    phrases = [p for p in expression.split(" | ") if "<->" in p][:32]
+    # Missing identifiers must still count against coverage. A translation
+    # absent from this corpus, on the other hand, is not an extra constraint.
+    return dict(
+        scope(base, docs, versions),
+        terms=list(weights),
+        families=[_FAMILIES.get(t, t) for t in weights],
+        weights=list(weights.values()),
+        required=[
+            bool(re.fullmatch(r"(?=[a-z0-9]*[0-9])[a-z][a-z0-9]+", t))
+            or t.startswith(("duration_", "range_"))
+            for t in weights
+        ],
+        phrases=phrases,
+        phrase_groups=[_FAMILIES.get(p, p) for p in phrases],
+        singles=[
+            ch
+            for ch in singles
+            if ch not in "的与和是了在及对中有为将从到或后前其用能上"
+        ],
+        generation=None,
+    )
+
+
+def lexical(
+    session,
+    base,
+    query,
+    limit,
+    docs=None,
+    versions=None,
+    *,
+    expanded=None,
+    return_generation=False,
+):
+    empty = ([], None) if return_generation else []
     if docs is None:
         docs = list(
             session.scalars(
@@ -255,74 +340,82 @@ def lexical(session, base, query, limit, docs=None, versions=None, *, expanded=N
                 {"b": str(base)},
             )
         )
-    args = scope(base, docs, versions)
-    # First restrict to the authorized snapshot. Statistics computed from other
-    # libraries would change the ranks when a private document is added.
-    args.update(lim=limit)
-    if not expression:
-        args["single"] = singles
-        stmt = (
-            """SELECT c.id, sum((strpos(body.text,ch)>0)::int+
-                    2*(strpos(body.section,ch)>0)::int) AS score """
-            + SCOPE
-            + """
-                    CROSS JOIN unnest(CAST(:single AS text[])) AS ch """
-            + FILTER
-            + """
-                    AND (strpos(body.text,ch)>0 OR strpos(body.section,ch)>0)
-                    GROUP BY c.id,c.ordinal ORDER BY score DESC,c.ordinal,c.id LIMIT :lim"""
+    if not docs:
+        return empty
+    value = normalize(query).strip(" \t\n?!.,。！？、")
+    if re.fullmatch(r"[\u3400-\u9fff]", value):
+        # The bigram index cannot match one character. Bound the fallback
+        # by the same ACL, snapshot and canonical mapping as multi-term queries.
+        rows = list(
+            session.execute(
+                text(
+                    _VISIBLE
+                    + """
+            SELECT c.id,((strpos(body.text,:ch)>0)::int+
+                2*(strpos(body.section,:ch)>0)::int)::float8 AS score
+            FROM visible v JOIN app.knowledge_chunks body USING(version_id)
+            JOIN app.knowledge_chunks c ON c.version_id=v.local_version
+                AND c.document_id=v.local_document AND c.ordinal=body.ordinal
+            WHERE strpos(body.text,:ch)>0 OR strpos(body.section,:ch)>0
+            ORDER BY score DESC,c.ordinal,body.id LIMIT :lim"""
+                ),
+                dict(scope(base, docs, versions), ch=value, lim=limit),
+            )
         )
-        return list(session.execute(text(stmt), args))
+        return (rows, None) if return_generation else rows
+    args = _lexical_params(base, docs, versions, query, expanded)
+    if not (args["terms"] or args["phrases"] or args["singles"]):
+        return empty
+    args["lim"] = limit
+    rows = session.execute(
+        text(_LEXICAL_SCOPE + _EXTRA + _HITS + _LEXICAL_ORDER), args
+    ).all()
+    matches = [(identifier, score) for identifier, score, _ in rows]
+    return (matches, rows[0][2] if rows else None) if return_generation else matches
 
-    args.update(expression=expression, parts=expression.split(" | "))
-    # GIN is still eligible for candidate selection. Each matched term contributes
-    # once per chunk, with a saturating BM25 frequency and a local rarity factor.
-    # Use byte lengths as a cheap length proxy without retokenizing every chunk.
-    # Repeated section labels alone get half a hit. Bound the length bonus
-    # for short formula fragments. A match in both body and section keeps B.
-    singles_sql = ""
-    if singles:
-        args["single"] = singles
-        singles_sql = """ UNION ALL
-            SELECT id,ordinal,dl,'single:'||ch,
-                   (strpos(body_text,ch)>0)::int+2*(strpos(section,ch)>0)::int
-            FROM visible CROSS JOIN unnest(CAST(:single AS text[])) AS ch
-            WHERE strpos(body_text,ch)>0 OR strpos(section,ch)>0 """
-    stmt = (
-        """WITH visible AS NOT MATERIALIZED (
-          SELECT c.id,c.ordinal,body.id AS source_id,body.text AS body_text,body.section,
-                 (octet_length(body.text)+octet_length(body.section))::float8 AS dl
-          """
-        + SCOPE
-        + FILTER
-        + """
-        ), corpus AS (
-          SELECT count(*) AS n, greatest(1,avg(dl)) AS avgdl FROM visible
-        ), queries AS MATERIALIZED (
-          SELECT part,to_tsquery('simple',part) AS question
-          FROM unnest(CAST(:parts AS text[])) AS part
-        ), candidates AS MATERIALIZED (
-          SELECT v.id,v.ordinal,v.dl,i.terms FROM visible v
-          JOIN app.knowledge_terms i ON i.chunk_id=v.source_id AND i.generation=1
-          WHERE i.terms @@ to_tsquery('simple',:expression)
-        ), frequencies AS (
-          SELECT c.id,c.ordinal,c.dl,q.part,
-                 CASE WHEN ts_filter(c.terms,'{A,C,D}') @@ q.question THEN
-                     ts_rank_cd(ARRAY[0.2,0.2,0.4,1.0]::real[],c.terms,q.question)*5
-                 ELSE 0.5 END AS tf
-          FROM candidates c JOIN queries q ON c.terms @@ q.question
-          """
-        + singles_sql
-        + """
-        ), hits AS (
-          SELECT *,count(*) OVER(PARTITION BY part) AS df FROM frequencies
+
+def lexical_coverage(
+    session, base, query, chunk_ids, docs, versions, *, generation=None
+):
+    """Count each concept once and penalize missing explicit identifiers."""
+    args = _lexical_params(base, docs, versions, query)
+    if not chunk_ids or not (args["terms"] or args["phrases"]):
+        return {}
+    args.update(ids=chunk_ids, generation=generation)
+    return dict(
+        session.execute(
+            text(
+                _LEXICAL_SCOPE
+                + _EXTRA
+                + """
+        , parents AS MATERIALIZED (
+            SELECT c.id local_id,body.id chunk_id,v.version_id
+            FROM visible v JOIN app.knowledge_chunks c ON c.version_id=v.local_version
+                AND c.document_id=v.local_document AND c.id=ANY(:ids)
+            JOIN app.knowledge_chunks body ON body.version_id=v.version_id
+                AND body.ordinal=c.ordinal
+        ), evidence AS (
+            SELECT v.local_id,w.family,w.weight
+            FROM parents v JOIN app.lexical_postings p USING(chunk_id,version_id)
+            JOIN active USING(generation) JOIN weights w ON w.term=p.term
+            WHERE p.term=ANY(CAST(:terms AS text[]))
+            UNION ALL
+            SELECT v.local_id,w.family,w.weight FROM parents v
+            JOIN positional USING(chunk_id) JOIN positional_weights w USING(term,family)
+        ), possible AS (
+            SELECT family,max(weight) weight FROM (
+              SELECT family,weight FROM weights UNION ALL
+              SELECT family,weight FROM positional_weights
+            ) candidates GROUP BY family
         )
-        SELECT id,sum(ln(1+(n-df+0.5)/(df+0.5)) * tf*2.2 /
-                       (tf+1.2*(0.5+0.5*greatest(0.5,dl/avgdl)))) AS score
-        FROM hits CROSS JOIN corpus
-        GROUP BY id,ordinal ORDER BY score DESC,ordinal,id LIMIT :lim"""
+        SELECT local_id,least(1.0,sum(matched)/(SELECT sum(weight) FROM possible))
+        FROM (SELECT local_id,family,max(weight) matched FROM evidence
+              GROUP BY local_id,family) matches GROUP BY local_id
+    """
+            ),
+            args,
+        ).all()
     )
-    return list(session.execute(text(stmt), args))
 
 
 class PgVectorIndex:
@@ -330,12 +423,14 @@ class PgVectorIndex:
         self.repository, self.embedding = repository, embedding
         self.closed = False
         self._task = None
+        self._warming = False
 
     def start(self):
         if self.closed:
             raise RuntimeError("index closed")
 
         if self._task is None:
+            self._warming = callable(getattr(self.embedding, "warmup", None))
             self._task = asyncio.create_task(self._loop(), name="pg-semantic-index")
 
     def _pending(self):
@@ -366,6 +461,16 @@ class PgVectorIndex:
     async def _loop(self):
         import logging
 
+        if self._warming:
+            # Verify and load once, off the event loop and outside any DB session.
+            try:
+                await asyncio.to_thread(self.embedding.warmup)
+            except Exception as error:
+                logging.getLogger(__name__).warning(
+                    "pg_embedding_warmup_failed reason=%s", type(error).__name__
+                )
+            finally:
+                self._warming = False
         while not self.closed:
             try:
                 version = await asyncio.to_thread(self._pending)
@@ -494,6 +599,16 @@ class PgVectorIndex:
         if self.closed:
             raise RuntimeError("index closed")
         await asyncio.to_thread(self.repository.revalidate_snapshot, snapshot)
+        if self._warming and snapshot.get("analysis_depth") == "quick":
+            count = len(snapshot["document_versions"])
+            return [], dict(
+                document_count=count,
+                ready_count=0,
+                searched_count=0,
+                pending_count=count,
+                failed_count=0,
+                reason="model_loading",
+            )
         q = vector(await asyncio.to_thread(self.embedding.embed_query, query))
         return await asyncio.to_thread(self.query, snapshot, q, limit)
 
@@ -513,21 +628,61 @@ class PgVectorIndex:
         )
         with self.repository.sessions() as session:
             self.repository._revalidate(session, snapshot)
-            n = session.scalar(
-                text("SELECT count(DISTINCT v.id)" + SCOPE + PUBLISHED + FILTER), args
-            )
-            hits = session.execute(
+            population = session.execute(
                 text(
-                    """SELECT s.id segment_id, g.id generation_id, c.id parent_chunk_id,
-                  v.id version_id,d.id document_id,s.source_spans_json,body.id canonical,
-                  1-(e.embedding <=> CAST(:q AS public.vector)) score """
+                    """
+                    SELECT count(*), coalesce(sum(vectors),0)::bigint,
+                           count(*) FILTER (WHERE usable > 0), coalesce(sum(actual),0)::bigint,
+                           coalesce(sum(mapped),0)::bigint,coalesce(sum(expected),0)::bigint,
+                           bool_or(actual<>expected) FROM (
+                    SELECT v.id,g.point_count AS expected,count(s.id) AS actual,
+                           count(c.id) AS mapped,count(e.segment_id) AS vectors,
+                           count(c.id) FILTER (WHERE e.segment_id IS NOT NULL) AS usable
+                """
                     + SCOPE
                     + PUBLISHED
                     + """
-                  JOIN app.knowledge_index_segments s ON s.generation_id=g.id AND s.parent_chunk_id=body.id
-                  JOIN app.knowledge_segment_vectors e ON e.segment_id=s.id """
+                    LEFT JOIN app.knowledge_index_segments s ON s.generation_id=g.id
+                    LEFT JOIN app.knowledge_segment_vectors e ON e.segment_id=s.id
+                    LEFT JOIN app.knowledge_chunks body
+                      ON body.id=s.parent_chunk_id AND body.version_id=p.version_id
+                    LEFT JOIN app.knowledge_chunks c ON c.version_id=v.id
+                      AND c.document_id=d.id AND c.ordinal=body.ordinal
+                """
                     + FILTER
-                    + "ORDER BY e.embedding <=> CAST(:q AS public.vector),s.id,c.id LIMIT :lim"
+                    + " GROUP BY v.id, g.point_count) counts"
+                ),
+                args,
+            ).one()
+            published, vectors, n, segments, mapped, expected, inconsistent = population
+            # Exact PG search already visits the authorized segments. Rank the
+            # best valid segment per parent before applying the parent limit.
+            hits = session.execute(
+                text(
+                    """WITH visible AS MATERIALIZED (
+                        SELECT DISTINCT ON (p.version_id) p.version_id AS body_version,
+                               g.id AS generation_id,v.id AS version_id,d.id AS document_id """
+                    + SCOPE
+                    + PUBLISHED
+                    + FILTER
+                    + """ ORDER BY p.version_id,v.id
+                    ), ranked AS (
+                        SELECT s.id segment_id, v.*,s.source_spans_json,c.id AS parent_chunk_id,
+                               s.parent_chunk_id canonical,
+                               e.embedding <=> CAST(:q AS public.vector) AS distance,
+                               row_number() OVER (PARTITION BY c.id
+                                   ORDER BY e.embedding <=> CAST(:q AS public.vector),s.id) AS pos
+                        FROM visible v JOIN app.knowledge_index_segments s
+                          ON s.generation_id=v.generation_id
+                        JOIN app.knowledge_segment_vectors e ON e.segment_id=s.id
+                        JOIN app.knowledge_chunks body
+                          ON body.id=s.parent_chunk_id AND body.version_id=v.body_version
+                        JOIN app.knowledge_chunks c ON c.version_id=v.version_id
+                          AND c.document_id=v.document_id AND c.ordinal=body.ordinal
+                    )
+                    SELECT segment_id,generation_id,parent_chunk_id,version_id,
+                           document_id,source_spans_json,canonical,1-distance AS score
+                    FROM ranked WHERE pos=1 ORDER BY distance,segment_id LIMIT :lim"""
                 ),
                 args,
             ).mappings()
@@ -547,11 +702,21 @@ class PgVectorIndex:
             self.repository._revalidate(session, snapshot)
         coverage = dict(
             document_count=len(sources),
+            published_count=published,
+            vector_count=vectors,
+            expected_segment_count=expected,
+            mapped_segment_count=mapped,
+            segment_count=segments,
+            parent_count=len(result),
             ready_count=n,
             searched_count=n,
             pending_count=len(sources) - n,
             failed_count=0,
         )
-        if n < len(sources):
+        if mapped < segments:
+            coverage["reason"] = "mapping_missing"
+        elif inconsistent or n < published or vectors < segments:
+            coverage["reason"] = "vectors_missing"
+        elif n < len(sources):
             coverage["reason"] = "index_building"
         return result, coverage

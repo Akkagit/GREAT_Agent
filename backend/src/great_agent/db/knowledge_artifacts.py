@@ -14,6 +14,7 @@ from great_agent.db.knowledge_models import (
     KnowledgePageModel as Page, KnowledgeVersionModel as Version,
 )
 from great_agent.knowledge.parsers import CHUNKER_VERSION, TARGET_TOKENS, OVERLAP_TOKENS
+from great_agent.knowledge.structured_chunks import STRUCTURED_CHUNKER_VERSION
 
 CHUNK_OPTIONS = ("chunker_version", "target_estimated_tokens", "overlap_estimated_tokens")
 FTS_VERSION = "fts5-unicode61-text-section-v1"
@@ -28,6 +29,10 @@ def processing_keys(blob_sha, descriptor):
     config = dict(descriptor["config"])
     chunker = {key: config.pop(key, default) for key, default in
                zip(CHUNK_OPTIONS, (CHUNKER_VERSION, TARGET_TOKENS, OVERLAP_TOKENS))}
+    if chunker["chunker_version"] == STRUCTURED_CHUNKER_VERSION:
+        # V3 stores chunk offsets on immutable elements. A different window
+        # cannot share the old extraction without retaining stale offsets.
+        config["chunk_spans"] = chunker
     parse_key = digest([blob_sha, {**descriptor, "config": config}])
     chunk_key = digest([parse_key, chunker])
     return parse_key, chunk_key, digest([chunk_key, FTS_VERSION])
@@ -51,14 +56,23 @@ def result_hashes(parsed):
 
 def rechunk(parsed, config):
     from great_agent.knowledge.parsers import chunk_elements
+    from great_agent.knowledge.structured_chunks import chunk_pdf_elements
     from great_agent.knowledge.types import Element as ParsedElement
-    if config.get("chunker_version", CHUNKER_VERSION) != CHUNKER_VERSION:
+    version = config.get("chunker_version", CHUNKER_VERSION)
+    if version not in (CHUNKER_VERSION, STRUCTURED_CHUNKER_VERSION):
         raise ValueError("unsupported chunking version")
+    if parsed["parser"]["config"].get("chunker_version", CHUNKER_VERSION) != version:
+        raise ValueError("changing PDF pipeline requires a fresh extraction")
     target = config.get("target_estimated_tokens", TARGET_TOKENS)
     overlap = config.get("overlap_estimated_tokens", OVERLAP_TOKENS)
     if type(target) is not int or type(overlap) is not int or target < 1 or overlap < 0:
         raise ValueError("invalid chunking configuration")
-    chunks = chunk_elements([ParsedElement.model_validate(e) for e in parsed["elements"]], target, overlap)
+    elements = [ParsedElement.model_validate(e) for e in parsed["elements"]]
+    if version == STRUCTURED_CHUNKER_VERSION:
+        chunks = chunk_pdf_elements(elements, target, overlap)
+        parsed = {**parsed, "elements": [e.model_dump(mode="json") for e in elements]}
+    else:
+        chunks = chunk_elements(elements, target, overlap)
     parser = {**parsed["parser"], "config": {**parsed["parser"]["config"],
               **{key: config[key] for key in CHUNK_OPTIONS if key in config}}}
     return {**parsed, "parser": parser, "chunks": [chunk.model_dump(mode="json") for chunk in chunks]}

@@ -23,7 +23,7 @@ def test_actual_parser_emits_original_pdf_transform(case):
     assert parsed.pages[0].width==case['page_width']
     assert parsed.pages[0].height==case['page_height']
     assert list(parsed.elements[0].locations[0].bbox)==pytest.approx(case['bbox'])
-    assert parsed.parser.config['page_coordinate_version']=='pdfplumber-media-1'
+    assert parsed.parser.config['page_coordinate_version']=='pdfplumber-media-3'
 
 
 @pytest.mark.asyncio

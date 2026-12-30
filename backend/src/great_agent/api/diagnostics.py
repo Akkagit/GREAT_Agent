@@ -26,7 +26,8 @@ def diagnostics(services):
             engine.great_database.check()
             if engine.great_database._role is None:
                 raise RuntimeError("missing API owner")
-            result['schema'] = {'ready': True, 'revision': 'pg_0001'}
+            from great_agent.pg.lexical_index import REVISION
+            result['schema'] = {'ready': True, 'revision': REVISION}
             result['worker'] = {'ready': False,'reason':'solver_disabled'}
         else:
             require_runtime_schema(engine)

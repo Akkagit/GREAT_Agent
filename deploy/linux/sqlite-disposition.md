@@ -24,7 +24,7 @@
 | `db/file_display_titles.py` | 使用 PG 已建结构，保留本机旧版兼容判断。 |
 | `db/knowledge_artifacts.py` | 区分 PG 与 SQLite 的语句和正文来源。 |
 | `db/knowledge_chat_repository.py` | 新请求身份映射，PG 候选检索限定快照。 |
-| `db/knowledge_models.py` | 复用业务模型，PG 的物理结构取自 pg_0001.sql，不用 create_all。 |
+| `db/knowledge_models.py` | 复用业务模型，PG 的物理结构取自 pg_0001.sql 和 pg_0002.sql，词法统计由规范正文回填。 |
 | `db/knowledge_repository.py` | PG 查找词法和正文，单独处理新切片和写入。 |
 | `db/knowledge_schema.py` | PG 跳过旧 FTS 虚表初始化，改用 GIN 与发布记录。 |
 | `db/knowledge_translation_repository.py` | 按数据库选择冲突插入方言。 |

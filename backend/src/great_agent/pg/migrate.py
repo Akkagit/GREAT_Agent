@@ -16,6 +16,15 @@ import psycopg
 from psycopg.rows import dict_row
 
 from .identity import join_identity, split_identity
+from .lexical_index import (
+    REVISION,
+    activate_lexical,
+    bootstrap_lexical,
+    prune_lexical,
+    rebuild_lexical,
+    rebuild_phrases,
+    verify_lexical,
+)
 from .snapshot import SOURCES, digest, readonly
 
 HERE = Path(__file__).parent
@@ -344,6 +353,7 @@ def load(db, args, rows, sequences):
         "missing vector",
     )
     db.execute((HERE / "pg_0001.sql").read_text("utf-8"))
+    db.execute((HERE / "pg_0002.sql").read_text("utf-8"))
     db.execute(
         "INSERT INTO ops.site VALUES (true,%s,%s,false)", (args.site, args.batch)
     )
@@ -380,12 +390,25 @@ def load(db, args, rows, sequences):
                     (full(t), k, max(1, high), high > 0),
                 )
     verify(db, rows)
+    print(json.dumps(bootstrap_lexical(db)))
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=["preflight", "import-sqlite", "verify", "reindex"]
+        "action",
+        choices=[
+            "preflight",
+            "import-sqlite",
+            "verify",
+            "reindex",
+            "verify-lexical",
+            "reindex-lexical",
+            "activate-lexical",
+            "reindex-phrases",
+            "prune-lexical",
+            "verify-archive",
+        ],
     )
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--source-runs")
@@ -396,7 +419,12 @@ def main():
     parser.add_argument("--batch", required=True)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--tokenizer", type=Path)
+    parser.add_argument("--generation", type=int)
     args = parser.parse_args()
+    if (args.action in {"activate-lexical", "prune-lexical"}) != (
+        args.generation is not None
+    ):
+        parser.error("--generation is required for activation and pruning only")
     rows = None
     if args.snapshot:
         require(
@@ -409,8 +437,12 @@ def main():
         return
     with psycopg.connect(row_factory=dict_row) as db:
         require(
-            db.info.dbname == args.database and db.info.server_version // 10000 == 18,
-            "wrong database",
+            db.info.dbname == args.database
+            and db.info.server_version // 10000 == 18
+            and db.execute(
+                "SELECT inet_server_addr() IS NULL AS local_socket"
+            ).fetchone()["local_socket"],
+            "wrong local database",
         )
         db.execute("SET LOCAL TIME ZONE 'UTC'")
         if args.action == "import-sqlite":
@@ -419,14 +451,29 @@ def main():
             return
         require(
             db.execute(
-                "SELECT 1 FROM ops.site WHERE site=%s AND batch=%s AND NOT writable",
-                (args.site, args.batch),
+                """SELECT 1 FROM ops.site WHERE site=%s AND batch=%s AND NOT writable
+                   AND (SELECT version_num FROM ops.alembic_version)=%s FOR SHARE""",
+                (args.site, args.batch, REVISION),
             ).fetchone(),
-            "not offline batch",
+            "wrong revision or not offline batch",
         )
         if args.action == "verify":
             verify(db, rows)
-        else:
+            print(json.dumps(verify_lexical(db)))
+        elif args.action == "verify-lexical":
+            print(json.dumps(verify_lexical(db)))
+        elif args.action == "verify-archive":
+            print(json.dumps(verify_lexical(db, retained=True)))
+        elif args.action == "reindex-phrases":
+            print(json.dumps(rebuild_phrases(db)))
+        elif args.action == "prune-lexical":
+            print(json.dumps(prune_lexical(db, args.generation)))
+        elif args.action == "reindex-lexical":
+            print(json.dumps(rebuild_lexical(db)))
+        elif args.action == "activate-lexical":
+            print(json.dumps(activate_lexical(db, args.generation)))
+        elif args.action == "reindex":
+            verify_lexical(db)
             db.commit()
             from great_agent.knowledge.embedding import OnnxE5Embedding
 

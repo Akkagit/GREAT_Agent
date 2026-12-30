@@ -36,10 +36,43 @@ EOF
 pg_ctl -D "$work/cluster" -l "$work/db.log" -w start >/dev/null
 createdb "$PGDATABASE"
 sql(){ psql -XqAt -v ON_ERROR_STOP=1 "$@"; }
+(
+  export PGDATABASE=great_lab_empty
+  createdb "$PGDATABASE"
+  sql -c 'CREATE EXTENSION vector'
+  alembic -c backend/alembic_pg.ini -x database="$PGDATABASE" upgrade head
+  test "$(sql -c 'SELECT version_num FROM ops.alembic_version')" = pg_0002
+  test "$(sql -c 'SELECT generation FROM app.lexical_state')" = 1
+)
 sql -c 'CREATE EXTENSION vector'
 sql -f backend/src/great_agent/pg/pg_0001.sql
 python -I -B "$scripts/check_pg.py" seed
+alembic -c backend/alembic_pg.ini -x database="$PGDATABASE" upgrade head
+alembic -c backend/alembic_pg.ini -x database="$PGDATABASE" upgrade head
+lexical() {
+  python -I -B -m great_agent.pg.migrate "$@" --database "$PGDATABASE" \
+    --site "$EXPECTED_SITE" --batch "$EXPECTED_BATCH"
+}
+test "$(sql -c 'SELECT count(*) FROM app.lexical_chunks WHERE generation=1')" = 30
 sql -f "$scripts/roles.sql"
+lexical verify-lexical
+lexical reindex-lexical
+python -I -B "$scripts/check_pg.py" lexical
+sql -c "DELETE FROM app.knowledge_terms WHERE chunk_id='0'"
+if lexical verify-lexical >"$work/missing.log" 2>&1; then exit 1; fi
+lexical reindex-phrases
+test "$(sql -c 'SELECT count(*) FROM app.knowledge_terms')" = 30
+test "$(sql -c 'SELECT count(*) FROM app.knowledge_segment_vectors')" = 0
+lexical reindex-lexical
+lexical reindex-lexical
+test "$(sql -c 'SELECT count(*) FROM app.lexical_generations')" = 4
+sql -c "SELECT pg_total_relation_size('app.lexical_postings'), count(*) FROM app.lexical_postings"
+lexical activate-lexical --generation 1
+if lexical prune-lexical --generation 1 >"$work/prune.log" 2>&1; then exit 1; fi
+lexical prune-lexical --generation 2
+test "$(sql -c 'SELECT count(*) FROM app.lexical_generations')" = 2
+sql -c "SELECT pg_total_relation_size('app.lexical_postings'), count(*) FROM app.lexical_postings"
+test "$(sql -c 'SELECT generation FROM app.lexical_state')" = 1
 reader_check(){
   if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     # Only synthetic trees are traversable. Socket, database, model and keys stay private.
@@ -49,6 +82,7 @@ reader_check(){
   fi
 }
 sql -c 'UPDATE ops.site SET writable=true'
+if lexical reindex-lexical >/dev/null 2>&1; then exit 1; fi
 python -I -B "$scripts/check_pg.py" verify
 sql -c 'UPDATE ops.site SET writable=false'
 install -m 0644 "$scripts/backup_manifest.py" "$work/backup_manifest.py"
@@ -82,6 +116,23 @@ reject
 mv -- "$work/removed" "$INSTANCE/runs"
 backup "$work/ok.gpg"
 if backup "$work/ok.gpg" 2>/dev/null; then exit 1; fi
+sha256sum "$work/ok.gpg" >"$work/previous.sha256"
+sql -c "UPDATE app.lexical_df SET df=df+1 WHERE generation=1 AND (version_id,term)=
+    (SELECT version_id,term FROM app.lexical_df WHERE generation=1 ORDER BY version_id,term LIMIT 1)"
+reject
+sql -c "UPDATE app.lexical_df SET df=df-1 WHERE generation=1 AND (version_id,term)=
+    (SELECT version_id,term FROM app.lexical_df WHERE generation=1 ORDER BY version_id,term LIMIT 1)"
+sql -c "UPDATE app.lexical_postings SET tf=tf+1 WHERE generation=2"
+reject
+sql -c "UPDATE app.lexical_postings SET tf=tf-1 WHERE generation=2"
+sql -c "DELETE FROM app.knowledge_terms WHERE chunk_id='0'"
+reject
+lexical reindex-phrases
+sql -c 'REVOKE SELECT ON app.lexical_df FROM great_backup'
+reject
+sql -f "$scripts/roles.sql"
+lexical verify-archive
+sha256sum --check "$work/previous.sha256"
 printf 'missing files, same-length corruption, links, overwrite and missing root rejected\n'
 export PGDATABASE=great_lab_recovered INSTANCE="$work/recovered"
 createdb "$PGDATABASE"
@@ -93,9 +144,15 @@ bash "$scripts/restore.sh" "$work/ok.gpg"
 reader_check restored
 test "$(sql -c 'SELECT writable FROM ops.site')" = f
 test "$(sql -c 'SET ROLE great_api; SELECT count(*) FROM app.knowledge_chunks')" = 30
+test "$(sql -c 'SET ROLE great_api; SELECT generation FROM app.lexical_state')" = 1
+test "$(sql -c 'SET ROLE great_backup; SELECT count(*) FROM app.lexical_chunks')" = 60
+if sql -c 'SET ROLE great_api; UPDATE app.lexical_state SET generation=2' 2>/dev/null; then exit 1; fi
+if sql -c 'SET ROLE great_api; DELETE FROM app.lexical_postings' 2>/dev/null; then exit 1; fi
+if sql -c 'SET ROLE great_backup; DELETE FROM app.lexical_df' 2>/dev/null; then exit 1; fi
 if sql -c 'SET ROLE great_api; UPDATE ops.site SET writable=true' 2>/dev/null; then exit 1; fi
 if sql -c 'SET ROLE great_backup; DELETE FROM app.knowledge_chunks' 2>/dev/null; then exit 1; fi
 test "$(sql -c 'SET ROLE great_backup; SELECT count(*) FROM app.knowledge_chunks')" = 30
 test -O "$INSTANCE/runs/new.log"
 cmp "$work/instance/runs/new.log" "$INSTANCE/runs/new.log"
 echo "restore permissions, key references, site and file checks OK"
+PGDATABASE=great_lab_ci python -I -B "$scripts/check_pg.py" lexical-race

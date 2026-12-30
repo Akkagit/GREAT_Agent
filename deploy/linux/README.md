@@ -30,15 +30,61 @@ run_migration() {
 run_migration preflight
 python deploy/linux/instance_files.py stage "$SNAP" "$INSTANCE"
 run_migration import-sqlite
+# 仅在需要 E5 向量时执行。短语索引随导入完成。
 run_migration reindex
 run_migration verify
 python deploy/linux/instance_files.py verify "$SNAP" "$INSTANCE"
 alembic -c backend/alembic_pg.ini -x database="$PGDATABASE" current
 ```
 
-导入仅接收 SQLite 版本 `0014`。每次重试用另一空库和新目录。导入事务直接执行 `pg_0001.sql` 和版本登记。若单独验证空结构，在另一只装有 vector 的 PG 18 空库运行 `alembic -c backend/alembic_pg.ini -x database="$PGDATABASE" upgrade head`，切勿对待导入库预先建表。Alembic 使用 `ops.alembic_version`，不提供删除式降级。旧 SQLite 保留本机维护链。迁移文件的对应关系见 [SQLite 清单](sqlite-disposition.md)。
+导入仅接收 SQLite 版本 `0014`。每次重试用另一空库和新目录。导入事务依次执行 `pg_0001.sql`、`pg_0002.sql`，登记版本并回填首代词法索引。若单独验证空结构，在另一只装有 vector 的 PG 18 空库运行 `alembic -c backend/alembic_pg.ini -x database="$PGDATABASE" upgrade head`，切勿对待导入库预先建表。Alembic 使用 `ops.alembic_version`，不提供删除式降级。旧 SQLite 保留本机维护链。迁移文件的对应关系见 [SQLite 清单](sqlite-disposition.md)。
 
 `verify` 只用于未放写的原始批次。核对许可、用量、引用、历史请求、原件、技能归档、日志和结果文件后，保留离线库。单独核对共享库的具体 ID、账号权限和所有在途调用。批次中未决科研费用保持冻结，旧登录和配对需重新建立。不得将未确认结果解释成可以重发。手机号标识密钥只在有权限的 Windows 源端比对。受 DPAPI 保护的旧外部凭据须另行授权重绑。
+
+## 已有 PG 库的升级与词法回退
+
+先停止 API、排空写入并关闭 `ops.site.writable`。用旧发布物保存并验证升级前备份。在隔离克隆上以数据库所有者运行下列命令，`PGDATABASE`、`PGHOST`、`BATCH` 和站点须与目标一致。预留新旧两代倒排、WAL 和临时排序空间。
+
+```bash
+lexical() {
+  python -I -B -m great_agent.pg.migrate "$@" --database "$PGDATABASE" --site lab --batch "$BATCH"
+}
+alembic -c backend/alembic_pg.ini -x database="$PGDATABASE" upgrade head
+psql -X -v ON_ERROR_STOP=1 -f deploy/linux/roles.sql
+lexical verify-lexical
+```
+
+升级在同一事务内从旧库所有非空规范正文回填倒排和短语索引。导入和升级都以章节与正文为依据，逐版本分批重算词项、词频、文档长度、文档频率及带位置和权重的短语向量。同步验证本地证据版本、文档、序号和规范块的对应关系。空文本和合法零词块单列统计。升级保留原解析、共享映射和 E5 向量。初次从 SQLite 导入时，启用向量检索还需执行上文的 `reindex` 并单独核对向量覆盖。
+
+已部署库先执行 `roles.sql`。需要单独修复短语时，停写后运行 `lexical reindex-phrases`，再运行 `lexical verify-lexical`。整个短语重建只用本地正文和 PG，失败时回滚。API 启动及切代后按数据库、代次和分析器共享一次覆盖检查。常规就绪请求只复核结构、状态和权限。部署和备份前须执行离线深检。
+
+以后仅重建词法统计时，在相同的离线条件下先用 `lexical verify-lexical` 记录活动代次，再执行 `lexical reindex-lexical`。重建在提交前补齐并发发布的完整版本。需要回退时，用 `lexical activate-lexical --generation "$PREVIOUS_GENERATION"` 指定记录的旧代次。该操作会补齐后来发布的正文，拒绝不兼容的分词器或统计不一致的代次。两种操作都保留上一代，均无需启动 E5。完成后运行 `lexical verify-lexical` 并复核权限和检索结果。恢复旧版 `pg_0001` 备份时使用与备份匹配的旧发布物和空库，验证成功后再按上述步骤升级。
+
+### 保留可回退的代次
+
+每次重建都会增加一整代索引。先记录 `SELECT generation,analyzer,created_at FROM app.lexical_generations ORDER BY generation` 的输出，确认活动代和待保留的回退代。停写并保留独立的已验证备份后，运行 `lexical prune-lexical --generation "$PREVIOUS_GENERATION"`。该命令补齐并核验回退代，核验活动代，删除两者以外的全部代次。若两代相同、权限失效或校验失败，清理整体回滚。用 `lexical verify-archive` 复核保留代次。可用 `pg_total_relation_size('app.lexical_postings')` 和各代行数估算空间，删除后物理页面通常留给 PG 重用。
+
+### 在 pg_0002 上切换检索版本
+
+服务器环境变量 `GREAT_AGENT_RETRIEVAL_PROFILE` 可设为 `v2` 或 `v3`。未设置或值无法识别时按 `v2` 处理。请在 Alembic、迁移命令、API 和 worker 中使用同一份发布物和相同配置。下文的 `export` 只影响当前终端，服务环境需单独配置并重启。
+
+词法代次独立于 PDF 版面设置。S3.2 在 Alembic 首次升级、SQLite 导入和 `reindex-lexical` 时默认创建 `bm25-v4`。旧代保留原有分词、长度和统计定义，发布仍按活动代写入。`GREAT_AGENT_LEXICAL_ANALYZER` 只影响新代，在需要重建历史分析器时可明确指定 `bm25-v2` 或 `bm25-v3`。不支持的值会被拒绝。构建配置不会改写历史迁移。
+
+在已有 `pg_0002` 库升级时，先按上节流程停写、备份并核验站点。使用兼容三代分析器的发布物。记录旧代编号并将以下命令的输出保留在本地。
+
+```bash
+lexical verify-lexical
+PREVIOUS_GENERATION=$(psql -XAt -v ON_ERROR_STOP=1 -c 'SELECT generation FROM app.lexical_state WHERE singleton')
+test -n "$PREVIOUS_GENERATION"
+printf 'previous generation = %s\n' "$PREVIOUS_GENERATION"
+GREAT_AGENT_LEXICAL_ANALYZER=bm25-v4 lexical reindex-lexical
+lexical verify-lexical
+psql -X -v ON_ERROR_STOP=1 -c 'SELECT generation,analyzer FROM app.lexical_state JOIN app.lexical_generations USING (generation)'
+```
+
+回退时停写，使用同一份新发布物。若存在保留的旧代，可执行 `lexical activate-lexical --generation "$PREVIOUS_GENERATION"` 并运行 `lexical verify-lexical`。若没有旧代，可按需执行 `GREAT_AGENT_LEXICAL_ANALYZER=bm25-v2 lexical reindex-lexical` 再校验。切换代次不会回退查询代码、解析结构、向量或业务写入。切回旧版应用与归档需另用匹配的发布包和新库。
+
+切换词法代次不会重算 E5，也不会改变已有正文。旧 PDF 要应用 V3 版面解析和结构切片，须在 V3 配置下重新解析并发布新文档版本。回退词法代次也不会撤销已发布的新切片。旧会话继续绑定原版本。
 
 ## 仅在一次性克隆上运行
 
@@ -71,7 +117,18 @@ python deploy/linux/check_mixed.py "$LAB_CONFIG" --seconds 60 --repeats 1 --larg
 
 单文献对照要求标注文件的 `document_sha256` 唯一对应已授权的共享文献，`cases` 至少 30 项，各含唯一 `id`、`query` 和正确片段的 `expected` 序号数组（从 0 起）。可用 `critical=true` 标记关键题。脚本核对两端版本、片段 ID、序号、原文与章节，在临时 SQLite 副本重建 Qdrant。报告中 `rank` 为正确证据在前五条中的首个排名，0 表示未命中。比较 SQLite FTS5 与 PG 词法、旧混合与 PG 混合。任一混合通道降级、命中数下降或关键题在 PG 漏检均失败。真实标注和报告保存在项目外的私有目录。合成样例与自动拟题不代替人工审定。
 
-PG 检索沿用既有的技术词表，额外识别中英文 GNSS 表达和连续短语。单个汉字通过原有文献、版本、权限过滤后匹配正文或章节，每次最多 4 个不同单字。候选使用原索引，按当前允许范围的逆文档频率和饱和词频计分，以字节长度近似文段长度。重复章节标签单独命中时降权。原有 RRF 参数 60 和旧 SQLite 流程保持不变。单字扫描和按范围计算统计量仍需在更大语料上测开销。科研执行保持暂停。
+PG 使用授权范围内的 BM25。V4 以正文和章节的词元、中文二元组计长，编号和同义词不额外增加长度。按同义组取最高贡献，保留精确缩写及英文邻接短语，覆盖率对显式缺失编号扣分。单字带句尾标点仍可查找，混合查询最多补充四个孤立汉字，排除常见虚词。纯单字使用独立位置扫描。向量先映射并按父片取最佳段，再截前 20。RRF 常数为 60，词法相对分上限 0.6，覆盖率贡献上限 0.2。单个、同分和微差候选不再获得满额相对分。报告区分发布数、应有段数、实际向量、有效父片和是否真正融合。对照时可附加 `--baseline "$OLD_REPORT"`，脚本同时核对旧报告的 SQLite 对照和两个 PG 前五命中总数，列出退化题号。
+
+### S3.2 发布与重试演练
+
+解析结果发布在一个事务中先写入不可见的数据，临近提交才取得 writer 锁并复验所有权、来源与活动版本。暂时性数据库异常按约 1、4、16 秒退避，最多额外三次。已知失败会记录，提交结果未知先查状态。重试检查点保存在实例 staging，绑定作业、原件摘要、解析配置和结果。备份前应等待带检查点的重试结束。未结检查点或损坏的重试元数据会阻止生成可用归档。不要手工调整重试字段或复制暂存结果。
+
+以下压测仅适用于预置有已发布共享 GNSS 文献、无在途任务的专用 `great_lab_publish_*` 克隆。脚本将写入临时用户和仅含测试元数据的作业，不能用该库制备备份或上线。每一档均从原始只读库另建克隆，更新配置和环境变量，各跑三轮。0 表示重放块数最多的共享版本。压测结束后关闭克隆写入并销毁专用实例。
+
+```bash
+python -I -B deploy/linux/check_publication.py "$LAB_CONFIG" --clients 5 --sizes 0 240 510 900
+python -I -B deploy/linux/check_publication.py "$OTHER_LAB_CONFIG" --clients 10 --sizes 0 240 510 900
+```
 
 混合负载使用进程内 ASGI、桌面续期、真实 PDF 子进程裁剪和本地向量重建。默认对小文献反复发布，`--largest` 改测最大点数文献。每轮各跑一次单用户和 5 并发，另跑最多 60 秒的 10 并发压力档。不要把这些延时当作公网 SLA。管理员可从 `/api/v1/diagnostics` 的 `pg_locks` 读取进程内计数。p95 和最大值仅取每类最近 512 个样本，毫秒计。`wait` 表示取锁耗时，`until_checkin` 从拿锁量到连接归还，包含提交和池操作。`writer.busy` 与 `pool.timeout` 要分别检查。索引发布按版本复核原发布指针及正文，竞争失败会整体回滚。账号转交、权限变更和设备操作仍按原事务顺序执行。写锁等待超时仍为 2 秒。
 
@@ -97,6 +154,8 @@ export GREAT_API_USER=great-api GREAT_BACKUP_READER=great-backup
 PGUSER=great_backup bash "$RELEASE/deploy/linux/offline-backup.sh" "$BACKUP_ARCHIVE"
 ```
 
+备份在确认无其他客户端后，以 `great_backup` 开启只读、可重复读事务，核验 API 和备份权限、活动代、全部历史代的现有版本、短语和文件引用。通过后导出同一快照交给 `pg_dump --snapshot`，保持导出事务直到转储结束。事务结束后再核对文件和数据库摘要。任何环节失败都不发布归档，保留上一份备份。旧代允许尚未补入切代后才发布的文档，重新激活时会先补齐。
+
 恢复使用独立的数据库所有者连接，须能安装 vector 扩展。文件操作以目标 API 用户或受控恢复管理员执行。恢复时只向该进程临时提供所需凭据，禁止把所有者凭据放进 API 服务环境。目标目录必须不存在，父目录必须存在且可信。两个普通数据库角色须预先存在。保留维护状态。
 
 ```bash
@@ -113,4 +172,4 @@ run_migration verify
 
 恢复前校验归档格式、站点、批次、密钥版本、发布与模型摘要、转储和文件清单。数据库在单事务中还原，保持 `writable=false`。随后对实际目标文件重新比对数据库引用，交接文件属主和 ACL，自动执行 `roles.sql` 并检查权限。单独实测 API 能读业务表且不能改 `ops.site`、备份用户能读取却不能改业务数据。任何失败均隔离新库和目录，不覆盖原库，不重用半成品，不自动重发外部操作。
 
-新归档使用格式 2。旧归档须用匹配的旧发布物离线恢复，独立核对完整快照、补授权后再生成新格式。归档不含完整发布物、模型本体或密钥。另存可信的源提交、发布物、构建依赖和工具链版本、`release.sha256`、模型和独立密钥。目标机可以重新构建，必须通过原清单摘要和逐文件校验。清单不覆盖全部系统库与解释器，迁移时不要直接复制含绝对路径的虚拟环境。异机复建和业务放写仍需单独验收。
+新归档使用格式 3。还原后在交接文件和授权前执行 `verify-archive`，从正文再次独立核验。旧归档须用匹配的旧发布物离线恢复，独立核对完整快照、补授权后再生成新格式。归档不含完整发布物、模型本体或密钥。另存可信的源提交、发布物、构建依赖和工具链版本、`release.sha256`、模型和独立密钥。目标机可以重新构建，必须通过原清单摘要和逐文件校验。清单不覆盖全部系统库与解释器，迁移时不要直接复制含绝对路径的虚拟环境。异机复建和业务放写仍需单独验收。

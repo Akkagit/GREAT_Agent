@@ -6,9 +6,13 @@ from itertools import islice
 import math
 import os
 import re
+import unicodedata
 from pathlib import Path
 from statistics import median
 
+from great_agent.knowledge.pdf_layout import PDF_LAYOUT_VERSION, layout_page
+from great_agent.knowledge.retrieval_profile import use_v3
+from great_agent.knowledge.structured_chunks import STRUCTURED_CHUNKER_VERSION, chunk_pdf_elements
 from great_agent.knowledge.types import (
     Chunk, Element, Location, MAX_DOCUMENT_PAGES, MAX_SOURCE_BYTES,
     Page, ParsedDocument, ParserInfo,
@@ -16,6 +20,7 @@ from great_agent.knowledge.types import (
 
 
 CHUNKER_VERSION = "paragraph-1"
+PDF_PAGE_COORDINATE_VERSION = "pdfplumber-media-3"
 PUBLISHER_TERMS_FILTER_VERSION = "last-page-title-publisher-1"
 TARGET_TOKENS = 700
 OVERLAP_TOKENS = 100
@@ -141,10 +146,37 @@ def chunk_elements(elements: list[Element], target=TARGET_TOKENS, overlap_limit=
     return chunks
 
 
-def _parser_info(name: str, version: str, **config) -> ParserInfo:
-    return ParserInfo(name=name, version=version, config={"chunker_version": CHUNKER_VERSION,
-        "target_estimated_tokens": TARGET_TOKENS, "overlap_estimated_tokens": OVERLAP_TOKENS,
-        "bbox_coordinates": "pdf_points_top_left", **config})
+def chunk_config(*, v3: bool) -> dict:
+    """Keep worker metadata and the preflight cache descriptor in sync."""
+    return {"chunker_version": STRUCTURED_CHUNKER_VERSION if v3 else CHUNKER_VERSION,
+            "target_estimated_tokens": TARGET_TOKENS, "overlap_estimated_tokens": OVERLAP_TOKENS,
+            "bbox_coordinates": "pdf_points_top_left"}
+
+
+def element_config(name: str, *, v3: bool) -> dict:
+    # Structured chunk spans are part of stored elements, including Docling's.
+    if name == "docling" and v3:
+        return {"docling_element_version": "chunk-spans-1"}
+    if name != "pdfplumber":
+        return {}
+    config = {"page_coordinate_version": PDF_PAGE_COORDINATE_VERSION}
+    if v3:
+        config["layout_version"] = PDF_LAYOUT_VERSION
+    config["equation_region_version"] = "numbered-formula-region-1"
+    return config
+
+
+def _parser_info(name: str, version: str, *, v3: bool = False, **config) -> ParserInfo:
+    if name in {"pdfplumber", "docling"}:
+        config.update(element_config(name, v3=v3))
+        config["publisher_terms_filter_version"] = PUBLISHER_TERMS_FILTER_VERSION
+    return ParserInfo(name=name, version=version, config={**chunk_config(v3=v3), **config})
+
+
+def _chunk_pdf(elements: list[Element], *, v3: bool) -> list[Chunk]:
+    if v3:
+        return chunk_pdf_elements(elements, TARGET_TOKENS, OVERLAP_TOKENS)
+    return chunk_elements(elements)
 
 
 def _formula(text: str) -> bool:
@@ -211,10 +243,89 @@ def _parse_text(source: Path, media_type: str) -> ParsedDocument:
         warnings=list(dict.fromkeys(warnings)))
 
 
-def _box(box, page) -> tuple[float, float, float, float]:
-    x0, y0, x1, y1 = [float(value) for value in box]
-    left, top = page.bbox[:2]
-    return (max(0, x0 - left), max(0, y0 - top), min(page.width, x1 - left), min(page.height, y1 - top))
+def _display_bounds(page):
+    """Intersect CropBox and MediaBox in the same rotated frame as pdfplumber glyphs."""
+    left, top, right, bottom = page.bbox
+    if not all(map(math.isfinite, page.bbox)) or left >= right or top >= bottom:
+        raise ValueError("invalid PDF page bounds")
+    crop = getattr(getattr(page, "page_obj", None), "cropbox", None)
+    if not crop:
+        return page.bbox
+    transform = _page_geometry(page).get("to_pdf_transform")
+    if not transform:
+        return page.bbox
+    # The linear part is orthogonal, so its inverse is its transpose.
+    a, b, c, d, e, f = transform
+    x0, y0, x1, y1 = map(float, crop)
+    if not all(map(math.isfinite, (x0, y0, x1, y1))):
+        raise ValueError("invalid PDF crop bounds")
+    xs, ys = zip(*((left + a * (x-e) + b * (y-f), top + c * (x-e) + d * (y-f))
+                   for x, y in ((x0, y0), (x1, y1))))
+    bounds = max(left, min(xs)), max(top, min(ys)), min(right, max(xs)), min(bottom, max(ys))
+    # A disjoint or empty CropBox is ignored by the preview renderer.
+    return bounds if bounds[0] < bounds[2] and bounds[1] < bounds[3] else page.bbox
+
+
+def _visible_page(page):
+    """Filter before grouping. Keep native page geometry for all stored locations."""
+    left, top, right, bottom = bounds = _display_bounds(page)
+    issues = set()
+
+    def visible(obj):
+        try:
+            x0, y0, x1, y1 = obj["x0"], obj["top"], obj["x1"], obj["bottom"]
+            kind = obj["object_type"]
+            valid = all(map(math.isfinite, (x0, y0, x1, y1))) and x0 <= x1 and y0 <= y1
+            if kind == "char":
+                valid = (valid and isinstance(obj["text"], str) and math.isfinite(obj["size"])
+                         and isinstance(obj["fontname"], str) and "upright" in obj
+                         and math.isfinite(obj["doctop"]))
+        except (KeyError, TypeError, OverflowError):
+            valid = False
+        if not valid:
+            issues.add("malformed")
+            return False
+        w = min(right, x1) - max(left, x0)
+        h = min(bottom, y1) - max(top, y0)
+        # Vertical and horizontal strokes are valid table separators.
+        if kind in {"line", "curve", "rect"}:
+            return w >= 0 and h >= 0 and (w > 0 or h > 0)
+        if kind == "char":
+            text = obj["text"]
+            # Marks can have zero advance, including along y on rotated pages.
+            if (x0 == x1 or y0 == y1) and text and all(unicodedata.category(ch).startswith("M") for ch in text):
+                return (x0 == x1 and left <= x0 < right and h > 0
+                        or y0 == y1 and top <= y0 < bottom and w > 0)
+            if (x0 < left or x1 > right or y0 < top or y1 > bottom) and re.search(r"[\d.%+−\-⁰¹²³⁴⁵⁶⁷⁸⁹⁻]", text):
+                # A fully clipped sign just before the visible digits is as risky
+                # as a partially clipped decimal. Never reinsert hidden text.
+                if h > 0 and x0 < left <= x1 + 2:
+                    issues.add("left")
+                if h > 0 and x0 - 2 <= right < x1:
+                    issues.add("right")
+                if w > 0 and y0 < top <= y1 + 2:
+                    issues.add("top")
+                if w > 0 and y0 - 2 <= bottom < y1:
+                    issues.add("bottom")
+        return w > 0 and h > 0
+
+    filtered = page.filter(visible)
+    filtered.display_bounds = bounds
+    filtered.extraction_issues = issues
+    return filtered
+
+
+def _box(box, page) -> tuple[float, float, float, float] | None:
+    """Clip to the visible frame, then translate relative to the rotated MediaBox."""
+    x0, y0, x1, y1 = map(float, box)
+    if not all(map(math.isfinite, (x0, y0, x1, y1))):
+        return None
+    left, top, right, bottom = getattr(page, "display_bounds", page.bbox)
+    x0, y0 = max(x0, left), max(y0, top)
+    x1, y1 = min(x1, right), min(y1, bottom)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (x0 - page.bbox[0], y0 - page.bbox[1], x1 - page.bbox[0], y1 - page.bbox[1])
 
 
 def _page_geometry(page) -> dict:
@@ -247,14 +358,14 @@ def _line_groups(words: list[dict]) -> list[list[dict]]:
     return lines
 
 
-def _column_groups(words: list[dict], width: float) -> tuple[list[list[dict]], bool]:
+def _column_groups(words: list[dict], width: float, origin: float = 0) -> tuple[list[list[dict]], bool]:
     lines = _line_groups(words)
     candidates = []
     for line in lines:
         for left, right in zip(line, line[1:]):
             gap = right["x0"] - left["x1"]
             middle = (right["x0"] + left["x1"]) / 2
-            if gap > width * .08 and width * .3 < middle < width * .7:
+            if gap > width * .08 and width * .3 < middle - origin < width * .7:
                 candidates.append(middle)
     if len(candidates) < 3:
         return [words], False
@@ -266,6 +377,49 @@ def _column_groups(words: list[dict], width: float) -> tuple[list[list[dict]], b
     return [left, right], True
 
 
+def _layout_v2(page):
+    """Preserve the original pdfplumber word grouping and table ordering."""
+    tables = page.find_tables()
+    table_boxes = [table.bbox for table in tables]
+    words = page.extract_words(extra_attrs=["size", "fontname"])
+    if len(words) > 100000:
+        raise ValueError("page word count exceeds extraction size limit")
+    words = [word for word in words if not any(box[0] <= (word["x0"] + word["x1"]) / 2 <= box[2]
+        and box[1] <= (word["top"] + word["bottom"]) / 2 <= box[3] for box in table_boxes)]
+    groups, columns = _column_groups(words, page.width, page.bbox[0])
+    blocks = []
+    for group_index, group in enumerate(groups):
+        lines = _line_groups(group)
+        current, previous_bottom = [], None
+        for line in lines:
+            text = " ".join(word["text"] for word in line)
+            top, bottom = min(w["top"] for w in line), max(w["bottom"] for w in line)
+            heading = bool(re.match(r"^\d+(?:\.\d+)*[.)]?\s+[A-Z]", text)) and len(text) < 140
+            heading = heading or (len(text) < 100 and all("Bold" in w.get("fontname", "") for w in line))
+            kind = "heading" if heading else ("formula" if _formula(text) else ("caption" if re.match(r"^(?:Table|Fig(?:ure)?\.?)[ \d]", text, re.I) else "paragraph"))
+            gap = top - previous_bottom if previous_bottom is not None else 0
+            if current and (gap > 8 or kind != "paragraph" or current[0][1] != "paragraph"):
+                blocks.append((group_index, current))
+                current = []
+            current.append((line, kind, text))
+            previous_bottom = bottom
+        if current:
+            blocks.append((group_index, current))
+    # Insert table blocks geometrically within the detected reading column.
+    ordered = []
+    for group_index, block in blocks:
+        flattened = [word for line, _, _ in block for word in line]
+        bbox = (min(w["x0"] for w in flattened), min(w["top"] for w in flattened), max(w["x1"] for w in flattened), max(w["bottom"] for w in flattened))
+        ordered.append((group_index, bbox[1], block[0][1], "\n".join(text for _, _, text in block), bbox,
+            {"bbox_source": "pdfplumber.extract_words", "bbox_kind": "word_union"}))
+    for table in tables:
+        rows = [[cell or "" for cell in row] for row in table.extract()]
+        group_index = 1 if columns and table.bbox[0] - page.bbox[0] > page.width / 2 else 0
+        ordered.append((group_index, table.bbox[1], "table", "\n".join(" | ".join(row) for row in rows), table.bbox, {"rows": rows, "source": "pdfplumber.find_tables"}))
+    ordered.sort(key=lambda block: (block[0], block[1]))
+    return [block[2:] for block in ordered], columns
+
+
 def _parse_pdf(source: Path, max_pages: int) -> ParsedDocument:
     try:
         import pdfplumber
@@ -273,6 +427,7 @@ def _parse_pdf(source: Path, max_pages: int) -> ParsedDocument:
     except ImportError as exc:
         raise ValueError("pdfplumber dependency is unavailable") from exc
     from great_agent.knowledge.formula_recognition import numbered_formula_regions
+    v3 = use_v3()
     page_geometry={}
     equation_regions=[]
     pages, elements, warnings, section = [], [], [
@@ -288,12 +443,15 @@ def _parse_pdf(source: Path, max_pages: int) -> ParsedDocument:
                 labels = list(islice(pdf.doc.get_page_labels(), len(pdf.pages)))
             except (AttributeError, KeyError, PDFNoPageLabels):
                 pass
-            for index, page in enumerate(pdf.pages):
+            for index, original in enumerate(pdf.pages):
+                page = _visible_page(original)
                 label = str(labels[index]) if index < len(labels) else str(index + 1)
                 page_geometry[str(index)]=_page_geometry(page)
                 equation_regions.extend({**region, 'page_index':index}
                     for region in numbered_formula_regions(page))
                 raw = page.extract_text() or ""
+                if "malformed" in page.extraction_issues:
+                    warnings.append(f"Page {label} has malformed PDF objects that were skipped.")
                 if len(raw) > 2_000_000:
                     raise ValueError("page text exceeds extraction size limit")
                 role = "content" if raw.strip() else ("image_only" if page.images else "empty")
@@ -301,67 +459,52 @@ def _parse_pdf(source: Path, max_pages: int) -> ParsedDocument:
                                   role=role, raw_text=raw))
                 if len(re.sub(r"\W", "", raw)) < 20:
                     warnings.append(f"Page {label} is empty or nearly empty; OCR may be required.")
-                def location(bbox):
-                    return [Location(page_index=index, page_label=label, bbox=_box(bbox, page))]
-
                 def add(kind, text, bbox, flags=None, structure=None):
-                    elements.append(Element(id=f"e{len(elements)}", kind=kind, text=text, section=section,
-                        locations=location(bbox), quality_flags=BASELINE_FLAGS + (flags or []), structure=structure))
-
-                tables = page.find_tables()
-                table_boxes = [table.bbox for table in tables]
-                words = page.extract_words(extra_attrs=["size", "fontname"])
-                if len(words) > 100000:
-                    raise ValueError("page word count exceeds extraction size limit")
-                words = [word for word in words if not any(box[0] <= (word["x0"] + word["x1"]) / 2 <= box[2]
-                    and box[1] <= (word["top"] + word["bottom"]) / 2 <= box[3] for box in table_boxes)]
-                groups, columns = _column_groups(words, page.width)
-                if columns:
-                    warnings.append(f"Page {label} has suspected multiple columns; reading order is heuristic.")
-                blocks = []
-                for group_index, group in enumerate(groups):
-                    lines = _line_groups(group)
-                    current, previous_bottom = [], None
-                    for line in lines:
-                        text = " ".join(word["text"] for word in line)
-                        top, bottom = min(w["top"] for w in line), max(w["bottom"] for w in line)
-                        heading = bool(re.match(r"^\d+(?:\.\d+)*[.)]?\s+[A-Z]", text)) and len(text) < 140
-                        heading = heading or (len(text) < 100 and all("Bold" in w.get("fontname", "") for w in line))
-                        kind = "heading" if heading else ("formula" if _formula(text) else ("caption" if re.match(r"^(?:Table|Fig(?:ure)?\.?)[ \d]", text, re.I) else "paragraph"))
-                        gap = top - previous_bottom if previous_bottom is not None else 0
-                        if current and (gap > 8 or kind != "paragraph" or current[0][1] != "paragraph"):
-                            blocks.append((group_index, current))
-                            current = []
-                        current.append((line, kind, text))
-                        previous_bottom = bottom
-                    if current:
-                        blocks.append((group_index, current))
-                # Insert table blocks geometrically within the detected reading column.
-                ordered = []
-                for group_index, block in blocks:
-                    flattened = [word for line, _, _ in block for word in line]
-                    bbox = (min(w["x0"] for w in flattened), min(w["top"] for w in flattened), max(w["x1"] for w in flattened), max(w["bottom"] for w in flattened))
-                    ordered.append((group_index, bbox[1], block[0][1], "\n".join(text for _, _, text in block), bbox,
-                        {"bbox_source": "pdfplumber.extract_words", "bbox_kind": "word_union"}))
-                for table in tables:
-                    rows = [[cell or "" for cell in row] for row in table.extract()]
-                    group_index = 1 if columns and table.bbox[0] > page.width / 2 else 0
-                    ordered.append((group_index, table.bbox[1], "table", "\n".join(" | ".join(row) for row in rows), table.bbox, {"rows": rows, "source": "pdfplumber.find_tables"}))
-                    warnings.append(f"Page {label} table extraction is heuristic; table structure and numbers require verification.")
-                for _, _, kind, text, bbox, structure in sorted(ordered, key=lambda b: (b[0], b[1])):
-                    flags = []
+                    nonlocal section
+                    clipped = _box(bbox, page)
+                    if clipped is None:
+                        return
+                    if page.extraction_issues and re.search(r"\d", text):
+                        if any(side in page.extraction_issues and abs(edge + origin - limit) <= 3
+                               for side, edge, origin, limit in zip(("left", "top", "right", "bottom"),
+                                                                    clipped, page.bbox[:2] * 2,
+                                                                    page.display_bounds)):
+                            flags = [*(flags or []), "clipped_quantity_unverified"]
+                            warnings.append(f"Page {label} has clipped numeric text. Verify the original quantity.")
                     if kind == "heading":
                         section = text[:2048]
-                    elif kind == "formula":
+                    elements.append(Element(id=f"e{len(elements)}", kind=kind, text=text, section=section,
+                        locations=[Location(page_index=index, page_label=label, bbox=clipped)],
+                        quality_flags=BASELINE_FLAGS + (flags or []), structure=structure))
+
+                if v3:
+                    blocks, split, duplicate = layout_page(page, _formula, _box)
+                    columns = split is not None
+                    if duplicate:
+                        warnings.append(f"Page {label} has overlapping text layers; verify quoted text.")
+                else:
+                    blocks, columns = _layout_v2(page)
+                if columns:
+                    warnings.append(f"Page {label} has suspected multiple columns; reading order is heuristic.")
+                table_warning = f"Page {label} table extraction is heuristic; table structure and numbers require verification."
+                # V2 reported table warnings before formulas, regardless of reading order.
+                if not v3 and any(kind == "table" for kind, *_ in blocks):
+                    warnings.append(table_warning)
+                for kind, text, bbox, structure in blocks:
+                    flags = []
+                    if kind == "formula":
                         flags.append("formula_unverified")
                         warnings.append(f"Page {label} formula transcription is unverified.")
                     elif kind == "table":
+                        if v3:
+                            warnings.append(table_warning)
                         flags.append("table_structure_unverified")
                     add(kind, text, bbox, flags, structure)
                 for image in page.images:
                     add("picture", "", (image["x0"], image["top"], image["x1"], image["bottom"]),
                         ["image_content_not_extracted"], {"source": "pdfplumber.images"})
                 page.close()
+                original.close()
     except ValueError:
         raise
     except Exception as exc:
@@ -369,13 +512,10 @@ def _parse_pdf(source: Path, max_pages: int) -> ParsedDocument:
     if not any(len(re.sub(r"\W", "", page.raw_text)) >= 20 for page in pages):
         raise ValueError("PDF is scanned or nearly empty; OCR is required before indexing")
     elements = _exclude_publisher_terms(pages, elements, warnings)
-    chunks = chunk_elements(elements)
+    chunks = _chunk_pdf(elements, v3=v3)
     if not chunks:
         raise ValueError("PDF has no indexable text; OCR may be required")
-    return ParsedDocument(parser=_parser_info("pdfplumber", pdfplumber.__version__, max_pages=max_pages,
-        page_coordinate_version='pdfplumber-media-1',
-        equation_region_version='numbered-formula-region-1',
-        publisher_terms_filter_version=PUBLISHER_TERMS_FILTER_VERSION),
+    return ParsedDocument(parser=_parser_info("pdfplumber", pdfplumber.__version__, v3=v3, max_pages=max_pages),
         metadata={"media_type": "application/pdf",'page_geometry':page_geometry,
                   'equation_regions':equation_regions}, pages=pages, elements=elements, chunks=chunks,
         warnings=list(dict.fromkeys(warnings)))
@@ -383,6 +523,7 @@ def _parse_pdf(source: Path, max_pages: int) -> ParsedDocument:
 
 def normalize_docling_document(raw: dict, *, parser_version: str = "fixture", max_pages: int = MAX_DOCUMENT_PAGES) -> ParsedDocument:
     """Normalize native JSON; fixture verification does not certify a model run."""
+    v3 = use_v3()
     native_pages = sorted(raw.get("pages", {}).values(), key=lambda p: p["page_no"])
     if not native_pages or len(native_pages) > max_pages:
         raise ValueError("Docling page count is empty or exceeds page limit")
@@ -444,11 +585,11 @@ def normalize_docling_document(raw: dict, *, parser_version: str = "fixture", ma
             section=section, locations=locations, quality_flags=flags, structure=structure))
     warnings = ["Docling formula, table values and picture semantics require source verification."]
     elements = _exclude_publisher_terms(pages, elements, warnings)
-    chunks = chunk_elements(elements)
+    chunks = _chunk_pdf(elements, v3=v3)
     if not chunks:
         raise ValueError("Docling produced no indexable text; OCR may be required")
-    return ParsedDocument(parser=_parser_info("docling", parser_version,
-        publisher_terms_filter_version=PUBLISHER_TERMS_FILTER_VERSION), metadata={"media_type": "application/pdf"},
+    return ParsedDocument(parser=_parser_info("docling", parser_version, v3=v3),
+        metadata={"media_type": "application/pdf"},
         pages=pages, elements=elements, chunks=chunks, raw_document=raw,
         warnings=warnings)
 

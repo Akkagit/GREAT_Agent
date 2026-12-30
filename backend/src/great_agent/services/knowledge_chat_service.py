@@ -35,9 +35,50 @@ from great_agent.services.desktop_translation import (
     CloudModelsPausedError, TranslationParser, parse_translation, stream_translation, translation_payload,
 )
 from great_agent.services.knowledge_translation_service import KnowledgeTranslationError
+from great_agent.knowledge.retrieval_profile import use_v3
+from great_agent.services.knowledge_evidence import Requirement, bound_sentence, choose_evidence, plan_question
 
 logger = logging.getLogger("uvicorn.error.great_agent.chat")
 OVERVIEW_KEYWORDS = 'Abstract Introduction Conclusion Conclusions 摘要 引言 结论'
+_TABLE_NUMBER = re.compile(
+    r'(?:\btable|\btab\.|表)[ \t]*(\d+(?:[ \t]*[.‐‑‒–—−-][ \t]*\d+)*|[IVXLCDM]+\b)', re.I)
+
+
+def _table_number(match):
+    return re.sub(r'[‐‑‒–—−]', '-', re.sub(r'\s+', '', match[1])).upper()
+
+
+def _table_columns(lines):
+    return {len(line.strip().strip('|').split('|')) for line in lines if '|' in line.strip().strip('|')}
+
+
+def _matching_rows(header, body, *, same_page, repeated, explicit):
+    """Allow blank captions on continuations only when the column signatures agree."""
+    lines = body['text'].strip().splitlines()
+    if not lines or re.match(r'^(?:\d+(?:\.\d+)*[.)]?\s+)?(?:discussion|conclusion|references|appendix|讨论|结论|参考文献)\b',
+                             lines[0], re.I):
+        return False
+    rows = lines[1:] if repeated else lines
+    expected, actual = _table_columns(header), _table_columns(rows)
+    if len(expected) > 1 or len(actual) > 1:
+        return False
+    if actual and not repeated and '|' not in lines[0]:
+        # An intervening heading or paragraph starts a new context, even
+        # when an unrelated table below happens to have the same width.
+        return False
+    if expected:
+        return expected == actual and (same_page or repeated or body.get('kind') == 'table'
+                                       or sum('|' in line for line in rows) >= 2)
+    if not same_page:
+        return False
+    if repeated:
+        return bool(actual or (rows and body.get('kind') == 'table'))
+    # On unruled tables pdfplumber can emit two header labels and a
+    # whitespace-separated measurement instead of a pipe-delimited row.
+    return bool(explicit and header and len(header[0].split()) == 2 and re.match(
+        r'^[^\d.;。]{1,60}\s[+−-]?\d+(?:\.\d+)?\s*(?:[cmk]?m|ms|s|Hz|%|秒|米)(?!\w)', rows[0], re.I))
+
+
 _SAFE_FAILURE_CODES={
     'knowledge evidence budget exceeded; narrow the question':'evidence_budget',
     'knowledge context budget exceeded; narrow the question':'context_budget',
@@ -54,6 +95,34 @@ _SAFE_FAILURE_CODES={
     'knowledge evidence could not be read':'evidence_read',
     'knowledge scope validation failed before model request':'scope_check',
 }
+
+
+def _numeric_companion(query, items):
+    if not items:
+        return None
+    first = items[0]
+    if ('clipped_quantity_unverified' not in first.get('quality_flags', [])
+            and bound_sentence(query, first.get('text', ''))):
+        return None
+    for other in items[1:5]:
+        if (other.get('document_id') == first.get('document_id')
+                and other.get('version_id') == first.get('version_id')
+                and 'clipped_quantity_unverified' not in other.get('quality_flags', [])
+                and bound_sentence(query, other.get('text', ''))):
+            return other
+    return None
+
+
+def _comparison_followup(message):
+    """Use one shared retrieval for all independent questions after the comparison."""
+    parts = re.split(r'[，；。？?;]|,(?!\d)', message.rstrip('。？? \t'))
+    marker = next((i for i, part in enumerate(parts[:-1]) if re.search(
+        r'何差异|有什么不同|有何区别|如何比较|\bcompare\b|\bdifference\b', part, re.I)), None)
+    if marker is None:
+        return None
+    tails = [part.strip() for part in parts[marker+1:] if len(part.strip()) >= 5
+             and re.search(r'多少|多久|多快|如何|怎样|几[个次秒分天]|\bhow\b', part, re.I)]
+    return ' '.join(Requirement.parse(t).query() for t in tails[:4])[:2000] or None
 
 
 class KnowledgeChatService:
@@ -198,6 +267,82 @@ class KnowledgeChatService:
         engine.settings = self.validate_profile(identifier)
         engine.transport = self.model_transport()
         return engine
+
+    async def _table_context(self, snapshot, query, items, *, continuations=False):
+        """Match adjacent table bodies and broken sentences in one snapshot lookup."""
+        lookup = getattr(self.repository, 'following_snapshot_chunks', None)
+        if lookup is None:
+            return items, []
+        table_marker = _TABLE_NUMBER
+        requested = {_table_number(m) for m in table_marker.finditer(query)}
+        explicit = requested or re.search(r'\btables?\b|表格', query, re.I)
+        anchors = []
+        for rank, item in enumerate(items[:12] if continuations else items[:5]):
+            if 'id' not in item or 'ordinal' not in item:
+                continue
+            body = item.get('text', '').strip()
+            lines = [line.strip() for line in body.splitlines() if line.strip()]
+            caption = None
+            header = []
+            for index in reversed(range(len(lines))):
+                caption = table_marker.match(lines[index])
+                if caption:
+                    header = lines[index+1:]
+                    break
+            pages = [p['page_index'] for p in item.get('locations', []) if p.get('page_index') is not None]
+            if caption and pages and (not requested or _table_number(caption) in requested):
+                anchors.append((rank, item, _table_number(caption), pages[-1], header))
+            elif (continuations and pages and item.get('kind') == 'text'
+                  and len(body) > 45 and re.search(r'[a-zA-Z\u3400-\u9fff,，、\-]$', body)):
+                anchors.append((rank, item, None, pages[-1], []))
+        if not anchors:
+            return items, []
+        following = await asyncio.to_thread(lookup, snapshot, [a[1] for a in anchors])
+        positions = {item.get('chunk_id', item.get('id')): index for index, item in enumerate(items)}
+        pairs = {}
+        traces = []
+        for rank, header, number, page, columns in anchors:
+            body = following.get(header['id'])
+            if (not body or body['document_id'] != header['document_id']
+                    or body['version_id'] != header['version_id'] or body['ordinal'] != header['ordinal'] + 1
+                    or not body.get('locations')):
+                continue
+            if (body.get('section') and header.get('section') and body['section'] != header['section']
+                    or paper_section_role(body.get('section')) == 'back_matter'
+                    and paper_section_role(header.get('section')) != 'back_matter'):
+                continue
+            text = body['text'].lstrip()
+            caption = table_marker.match(text)
+            body_page = body['locations'][0].get('page_index')
+            if number is None:
+                if (body_page != page + 1 or body.get('kind') != 'text' or caption
+                        or not re.match(r'[a-z\u3400-\u9fff]', text)):
+                    continue
+            else:
+                if body_page not in (page, page + 1) or (caption and _table_number(caption) != number):
+                    continue
+                if not _matching_rows(columns, body, same_page=body_page == page, repeated=bool(caption),
+                                      explicit=explicit or header.get('kind') == 'table'):
+                    continue
+            index = positions.get(body['id'], len(items))
+            if index <= rank:
+                continue
+            trace = {'channel': 'structure', 'section_role': 'table_body' if number else 'page_continuation',
+                     'page_index': body_page, 'related_chunk_id': header['id'], 'chunk_id': body['id'],
+                     'document_id': body['document_id'], 'version_id': body['version_id']}
+            if number:
+                trace['table_number'] = number
+            traces.append(trace)
+            # Keep matched spans and scores if the body was already retrieved.
+            pairs[header['id']] = items[index] if index < len(items) else body
+        ordered = {}
+        for item in items:
+            ident = item.get('chunk_id', item.get('id'))
+            ordered.setdefault(ident, item)
+            if ident in pairs:
+                following = pairs[ident]
+                ordered.setdefault(following['id'], following)
+        return list(ordered.values()), traces
 
     def _formula_region_context(self, snapshot, question):
         """Resolve explicit, unique equation numbers using scoped layout metadata."""
@@ -405,6 +550,11 @@ class KnowledgeChatService:
                     and document_overview_requested(message))
         comparison = (snapshot.get('analysis_depth') == 'deep' and snapshot['scope_mode'] == 'selected'
                       and len(sources) > 1 and bool(re.search(r'对比|比较|区别|差异|异同|\bcompare\b|\bversus\b', message, re.I)))
+        requirements = (plan_question(message) if use_v3() and not external and not overview
+                        and snapshot.get('analysis_depth') in ('quick', 'deep') else ())
+        pending_items = []
+        followup = (_comparison_followup(message) if not requirements and not external and len(sources) > 1
+                    and snapshot.get('analysis_depth') in ('quick', 'deep') else None)
         back_matter_requested = bool(re.search(r'参考文献|作者贡献|作者分工|致谢|\breferences\b|author contributions', message, re.I))
         timings.update(retrieval_rounds=0, max_retrieval_rounds=selected.retrieval_rounds)
 
@@ -482,7 +632,7 @@ class KnowledgeChatService:
             import re
             # A decimal point is never a sentence boundary. Formula chunks are
             # kept whole below; plain text may end at complete lines/sentences.
-            ends={m.end() for m in re.finditer(r'\n+|(?<!\d)\.(?=\s)|[!?。！？](?=\s|$)',body)}
+            ends={m.end() for m in re.finditer(r'\n+|\.(?=\s|$)|[。！？]|[!?](?=\s|$)',body)}
             return sorted({0,len(body),*ends})
 
         def uncovered(item):
@@ -497,7 +647,7 @@ class KnowledgeChatService:
             # Continue the current passage before going back to earlier context.
             return sorted(gaps,key=lambda gap:(gap[0]<cursor,gap[0]))
 
-        def register(item, *, expand=False, registry_limit=5200):
+        def register(item, *, expand=False, registry_limit=5200, focus=None, preview=False, compact=False):
             ident=item.get('chunk_id',item.get('id'))
             previous=by_chunk.get(ident,[])
             if (previous and not expand) or len(evidence)>=8:
@@ -523,37 +673,48 @@ class KnowledgeChatService:
                 return wire_size([public(x) for x in evidence]+[public(value)])<=registry_limit
 
             def accept(value):
-                evidence.append(value)
-                by_chunk.setdefault(ident,[]).append(value)
+                if not preview:
+                    evidence.append(value)
+                    by_chunk.setdefault(ident,[]).append(value)
                 return value
 
             # Prefer the complete immutable parent whenever the round's registry
             # has room. No arbitrary 1400-character cut may alter a number/unit.
-            if not previous and len(body)<=registry_limit:
+            atomic = item.get('kind') in ('formula', 'equation')
+            if not previous and (not compact or atomic) and len(body)<=registry_limit:
                 full=make(0,len(body))
                 if fits(full): return accept(full)
-            if item.get('kind') in ('formula','equation'):
+            if atomic:
+                return None
+            if not previous and '_evidence_range' in item:
+                start, end = item['_evidence_range']
+                excerpt = make(start, end)
+                if fits(excerpt):
+                    return accept(excerpt)
                 return None
             breaks=boundaries(body)
             ranges=uncovered(item) if previous else [(0,len(body))]
-            if not previous and item.get('matched_source_spans') and item.get('kind')!='table':
+            if focus is not None and not previous:
+                ranges=[(focus[0],len(body))]
+            elif not previous and item.get('matched_source_spans') and item.get('kind')!='table':
                 target=item['matched_source_spans'][0]['start']
                 ranges=[(max(point for point in breaks if point<=target),len(body))]
             for start,stop in ranges:
                 if not body[start:stop].strip(): continue
-                ends=[point for point in breaks if start<point<=stop]
+                ends=[point for point in breaks if start<point<=stop
+                      and (focus is None or point>=focus[1])]
                 preferred=sorted((point for point in ends if point-start<=1400),reverse=True)
                 # If one complete paragraph/row is longer, try it whole rather
                 # than cutting its scientific content in the middle.
                 longer=[point for point in ends if point-start>1400]
-                for end in preferred+longer[:1]:
+                for end in (ends[:1] if compact else preferred+longer[:1]):
                     if not body[start:end].strip(): continue
                     value=make(start,end)
                     if fits(value): return accept(value)
             return None
 
         async def search(query, *, purpose='model'):
-            nonlocal mode
+            nonlocal mode, followup
             prefetched = purpose != 'model'
             query = query.strip()
             key = ' '.join(query.casefold().split())
@@ -563,7 +724,9 @@ class KnowledgeChatService:
                 return tool_result([], [item['source_id'] for item in evidence],
                                    'The full-text search budget is exhausted for this turn.')
             semantic_query = message.strip()
-            if purpose != 'initial' and key != ' '.join(semantic_query.casefold().split()):
+            if purpose == 'comparison_followup':
+                semantic_query = query
+            elif purpose != 'initial' and key != ' '.join(semantic_query.casefold().split()):
                 semantic_query = f'{semantic_query[:1000]}\n{query[:999]}'
             searched_sources[key] = []
             search_pass = {'purpose': purpose, 'keyword_query': query, 'semantic_query': semantic_query}
@@ -572,6 +735,9 @@ class KnowledgeChatService:
             timings['retrieval_passes'] = retrieval_passes
             await progress('retrieving','searching')
             search_with_queries = getattr(self.retriever, 'search_with_queries', None)
+            planning = bool(requirements) and purpose in ('initial', 'comparison_followup', 'automatic_retry')
+            if planning:
+                search_with_queries = getattr(self.retriever, 'search_for_evidence', search_with_queries)
             candidate_limit = 12 if comparison else 8
             if search_with_queries is None:
                 result = await self.retriever.search(snapshot, query, limit=candidate_limit)
@@ -591,6 +757,28 @@ class KnowledgeChatService:
                     timings['semantic_coverage'] = semantic_coverage
 
             ranked_items = list(result['items'])
+            search_pass['retrieval_top5'] = [item.get('chunk_id', item.get('id')) for item in ranked_items[:5]]
+            if purpose == 'initial' and followup and not planning and len(retrieval_passes) < selected.retrieval_rounds:
+                if ' '.join(followup.casefold().split()) not in searched_sources:
+                    # Price both rounds together. No evidence slot has been spent
+                    # if the second retrieval is empty or only repeats a parent.
+                    pending_items.extend(ranked_items)
+                    search_pass['pending_requirement'] = followup
+                    search_pass['evidence_source_ids'] = []
+                    return None
+            if purpose == 'comparison_followup' and pending_items and not planning:
+                first_ids = {i.get('chunk_id', i.get('id')) for i in pending_items}
+                extra = [i for i in ranked_items if i.get('chunk_id', i.get('id')) not in first_ids]
+                ranked_items = pending_items[:1] + extra[:1] + pending_items[1:] + extra[1:]
+            if planning:
+                pool = result.get('evidence_pool', ranked_items)
+                merged = {}
+                for item in [*pending_items, *pool]:
+                    ident = item.get('chunk_id', item.get('id'))
+                    if ident:
+                        merged.setdefault(ident, {**item, 'chunk_id': ident})
+                ranked_items = list(merged.values())
+                search_pass['requirements'] = [need.text for need in requirements]
             overview_chunks = getattr(self.repository, 'overview_snapshot_chunks', None)
             if overview and overview_chunks is not None and len(retrieval_passes) == 1:
                 structural = await asyncio.to_thread(overview_chunks, snapshot)
@@ -602,7 +790,32 @@ class KnowledgeChatService:
                     item for item in ranked_items if item.get('chunk_id', item.get('id')) not in priority_ids]
             if not back_matter_requested and (overview or snapshot.get('analysis_depth') is not None):
                 ranked_items = [item for item in ranked_items if paper_section_role(item.get('section')) != 'back_matter']
-            if comparison:
+            ranked_items, table_candidates = await self._table_context(
+                snapshot, message if planning or purpose == 'comparison_followup' else query,
+                ranked_items, continuations=bool(planning))
+            chosen = []
+            if planning:
+                chosen, gap = choose_evidence(requirements, ranked_items, table_candidates)
+                if (purpose == 'initial' and gap and len(retrieval_passes) < selected.retrieval_rounds
+                        and ' '.join(gap.casefold().split()) not in searched_sources):
+                    # Pool both rounds before spending any source IDs. An empty
+                    # follow-up leaves the entire first-round pool available.
+                    pending_items.extend(ranked_items)
+                    followup = gap
+                    search_pass['pending_requirement'] = gap
+                    search_pass['evidence_source_ids'] = []
+                    return None
+                if gap:
+                    search_pass['unresolved_query'] = gap
+                if chosen:
+                    priority_ids = {item['chunk_id'] for item in chosen}
+                    ranked_items = chosen + [item for item in ranked_items[:candidate_limit]
+                                             if item['chunk_id'] not in priority_ids]
+                    search_pass['priority_chunk_ids'] = [item['chunk_id'] for item in chosen]
+                else:
+                    ranked_items = ranked_items[:candidate_limit]
+            candidates.extend(table_candidates)
+            if comparison and not chosen:
                 covered = {item['document_id'] for item in evidence}
                 priority, other = [], []
                 for item in ranked_items:
@@ -618,33 +831,6 @@ class KnowledgeChatService:
                 parent_ids={parent.get('chunk_id',parent.get('id')) for parent in formula_parents}
                 ranked_items=formula_parents+[item for item in ranked_items
                     if item.get('chunk_id',item.get('id')) not in parent_ids]
-            if ranked_items:
-                import re
-                top=ranked_items[0]
-                explicit_table_query=bool(re.search(r'\btables?\b|\btable\s*\d+\b|表格|表\s*\d+',query,re.IGNORECASE))
-                has_caption=bool(re.search(r'\btable\s*\d+\b|表\s*\d+',top.get('text',''),re.IGNORECASE))
-                pages={location['page_index'] for location in top.get('locations',[])
-                       if location.get('page_index') is not None}
-                # A table header and its following values can be split between
-                # immutable chunks. Reserve only that immediate, same-page
-                # context before filling lower-ranked passages. General prose
-                # queries retain their original order even if they mention a table.
-                if has_caption and pages and (explicit_table_query or top.get('kind')=='table'):
-                    def following_chunk():
-                        from great_agent.db.knowledge_models import KnowledgeChunkModel
-                        with self.repository.sessions() as session:
-                            return session.scalar(select(KnowledgeChunkModel.id).where(
-                                KnowledgeChunkModel.document_id==top['document_id'],
-                                KnowledgeChunkModel.version_id==top['version_id'],
-                                KnowledgeChunkModel.ordinal==top['ordinal']+1))
-                    following_id=await asyncio.to_thread(following_chunk)
-                    if following_id is not None:
-                        following=await asyncio.to_thread(self.repository.read_snapshot_chunk,snapshot,following_id)
-                        next_pages={location['page_index'] for location in following.get('locations',[])
-                                    if location.get('page_index') is not None}
-                        if pages & next_pages:
-                            ranked_items=[top,following]+[item for item in ranked_items[1:]
-                                if item.get('chunk_id',item.get('id'))!=following_id]
             if formula_run is not None and (is_formula_question(message) or is_formula_question(query)):
                 try:
                     formula_by_chunk.update(await formula_run.enrich(
@@ -659,6 +845,56 @@ class KnowledgeChatService:
             source_limit, registry_limit = 8, 5200
             if reserve:
                 source_limit, registry_limit = (3, 3200) if prefetched else (6, 4400)
+            paired = purpose == 'comparison_followup' or (planning and len(requirements) > 1)
+            if paired:
+                # Spend the deep reserve only if the paired excerpts require it.
+                prices = [register(item, preview=True, compact=True)
+                          for item in ranked_items[:min(source_limit, max(2, len(requirements)))]]
+                minimum = wire_size([public(value) for value in prices if value])
+                registry_limit = min(5200, max(registry_limit, minimum))
+            companion = None
+            focus = None
+            if not evidence and not (overview or table_candidates or comparison or followup or chosen):
+                companion = _numeric_companion(query, ranked_items)
+                if companion is not None:
+                    focus = bound_sentence(query, companion['text'])
+                    support = register(companion, registry_limit=registry_limit, focus=focus, preview=True, compact=True)
+                    available = registry_limit - wire_size(public(support)) - 1 if support else 0
+                    primary = register(ranked_items[0], registry_limit=available, preview=True) if available > 0 else None
+                    if primary and support:
+                        ranked_items = [ranked_items[0], companion] + [
+                            item for item in ranked_items[1:] if item is not companion]
+                    else:
+                        companion = None
+            # Price the actual public representation, including titles, escaped
+            # characters, page lists and flags. All eight possible labels are
+            # two characters long, so previewing with the next ID is exact.
+            reserved = {}
+            if companion is not None:
+                reserved[companion.get('chunk_id', companion.get('id'))] = wire_size(public(support)) + 1
+            if chosen or paired:
+                available = registry_limit - wire_size([public(x) for x in evidence])
+                # Protect a representative passage per independent request.
+                # Pricing every lower-ranked alternative first can evict the
+                # conclusion from a high-ranked parent that fits in full.
+                required = min(len(requirements) if chosen else 2, source_limit)
+                for item in ranked_items[:required]:
+                    preview = register(item, registry_limit=registry_limit, preview=True, compact=True)
+                    if preview is None:
+                        continue
+                    cost = wire_size(public(preview)) + int(bool(evidence or reserved))
+                    if cost <= available:
+                        reserved[preview['chunk_id']] = cost
+                        available -= cost
+                search_pass['reserved_chunk_ids'] = list(reserved)
+                if chosen and not reserved:
+                    # Nothing selected fits as an intact quotation. Allow the
+                    # established sentence/row fallback on the original ranking.
+                    ranked_items = list(merged.values())[:candidate_limit]
+                    if not back_matter_requested:
+                        ranked_items = [item for item in ranked_items
+                                        if paper_section_role(item.get('section')) != 'back_matter']
+                    search_pass['selection_fallback'] = 'registry_limit'
             items=[]; existing=[]; omitted=False
             for candidate in ranked_items:
                 ident=candidate.get('chunk_id',candidate.get('id'))
@@ -668,8 +904,18 @@ class KnowledgeChatService:
                 if len(evidence) >= source_limit:
                     omitted = True
                     break
-                value = register(candidate, registry_limit=registry_limit)
+                reserved.pop(ident, None)
+                limit = registry_limit - sum(reserved.values())
+                value = register(candidate, registry_limit=limit, focus=focus if candidate is companion else None)
                 if value is not None:
+                    if planning:
+                        span = value['source_spans'][0]
+                        search_pass.setdefault('registered_ranges', []).append({
+                            'source_id': value['source_id'], 'start': span['start'], 'end': span['end'],
+                            'selection': 'coverage' if '_evidence_range' in candidate else 'context',
+                            'excerpt': span['start'] > 0 or span['end'] < len(candidate['text'])})
+                    if candidate is companion:
+                        search_pass['constraint_chunk_id'] = ident
                     items.append(public(value))
                     role = paper_section_role(candidate.get('section'))
                     if role:
@@ -685,6 +931,13 @@ class KnowledgeChatService:
                     channel_ids.setdefault(channel, set()).add(ident)
             timings['channel_hit_counts'] = {channel: len(ids) for channel, ids in channel_ids.items()}
             searched_sources[key] = existing + [item['source_id'] for item in items]
+            search_pass['evidence_source_ids'] = list(dict.fromkeys(searched_sources[key]))
+            if purpose == 'comparison_followup' and pending_items:
+                original_ids = {item.get('chunk_id', item.get('id')) for item in pending_items}
+                retrieval_passes[0]['evidence_source_ids'] = [
+                    value['source_id'] for value in evidence if value['chunk_id'] in original_ids]
+                first_key = ' '.join(retrieval_passes[0]['keyword_query'].casefold().split())
+                searched_sources[first_key] = retrieval_passes[0]['evidence_source_ids']
             await persist()
             await progress('generating','answering')
             if prefetched:
@@ -857,8 +1110,19 @@ class KnowledgeChatService:
                 initial_query = f'{OVERVIEW_KEYWORDS} {message}'[:2000] if overview else message
                 await prefetch(initial_query, 'initial')
                 quick = snapshot['analysis_depth'] == 'quick'
+                if followup and len(retrieval_passes) < selected.retrieval_rounds:
+                    if quick and not pending_items and not evidence:
+                        # On an empty first retrieval, retry explicit identifiers
+                        # alongside the outstanding question in the one slot left.
+                        tokens = dict.fromkeys(re.findall(r'[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*|\d+', message))
+                        missing = [t for t in tokens if t.casefold() not in followup.casefold()]
+                        retry = ' '.join([followup, *missing])[:2000]
+                        await prefetch(retry, 'automatic_retry')
+                    else:
+                        await prefetch(followup, 'comparison_followup')
                 expected_overview = {'abstract', 'conclusion'}
-                if quick and (not evidence or (overview and not expected_overview.issubset(overview_roles))):
+                if (quick and len(retrieval_passes) < selected.retrieval_rounds
+                        and (not evidence or (overview and not expected_overview.issubset(overview_roles)))):
                     if overview:
                         retry_query = 'Summary Discussion Results 总结 讨论 结果'
                     elif len(sources) == 1:

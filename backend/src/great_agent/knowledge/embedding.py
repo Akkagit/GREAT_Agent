@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import logging
 from pathlib import Path
 import threading
+import time
+import weakref
 
 import numpy as np
 
@@ -16,6 +19,28 @@ TOKENIZER_SHA256 = "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf
 
 class EmbeddingUnavailable(RuntimeError):
     """A safe diagnostic; callers must retain lexical availability."""
+
+
+class _Model:
+    """The tokenizer has mutable truncation settings. Share its lock as well."""
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.session = self.tokenizer = self.signature = None
+        self.retry_after = 0.0
+        self.timings = {}
+
+
+_MODELS = weakref.WeakValueDictionary()
+_REGISTRY_LOCK = threading.Lock()
+_COOLDOWN_SECONDS = 30
+
+
+def _signature(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def file_hash(path):
@@ -40,12 +65,44 @@ class OnnxE5Embedding:
         self.min_available_mb = min_available_mb
         self._tokenizer_factory, self._session_factory = tokenizer_factory, session_factory
         self._verify_resources = verify_resources
-        self._session = self.tokenizer = None
-        self._lock = threading.RLock()
+        key = (self.fingerprint, self.model_path.absolute(), self.tokenizer_path.absolute(),
+               min_available_mb, verify_resources, id(tokenizer_factory), id(session_factory))
+        with _REGISTRY_LOCK:
+            self._model = _MODELS.setdefault(key, _Model())
+        self._lock = self._model.lock
+
+    @property
+    def tokenizer(self):
+        return self._model.tokenizer if self._model else None
+
+    @property
+    def _session(self):
+        return self._model.session if self._model else None
 
     def _load(self):
+        state = self._model
+        if state is None:
+            raise EmbeddingUnavailable("embedding resources closed")
+        signature = (_signature(self.model_path), _signature(self.tokenizer_path))
+        if signature != state.signature:
+            state.session = state.tokenizer = None
+            state.signature, state.retry_after, state.timings = signature, 0.0, {}
+        if time.monotonic() < state.retry_after:
+            raise EmbeddingUnavailable("embedding initialization is cooling down")
         if self._session is not None:
             return
+        start = time.monotonic()
+        try:
+            self._initialize()
+            if signature != (_signature(self.model_path), _signature(self.tokenizer_path)):
+                raise EmbeddingUnavailable("embedding resources changed during initialization")
+        except EmbeddingUnavailable:
+            state.session = state.tokenizer = None
+            state.retry_after = time.monotonic() + _COOLDOWN_SECONDS
+            raise
+        state.timings["load_ms"] = (time.monotonic() - start) * 1000
+
+    def _initialize(self):
         try:
             if self._verify_resources:
                 if not self.model_path.is_file() or not self.tokenizer_path.is_file():
@@ -85,7 +142,7 @@ class OnnxE5Embedding:
                 raise EmbeddingUnavailable("unsupported embedding model inputs")
             if any(x.type != "tensor(int64)" for x in inputs):
                 raise EmbeddingUnavailable("unsupported embedding model input types")
-            self.tokenizer, self._session = tokenizer, session
+            self._model.tokenizer, self._model.session = tokenizer, session
         except EmbeddingUnavailable:
             raise
         except Exception:
@@ -94,6 +151,7 @@ class OnnxE5Embedding:
     def _embed(self, text, prefix):
         with self._lock:
             self._load()
+            start = time.monotonic()
             if prefix == "passage: ":
                 self.tokenizer.no_truncation()
                 try:
@@ -116,9 +174,27 @@ class OnnxE5Embedding:
                 norm = np.linalg.norm(vector, axis=1, keepdims=True)
                 if not np.isfinite(vector).all() or not np.isfinite(norm).all() or np.any(norm <= 0):
                     raise ValueError
-                return (vector / norm)[0].astype(np.float32).tolist()
+                result = (vector / norm)[0].astype(np.float32).tolist()
+                timings = self._model.timings
+                name = "warm_ms" if "first_inference_ms" in timings else "first_inference_ms"
+                if name not in timings:
+                    timings[name] = (time.monotonic() - start) * 1000
+                    logging.getLogger(__name__).info("embedding_timings %s", timings)
+                return result
             except Exception:
                 raise EmbeddingUnavailable("embedding inference failed") from None
+
+    def warmup(self):
+        """Load and validate a real short inference exactly once per fingerprint."""
+        with self._lock:
+            self._load()
+            if "first_inference_ms" not in self._model.timings:
+                try:
+                    self.embed_query("GNSS")
+                except Exception:
+                    self._model.retry_after = time.monotonic() + _COOLDOWN_SECONDS
+                    raise EmbeddingUnavailable("embedding warmup failed") from None
+            return dict(self._model.timings)
 
     def embed_query(self, text):
         return self._embed(text, "query: ")
@@ -155,4 +231,5 @@ class OnnxE5Embedding:
 
     def close(self):
         with self._lock:
-            self._session = self.tokenizer = None
+            # The last live adapter releases the session.
+            self._model = None

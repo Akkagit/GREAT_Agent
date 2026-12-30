@@ -3,19 +3,37 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+from datetime import timedelta
 import json
 import logging
 import os
 from pathlib import Path
+import random
 import shutil
 import sys
+import time
 from uuid import uuid4
 
+from great_agent.db.models import utc_now
+from great_agent.knowledge.publication_retry import clear_checkpoint, load_checkpoint, save_checkpoint
 from great_agent.knowledge.types import PARSER_OUTPUT_MAX_BYTES, ParsedDocument
+from great_agent.pg.runtime import failure
 from great_agent.runtime.worker_lock import WorkerLock
 from great_agent.skills.errors import SkillError
 
 logger = logging.getLogger(__name__)
+_RETRY_DELAYS = (1, 4, 16)
+
+
+async def _write(operation, *args, **kwargs):
+    """Don't surrender an owner lease while its transaction may still commit."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await task
+        raise
 
 
 class ParserFailure(RuntimeError):
@@ -42,6 +60,7 @@ class KnowledgeService:
         self._task = None
         self._lock = None
         self._process = None
+        self._pending = {}
 
     async def start(self):
         if self._task is not None:
@@ -54,6 +73,7 @@ class KnowledgeService:
             lock.__enter__()
             self._lock = lock
         self.owner_id = str(uuid4())
+        self._pending.clear()
         try:
             recovery = asyncio.create_task(asyncio.to_thread(self.repository.recover_jobs, self.owner_id))
             try:
@@ -83,14 +103,50 @@ class KnowledgeService:
                 self._lock.__exit__(None, None, None)
                 self._lock = None
 
+    async def _settle(self, job_id, operation, *args, cleanup=None):
+        # Every transition checks the owner and state under a new transaction.
+        # A lost connection may mean the prior commit actually succeeded.
+        try:
+            changed = await _write(operation, job_id, self.owner_id, *args)
+        except Exception as error:
+            logger.error("ingestion_transition_failed job=%s action=%s error=%s",
+                         job_id, operation.__name__, type(error).__name__)
+            self._pending[job_id] = (time.monotonic() + 4, operation, args, cleanup)
+            return
+        self._pending.pop(job_id, None)
+        if changed:
+            await self._clear(cleanup)
+
+    async def _clear(self, digest):
+        if digest:
+            try:
+                await asyncio.to_thread(clear_checkpoint, self.storage, digest)
+            except (ValueError, OSError):
+                logger.warning("ingestion_checkpoint_cleanup_failed")
+
+    async def _repair(self):
+        # At most one cleanup attempt per poll. Unrelated documents can advance
+        # even when one owner's transition persistently fails.
+        for key, (due, operation, args, cleanup) in list(self._pending.items()):
+            if due <= time.monotonic():
+                await self._settle(key, operation, *args, cleanup=cleanup)
+                break
+
     async def _run(self):
-        next_cleanup = 0
+        next_cleanup = next_sweep = 0
         while True:
             job = None
             try:
                 if self._context is not None:
                     await asyncio.to_thread(self._context.verify_api)
                 now = asyncio.get_running_loop().time()
+                await self._repair()
+                if now >= next_sweep:
+                    next_sweep = now + 30
+                    # Between jobs only. A lost response to claim_job may have
+                    # left an owner lease for which this process has no job ID.
+                    await _write(self.repository.recover_jobs, self.owner_id,
+                                 expired_before=utc_now() - timedelta(seconds=60))
                 if now >= next_cleanup:
                     next_cleanup = now + 600
                     await asyncio.to_thread(self.creation.cleanup)
@@ -103,7 +159,7 @@ class KnowledgeService:
                     try:
                         job = await claim
                         if job:
-                            await asyncio.to_thread(self.repository.release_job, job['id'], self.owner_id)
+                            await self._settle(job['id'], self.repository.release_job)
                     except Exception:
                         logger.exception('Claim/release failed during knowledge shutdown')
                     raise cancellation
@@ -112,18 +168,19 @@ class KnowledgeService:
                     continue
                 await self._process_job(job)
             except asyncio.CancelledError:
-                if job:
-                    await asyncio.to_thread(self.repository.release_job, job['id'], self.owner_id)
                 raise
             except Exception:
                 logger.exception('Knowledge queue operation failed')
-                # Operational DB failures must not permanently kill the queue.
                 if job:
-                    with suppress(Exception):
-                        await asyncio.to_thread(self.repository.release_job, job['id'], self.owner_id)
+                    await self._settle(job['id'], self.repository.fail_job,
+                                       'ingestion_failed', '入库异常，请检查服务日志。')
                 await asyncio.sleep(self.poll_interval_seconds)
 
     async def _process_job(self, job):
+        retry = job.get("_retry", {})
+        checkpoint = retry.get("checkpoint")
+        parsed = descriptor = None
+        phase = "configuration"
         try:
             options = {"max_pages": self.max_pages, "artifacts_path": self.docling_artifacts}
             parser_name, media_type = job["parser_name"], job["blob"]["media_type"]
@@ -134,28 +191,76 @@ class KnowledgeService:
                 from great_agent.knowledge.parser_adapters import parser_cache_descriptor
                 host_parser = parser_name
                 descriptor = await asyncio.to_thread(parser_cache_descriptor, parser_name, media_type, **options)
-            while True:
-                reservation = await asyncio.to_thread(self.repository.claim_extraction, job["id"],
-                                                      self.owner_id, descriptor)
-                if reservation == "finished":
-                    return
-                if reservation == "claimed":
-                    break
+            phase = "reservation"
+            reservation = await _write(self.repository.claim_extraction, job["id"], self.owner_id, descriptor)
+            if reservation == "busy":
+                # Coalesce simultaneous requests once, then yield the queue.
                 await asyncio.sleep(self.poll_interval_seconds)
-            if job["request_id"] == "upload" and await asyncio.to_thread(
+                reservation = await _write(self.repository.claim_extraction, job["id"], self.owner_id, descriptor)
+            if reservation == "finished":
+                return
+            if reservation == "busy":
+                await self._settle(job["id"], self.repository.defer_job, {**retry, "stage": phase}, 2)
+                return
+            if reservation != "claimed":
+                raise ValueError("unexpected extraction reservation")
+            phase = "reuse"
+            if job["request_id"] == "upload" and not checkpoint and await _write(
                     self.repository.reuse_parsed_job, job["id"], self.owner_id, descriptor):
                 return
-            parsed = await self._parse({**job, "parser_name": host_parser})
-            if await asyncio.to_thread(self.repository.mark_indexing, job['id'], self.owner_id):
-                await asyncio.to_thread(self.repository.publish_job, job['id'], self.owner_id,
-                                        parsed.model_dump(mode='json'), cache_descriptor=descriptor)
+            phase = "checkpoint" if checkpoint else "parse"
+            if checkpoint:
+                parsed = await asyncio.to_thread(load_checkpoint, self.storage, job, descriptor, checkpoint)
+            else:
+                parsed = await self._parse({**job, "parser_name": host_parser})
+            phase = "publish"
+            if await _write(self.repository.mark_indexing, job['id'], self.owner_id):
+                if await _write(self.repository.publish_job, job['id'], self.owner_id,
+                                parsed.model_dump(mode='json'), cache_descriptor=descriptor):
+                    await self._clear(checkpoint)
         except asyncio.CancelledError:
-            await asyncio.to_thread(self.repository.release_job, job["id"], self.owner_id)
+            await self._settle(job["id"], self.repository.release_job)
             raise
         except (ParserFailure, SkillError) as error:
-            await asyncio.to_thread(self.repository.fail_job, job['id'], self.owner_id, error.code, str(error)[:1500])
-        except (ValueError, OSError) as error:
-            await asyncio.to_thread(self.repository.fail_job, job['id'], self.owner_id, 'parse_failed', str(error)[:1500])
+            await self._settle(job['id'], self.repository.fail_job, error.code,
+                               str(error)[:1500], cleanup=checkpoint)
+        except Exception as error:
+            kind = failure(error)
+            attempt = retry.get("attempt", 0)
+            logger.warning("ingestion_error job=%s stage=%s attempt=%s reason=%s type=%s",
+                           job["id"], phase, attempt + 1, kind, type(error).__name__)
+            if kind == "unknown_commit":
+                try:
+                    state = await asyncio.to_thread(self.repository.publication_state, job["id"], self.owner_id)
+                except Exception:
+                    # The transition below is itself an ownership check. It cannot
+                    # requeue or overwrite a job that committed in the meantime.
+                    state = "unverified"
+                if state == "committed":
+                    await self._clear(checkpoint)
+                    return
+                if state == "lost":
+                    return
+            if kind in ("busy", "retry_transaction", "unknown_commit") and attempt < len(_RETRY_DELAYS):
+                try:
+                    if parsed is not None and not checkpoint:
+                        checkpoint = await asyncio.to_thread(save_checkpoint, self.storage, job, descriptor, parsed)
+                except (ValueError, OSError):
+                    await self._settle(job["id"], self.repository.fail_job, "checkpoint_failed",
+                                       "无法保存发布重试结果，请检查存储空间。")
+                    return
+                delay = _RETRY_DELAYS[attempt] * random.uniform(0.85, 1.15)
+                metadata = {"stage": phase, "attempt": attempt + 1, "reason": kind, "checkpoint": checkpoint}
+                await self._settle(job["id"], self.repository.defer_job, metadata, delay)
+                return
+            # A statement timeout can be caused by the same COPY on every
+            # attempt. Don't retry it, or a user cancellation, as a lock wait.
+            reason = {"timeout": "statement_timeout", "cancelled": "cancelled",
+                      "busy": "retry_exhausted", "retry_transaction": "retry_exhausted",
+                      "unknown_commit": "commit_unconfirmed"}.get(kind, "failed")
+            code = f"{phase}_{reason}"
+            message = f"入库阶段 {phase} 未完成，原因 {reason}，共尝试 {attempt + 1} 次。"
+            await self._settle(job["id"], self.repository.fail_job, code, message, cleanup=checkpoint)
 
     async def _parse(self, job):
         if self._context is not None:

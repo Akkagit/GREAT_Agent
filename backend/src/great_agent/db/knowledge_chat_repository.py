@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager
 from uuid import uuid4
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, tuple_
 
 from great_agent.adapters.model_provider import MODEL_ERROR_MESSAGES
 from great_agent.db import knowledge_artifacts as artifacts
@@ -492,6 +492,29 @@ class KnowledgeChatRepository:
                     or snapshot.get('scope_mode')!='selected' or snapshot['document_versions']!=[]):
                 raise KnowledgeChatScopeChanged('invalid unbound conversation scope')
             current_ids = set(json.loads(binding.document_ids_json)) if binding.scope_mode == 'selected' else None
+            if pg.postgres(session) and snapshot['document_versions']:
+                # A fixed snapshot can include a historical version. Fetch its live
+                # authorization and blob identity in one query, never by active version.
+                sources = snapshot['document_versions']
+                identifiers = {s['document_id'] for s in sources}
+                if len(identifiers) != len(sources):
+                    raise KnowledgeChatScopeChanged('duplicate snapshot source')
+                if current_ids is not None and not identifiers.issubset(current_ids):
+                    raise KnowledgeChatScopeChanged('knowledge source was disabled or scope was revoked')
+                rows = session.execute(select(Document.id, Version.id, Blob.sha256)
+                    .select_from(Document).join(Version, Version.document_id == Document.id)
+                    .join(Blob, Blob.id == Document.blob_id)
+                    .where(Document.base_id == binding.base_id, Document.enabled.is_(True),
+                           Document.id.in_(identifiers), Version.status.in_(_PUBLISHED),
+                           Version.id.in_([s['version_id'] for s in sources])))
+                current = {(doc, version): sha for doc, version, sha in rows}
+                for source in sources:
+                    pair = (source['document_id'], source['version_id'])
+                    if pair not in current:
+                        raise KnowledgeChatScopeChanged('knowledge source was disabled or scope was revoked')
+                    if current[pair] != source['sha256']:
+                        raise KnowledgeChatScopeChanged('knowledge source identity changed')
+                return snapshot
             seen = set()
             for source in snapshot['document_versions']:
                 identifier = source['document_id']
@@ -533,6 +556,50 @@ class KnowledgeChatRepository:
         with self.sessions() as session:
             self._revalidate(session, snapshot)
             return self._chunk(session, snapshot, chunk_id)
+
+    @staticmethod
+    def _snapshot_chunks(session, snapshot, predicate):
+        """Resolve shared text while retaining the authorized shell's local IDs."""
+        sources = {(s['document_id'], s['version_id']): s for s in snapshot['document_versions']}
+        chunks = artifacts.CHUNKS
+        rows = session.execute(select(chunks).where(predicate,
+            chunks.c.version_id.in_([v for _, v in sources])))
+        result = {}
+        for row in rows:
+            source = sources.get((row.document_id, row.version_id))
+            if source is not None:
+                result[row.id] = {**_serialize(row), 'chunk_id': row.id, 'base_id': snapshot['base_id'],
+                                  'title': source['title'], 'filename': source['filename'],
+                                  'source_sha256': source['sha256']}
+        return result
+
+    def read_retrieval_parents(self, snapshot, query, chunk_ids, *, include_coverage, generation=None):
+        """Recheck the snapshot after both channels, then hydrate the union once."""
+        with self.sessions() as session:
+            self._revalidate(session, snapshot)
+            if not chunk_ids:
+                return {}, None
+            parents = self._snapshot_chunks(session, snapshot, artifacts.CHUNKS.c.id.in_(chunk_ids))
+            coverage = None
+            if include_coverage and parents and pg.postgres(session):
+                from great_agent.pg.search import lexical_coverage
+                pairs = snapshot['document_versions']
+                coverage = lexical_coverage(session, snapshot['base_id'], query, list(parents),
+                                            [p['document_id'] for p in pairs], [p['version_id'] for p in pairs],
+                                            generation=generation)
+            return parents, coverage
+
+    def following_snapshot_chunks(self, snapshot, anchors):
+        """Only resolve immediate successors of the requested local parents."""
+        if not anchors:
+            return {}
+        targets = {(a['document_id'], a['version_id'], a['ordinal'] + 1): a['id'] for a in anchors}
+        chunks = artifacts.CHUNKS
+        with self.sessions() as session:
+            self._revalidate(session, snapshot)
+            rows = self._snapshot_chunks(session, snapshot,
+                tuple_(chunks.c.document_id, chunks.c.version_id, chunks.c.ordinal).in_(list(targets)))
+            return {targets[(r['document_id'], r['version_id'], r['ordinal'])]: r for r in rows.values()}
 
     def read_snapshot_pages(self, snapshot, *, limit=None, include_elements=False):
         """Read stored page text from the exact authorized versions, never active replacements."""
@@ -611,7 +678,7 @@ class KnowledgeChatRepository:
             return [(role, self._chunk(session, snapshot, best[role]))
                     for role in ('abstract', 'conclusion', 'introduction') if role in best]
 
-    def search_snapshot(self, snapshot, query, limit=20):
+    def search_snapshot(self, snapshot, query, limit=20, *, ids_only=False):
         if not isinstance(query, str) or '\0' in query or len(query) > 4000:
             raise KnowledgeChatValidationError('invalid query')
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
@@ -624,8 +691,18 @@ class KnowledgeChatRepository:
             if pg.postgres(session):
                 from great_agent.pg.search import lexical
                 pairs = snapshot["document_versions"]
-                matches = lexical(session, snapshot["base_id"], query, limit,
-                                  [p["document_id"] for p in pairs], [p["version_id"] for p in pairs], expanded=terms)
+                docs, versions = [p["document_id"] for p in pairs], [p["version_id"] for p in pairs]
+                if ids_only:
+                    # Hybrid retrieval resolves these together with dense-only parents.
+                    matches, generation = lexical(session, snapshot["base_id"], query, limit, docs, versions,
+                                                  expanded=terms, return_generation=True)
+                    return {'mode': 'lexical', 'lexical_generation': generation,
+                            'items': [{'chunk_id': ident, 'score': float(score)} for ident, score in matches]}
+                matches = lexical(session, snapshot["base_id"], query, limit, docs, versions, expanded=terms)
+                parents = self._snapshot_chunks(session, snapshot, artifacts.CHUNKS.c.id.in_(
+                    [ident for ident, _ in matches]))
+                return {'mode': 'lexical', 'items': [{**parents[ident], 'score': float(score)}
+                                                      for ident, score in matches if ident in parents]}
             else:
                 ensure_lexical_generation(session.connection())
                 parameters = {'match': ' OR '.join('"' + term.replace('"', '""') + '"' for term in terms),
@@ -685,7 +762,26 @@ class KnowledgeChatRepository:
         return {**evidence, 'source_kind': 'page', 'chunk_id': None,
                 'title': source['title'], 'filename': source['filename']}
 
-    def _validate_evidence(self, session, snapshot, evidence, *, formula_sources=None):
+    def _validate_evidence_list(self, session, snapshot, evidence, *, formula_sources):
+        # Read fresh on every save/replay. Never carry a body cache across a
+        # transaction or scope check. A source and its spans often share IDs.
+        parents = None
+        if pg.postgres(session):
+            ids = set()
+            for item in evidence:
+                if not isinstance(item, dict) or item.get('source_kind', 'chunk') != 'chunk':
+                    continue
+                if isinstance(item.get('chunk_id'), str):
+                    ids.add(item['chunk_id'])
+                spans = item.get('source_spans')
+                if isinstance(spans, list):
+                    ids.update(span['chunk_id'] for span in spans
+                               if isinstance(span, dict) and isinstance(span.get('chunk_id'), str))
+            parents = self._snapshot_chunks(session, snapshot, artifacts.CHUNKS.c.id.in_(ids)) if ids else {}
+        return [self._validate_evidence(session, snapshot, item, formula_sources=formula_sources,
+                                        parents=parents) for item in evidence]
+
+    def _validate_evidence(self, session, snapshot, evidence, *, formula_sources=None, parents=None):
         if not isinstance(evidence, dict):
             raise KnowledgeChatValidationError('invalid evidence')
         try:
@@ -696,7 +792,8 @@ class KnowledgeChatRepository:
                 return self._validate_page_evidence(session, snapshot, evidence)
             if kind != 'chunk' or evidence.get('page_id') is not None:
                 raise KnowledgeChatValidationError('invalid evidence source kind')
-            chunk = self._chunk(session, snapshot, evidence['chunk_id'])
+            chunk = parents[evidence['chunk_id']] if parents is not None else self._chunk(
+                session, snapshot, evidence['chunk_id'])
             if any(evidence[key] != chunk[key] for key in ('document_id', 'version_id', 'source_sha256')):
                 raise KnowledgeChatValidationError('evidence source identity mismatch')
             body = evidence['evidence_text']
@@ -707,7 +804,8 @@ class KnowledgeChatRepository:
                 raise KnowledgeChatValidationError('evidence requires source spans')
             excerpts, locations = [], []
             for span in spans:
-                parent = self._chunk(session, snapshot, span['chunk_id'])
+                parent = parents[span['chunk_id']] if parents is not None else self._chunk(
+                    session, snapshot, span['chunk_id'])
                 if parent['document_id'] != chunk['document_id'] or parent['version_id'] != chunk['version_id']:
                     raise KnowledgeChatValidationError('evidence span source mismatch')
                 start, end = span['start'], span['end']
@@ -742,7 +840,7 @@ class KnowledgeChatRepository:
             _, _, trace = self._owned(session, run_id)
             snapshot = self._revalidate(session, json.loads(trace.snapshot_json))
             formula_sources=set()
-            validated = [self._validate_evidence(session, snapshot, item,formula_sources=formula_sources) for item in evidence]
+            validated = self._validate_evidence_list(session, snapshot, evidence, formula_sources=formula_sources)
             if len({item['source_id'] for item in validated}) != len(validated):
                 raise KnowledgeChatValidationError('duplicate evidence source ID')
             trace.queries_json, trace.candidates_json = _json(queries), _json(candidates)
@@ -761,8 +859,8 @@ class KnowledgeChatRepository:
             if not self._zotero_available(session, trace):
                 raise KnowledgeChatScopeChanged('zotero scope changed')
             formula_sources=set()
-            evidence = [self._validate_evidence(session, snapshot, item,formula_sources=formula_sources)
-                        for item in json.loads(trace.evidence_json)]
+            evidence = self._validate_evidence_list(session, snapshot, json.loads(trace.evidence_json),
+                                                     formula_sources=formula_sources)
             by_source = {item['source_id']: item for item in evidence}
             web_blocks = []
             external = snapshot.get('web_search') or snapshot.get('academic_search')
@@ -908,8 +1006,7 @@ class KnowledgeChatRepository:
             previous['document_versions'] = [source for source in previous['document_versions'] if source['document_id'] in used_ids]
             try:
                 self._revalidate(session, previous)
-                for item in evidence:
-                    self._validate_evidence(session, previous, item,formula_sources=formula_sources)
+                self._validate_evidence_list(session, previous, evidence, formula_sources=formula_sources)
             except (KnowledgeChatValidationError, KnowledgeChatNotFound):
                 continue
             allowed.add(run.id)

@@ -7,8 +7,9 @@ import json
 from pathlib import Path
 
 from great_agent.knowledge.parsers import (
-    CHUNKER_VERSION, OVERLAP_TOKENS, PUBLISHER_TERMS_FILTER_VERSION, TARGET_TOKENS,
+    PUBLISHER_TERMS_FILTER_VERSION, chunk_config, element_config,
 )
+from great_agent.knowledge.retrieval_profile import use_v3
 
 ADAPTER_VERSION = 'normalized-document-1'
 SUPPORTED_PARSERS = {'pdfplumber': '文字提取', 'docling': 'Docling（本地模型）'}
@@ -41,12 +42,11 @@ def parser_cache_descriptor(parser_name, media_type, *, max_pages, artifacts_pat
     if type(max_pages) is not int or not 1 <= max_pages <= 300:
         raise ValueError('page limit must be between 1 and 300')
     actual = parser_name if media_type == 'application/pdf' else 'text'
+    v3 = actual != 'text' and use_v3()
     config = {'media_type': media_type, 'max_pages': max_pages,
-              'chunker_version': CHUNKER_VERSION, 'target_estimated_tokens': TARGET_TOKENS,
-              'overlap_estimated_tokens': OVERLAP_TOKENS, 'bbox_coordinates': 'pdf_points_top_left',
-              'publisher_terms_filter_version': PUBLISHER_TERMS_FILTER_VERSION}
-    if actual == 'pdfplumber':
-        config.update(page_coordinate_version='pdfplumber-media-1', equation_region_version='numbered-formula-region-1')
+              **chunk_config(v3=v3),
+              'publisher_terms_filter_version': PUBLISHER_TERMS_FILTER_VERSION,
+              **element_config(actual, v3=v3)}
     if actual == 'docling':
         root = Path(artifacts_path).resolve() if artifacts_path else None
         # Model directory changes invalidate reuse; no downloads/import needed.
