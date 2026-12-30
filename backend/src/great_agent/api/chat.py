@@ -50,11 +50,13 @@ async def create_chat_proposal(
     app = http_request.scope.get("app")
     settings = getattr(getattr(app, "state", None), "settings", None)
     if settings is not None:
+        registry = getattr(services.chat_service, 'model_registry', None)
+        model = registry.resolve('default', 'conversation') if registry else settings.model
         start_record.update({
-            "model": settings.model.name,
-            "request_timeout_seconds": settings.model.request_timeout_seconds,
-            "read_timeout_seconds": settings.model.read_timeout_seconds,
-            "max_tokens": settings.model.max_tokens,
+            "model": model.name,
+            "request_timeout_seconds": model.request_timeout_seconds,
+            "read_timeout_seconds": model.read_timeout_seconds,
+            "max_tokens": model.max_tokens,
         })
     logger.info("chat_request_started %s", json.dumps(start_record))
     generation = asyncio.create_task(services.chat_service.propose(

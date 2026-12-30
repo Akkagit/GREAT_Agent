@@ -54,6 +54,7 @@ async function renderComposer(surface: 'knowledge' | 'research') {
 it.each(['knowledge', 'research'] as const)('%s sends on Enter, inserts Alt+Enter in the draft, and keeps a pending follow-up unsent', async surface => {
   const user = userEvent.setup()
   const { input, post } = await renderComposer(surface)
+  expect(input).not.toHaveAttribute('rows', '3')
   fireEvent.change(input, { target: { value: '第一行' } })
   await waitFor(() => expect(screen.getByRole('button', { name: surface === 'knowledge' ? '发送' : '发送问题' })).toBeEnabled())
   await user.click(input)
@@ -70,6 +71,7 @@ it.each(['knowledge', 'research'] as const)('%s sends on Enter, inserts Alt+Ente
   expect(input).toHaveValue(surface === 'knowledge' ? '' : '第一行\n第二行')
 
   await user.clear(input)
+  expect(input).toHaveValue('')
   await user.type(input, '等待中的草稿')
   await user.keyboard('{Enter}')
   expect(post).toHaveBeenCalledTimes(1)

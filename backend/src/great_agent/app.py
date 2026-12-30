@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager, suppress
 import asyncio
 import mimetypes
 
+from great_agent.cloud_models import CloudModelRegistry, CloudModelError
+from great_agent.api.admin_models import router as admin_models_router
 from great_agent.api.dependencies import AppServices
 from great_agent.api.conversations import router as conversations_router
 from great_agent.api.chat import router as chat_router
@@ -36,7 +38,7 @@ from great_agent.skills.errors import SkillError
 
 
 def create_app(
-    settings: AppSettings, *, services: AppServices | None = None
+    settings: AppSettings, *, services: AppServices | None = None, model_registry: CloudModelRegistry | None = None
 ) -> FastAPI:
     # Windows registry associations can override Python's .mjs MIME as plain
     # text. ES module workers require JavaScript, including self-hosted PDF.js.
@@ -113,6 +115,8 @@ def create_app(
     app.include_router(diagnostics_router)
     from great_agent.api.usage import router as usage_router
     app.include_router(usage_router)
+    app.state.cloud_model_registry = model_registry or CloudModelRegistry(settings.database_path, settings.model)
+    app.include_router(admin_models_router)
     from great_agent.api.solver_configurations import router as solver_configurations_router
     from great_agent.solver_config.store import ConfigurationStore
     limits = settings.solver_configuration
@@ -164,6 +168,8 @@ def create_app(
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError):
+        if request.url.path.startswith('/api/v1/admin/models'):
+            return error_response(422, 'invalid_model_input', '模型参数格式有误，请检查必填项、版本号及参数范围。')
         if request.url.path.startswith(('/api/v1/connectors/', '/api/v1/service-instances', '/api/v1/sources')):
             return JSONResponse(status_code=422, content={'detail': {
                 'code': 'INVALID_CONNECTOR_INPUT', 'message': '连接参数格式有误，请检查后重试。'}},
@@ -198,6 +204,10 @@ def create_app(
                 }
             },
         )
+
+    @app.exception_handler(CloudModelError)
+    async def cloud_model_error(request: Request, error: CloudModelError):
+        return error_response(error.status_code, error.code, error.message)
 
     @app.exception_handler(ResearchError)
     async def research_error(request: Request, error: ResearchError):

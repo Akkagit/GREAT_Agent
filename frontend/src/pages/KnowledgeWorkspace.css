@@ -54,7 +54,7 @@
 .kw-citation small { display: block; color: #647188; margin-top: 5px; }
 .kw-composer { flex-shrink: 0; border: 1px solid #b7c7e2; border-radius: 16px; margin: 10px 18px 16px; padding: 10px 12px; background: #fff; }
 .kw-composer:focus-within { border-color: #809cc9; box-shadow: 0 0 0 2px rgb(29 78 216 / 5%); }
-.kw-composer textarea.ant-input { border: 0; box-shadow: none; resize: none; padding: 3px 2px; font-size: 14px; line-height: 1.6; }
+.kw-composer textarea.ant-input { border: 0; box-shadow: none; resize: none; padding: 3px 2px; font-size: 14px; line-height: 1.6; max-height: clamp(110px, 24vh, 220px) !important; overflow-y: auto !important; scrollbar-width: thin; scroll-padding-block: 4px; }
 .kw-composer-actions { display: flex; justify-content: flex-end; align-items: center; gap: 4px; padding-top: 8px; min-width: 0; }
 .kw-composer-actions .kw-model-button { min-width: 0; max-width: 60%; }
 .kw-model-button > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

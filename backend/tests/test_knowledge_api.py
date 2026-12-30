@@ -19,7 +19,7 @@ def knowledge_app(tmp_path):
     settings = AppSettings.model_validate({
         'project_root':str(tmp_path), 'run_root':str(tmp_path/'runs'),
         'database_path':str(tmp_path/'app.db'), 'conversation':{'enabled':False},
-        'model':{'name':'test-only', 'base_url':'https://example.invalid'},
+        'model':{'name':'test-only', 'base_url':'https://example.invalid', 'api_key':'offline-fixture'},
         'knowledge':{'poll_interval_seconds':0.02,'parser_timeout_seconds':20},
         'pppflt':{'executable':str(tmp_path/'unused.exe'),'template_path':str(tmp_path/'unused.xml'),
                   'observation_root':str(tmp_path/'obs'),'product_root':str(tmp_path/'products')},

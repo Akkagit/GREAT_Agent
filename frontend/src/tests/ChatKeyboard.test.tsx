@@ -20,6 +20,7 @@ describe('chat composer keyboard', () => {
     const onSend = vi.fn(async () => {})
     render(<ChatPanel messages={[]} busy={false} onSend={onSend} />)
     const input = screen.getByRole('textbox', { name: 'Message' })
+    expect(input).not.toHaveAttribute('rows', '3')
     await user.type(input, '第一行')
     await user.keyboard('{Alt>}{Enter}{/Alt}')
     await user.type(input, '第二行')
@@ -27,6 +28,7 @@ describe('chat composer keyboard', () => {
     expect(onSend).not.toHaveBeenCalled()
     await user.keyboard('{Enter}')
     expect(onSend).toHaveBeenCalledExactlyOnceWith('第一行\n第二行')
+    expect(input).toHaveValue('')
   })
 
   it.each([

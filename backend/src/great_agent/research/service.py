@@ -14,6 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from great_agent.adapters.model_provider import ModelProviderError, ModelTimeout
 from great_agent.adapters.model_streaming import model_preview
 from great_agent.db.file_display_titles import read_titles, write_title
+from great_agent.cloud_models import CloudModelRegistry, PublicModelTransport
 from great_agent.research.engine import MODES, ResearchEngine, model_fingerprint
 from great_agent.research.errors import ResearchError
 from great_agent.research.titles import DEFAULT_TITLE
@@ -43,7 +44,9 @@ def _evidence_file_target(evidence):
 
 
 class ResearchService:
-    def __init__(self, repository, materials, settings, *, engine=None, skill_library=None):
+    def __init__(self, repository, materials, settings, *, engine=None, skill_library=None,
+                 model_registry: CloudModelRegistry | None = None):
+        self.model_registry = model_registry
         self.skill_library = skill_library
         self.repository, self.materials, self.settings = repository, materials, settings
         override = settings.research.model
@@ -54,11 +57,22 @@ class ResearchService:
         self.engine = engine or ResearchEngine(self.model_settings)
 
     def model_profiles(self):
+        profiles = (self.model_registry.list_public_profiles('research') if self.model_registry
+                    else self.model_settings.public_profiles())
         return [{**profile,
                  'capabilities': ['tool_calling', 'citations', 'multi_turn_research', 'read_only'],
-                 'modes': list(MODES)} for profile in self.model_settings.public_profiles()]
+                 'modes': list(MODES)} for profile in profiles]
+
+    def service_enabled(self):
+        return self.model_registry is None or self.model_registry.service_enabled()
+
+    def model_transport(self):
+        transport = getattr(self.engine, 'transport', None)
+        return transport or (PublicModelTransport() if self.model_registry else None)
 
     def _profile(self, profile):
+        if self.model_registry:
+            return self.model_registry.resolve(profile, 'research')
         if profile not in self.model_settings.profile_names():
             raise ResearchError('invalid_model_profile', '请选择已配置的科研模型。', 422)
         return self.model_settings.profile(profile)
@@ -66,6 +80,7 @@ class ResearchService:
     def catalog(self):
         result = self.materials.catalog()
         result['profiles'] = self.model_profiles()
+        result['service_enabled'] = self.service_enabled()
         return result
 
     def create_session(self, *, title='', goal='', materials=None, model_profile_id='default', mode='deep', creation_key=None):
@@ -191,6 +206,8 @@ class ResearchService:
         return self.repository.cancel(run_id)
 
     def retry(self, run_id, *, request_id):
+        if self.model_registry:
+            self._profile(self.repository.get_run(run_id)['model_profile_id'])
         return self.repository.retry_run(run_id, request_id=request_id)
 
     def _checked_evidence(self, run_id, alias):
@@ -425,6 +442,7 @@ class ResearchService:
             if selected is not self.model_settings:
                 engine = copy(engine)
                 engine.settings = selected
+                engine.transport = self.model_transport()
             if budget.get('model_fingerprint') and budget['model_fingerprint'] != model_fingerprint(selected):
                 raise ResearchError('model_profile_changed', '模型配置已变化；请基于当前配置发起新一轮。')
             context = await asyncio.to_thread(self._authorized_context, run['context'])

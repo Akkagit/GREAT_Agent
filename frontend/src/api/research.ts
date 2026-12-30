@@ -11,6 +11,7 @@ export function researchMaterialKey(value: ResearchMaterial | ResearchMaterial[]
     ? Object.fromEntries(Object.keys(nested).sort().map(key => [key, nested[key]])) : nested)
 }
 export interface ResearchCatalog {
+  service_enabled?: boolean
   experiments: { id: string; title: string; tasks: { id: string; year: number; doy: number; attempts: { id: string; number: number; status: string }[] }[] }[]
   sources: { id: string; name: string }[]
   documents: { id: string; title: string; custom_title?: string; zotero_title?: string; base_id: string; version_id: string }[]
@@ -49,6 +50,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   return value as T
 }
 export const researchApi = {
+  models: () => request<{ items: ResearchCatalog['profiles']; service_enabled?: boolean }>('/model-profiles'),
   catalog: () => request<ResearchCatalog>('/catalog'),
   list: () => request<{ items: ResearchSession[] }>('/sessions'),
   create: (input: { title?: string; goal?: string; materials?: ResearchMaterial[]; model_profile_id?: string; mode?: 'quick' | 'deep' }) => request<ResearchSession>('/sessions', 'POST', input),

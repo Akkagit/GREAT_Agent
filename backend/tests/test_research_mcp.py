@@ -82,7 +82,8 @@ async def test_suggestion_is_stateless_rejects_undeclared_calls_and_bad_input(re
         url = ROOT + '/desktop-mcp-plan'
         assert (await api.get(ROOT + '/capabilities')).json()['desktop_mcp_plan'] == 1
         assert (await api.post(url, json={**body, 'endpoint': 'https://example.com'})).status_code == 422
-        assert (await api.post(url, json={**body, 'model_profile_id': 'missing'})).status_code == 422
+        missing = await api.post(url, json={**body, 'model_profile_id': 'missing'})
+        assert missing.status_code == 409 and missing.json()['error']['code'] == 'cloud_model_not_found'
         assert (await api.post(url, json={**body, 'tools': body['tools'] * 2})).status_code == 422
         assert not requests
         res = await api.post(url, json=body)

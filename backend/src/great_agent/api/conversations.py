@@ -21,7 +21,8 @@ def list_conversations(experiment_id:UUID|None=None,conversations=Depends(servic
     return conversations.list_conversations(experiment_id)
 @router.get('/model-profiles')
 def model_profiles(conversations=Depends(service)):
-    return {'items':conversations.model_profiles()}
+    registry = getattr(conversations, 'model_registry', None)
+    return {'items': conversations.model_profiles(), 'service_enabled': registry is None or registry.service_enabled()}
 @router.get('/{conversation_id}',response_model=ConversationDetail)
 def detail(conversation_id:UUID,conversations=Depends(service)):
     return conversations.get_conversation(conversation_id)

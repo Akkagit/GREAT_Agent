@@ -10,6 +10,8 @@ from uuid import uuid4
 
 import httpx
 
+from great_agent.cloud_models import CloudModelRegistry, PublicModelTransport
+from great_agent.config import ModelSettings
 from great_agent.db.knowledge_chat_repository import KnowledgeChatValidationError
 
 TRANSLATION_VERSION = 'citation-translation-v4'
@@ -117,6 +119,8 @@ def _restore(translated, replacements):
 
 @dataclass
 class _Flight:
+    settings: ModelSettings
+    fingerprint: str
     task: asyncio.Task | None = None
     active: bool = True
     waiters: int = 0
@@ -128,18 +132,23 @@ def _consume(task):
 
 
 class KnowledgeTranslationService:
-    def __init__(self, repository, model_settings, *, source_validator, transport=None, timeout_seconds=45):
+    def __init__(self, repository, model_settings, *, source_validator, transport=None, timeout_seconds=45,
+                 model_registry: CloudModelRegistry | None = None):
+        self.model_registry = model_registry
         self.repository, self.model_settings = repository, model_settings
         self.source_validator, self.transport = source_validator, transport
         self.timeout_seconds = min(float(timeout_seconds), 45.0)
         if not 0 < self.timeout_seconds <= 45:
             raise ValueError('invalid translation timeout')
-        self.model_fingerprint = hashlib.sha256(json.dumps({
+        self._flights = {}
+        self._closed = False
+
+    @staticmethod
+    def _fingerprint(model_settings):
+        return hashlib.sha256(json.dumps({
             'profile':'default', 'name':model_settings.name, 'base_url':str(model_settings.base_url),
             'thinking':model_settings.thinking,
         }, sort_keys=True).encode()).hexdigest()
-        self._flights = {}
-        self._closed = False
 
     async def _validate(self, args, expected=None, flight=None):
         citation = await asyncio.to_thread(self.source_validator, *args)
@@ -155,10 +164,10 @@ class KnowledgeTranslationService:
         if self._closed or (flight is not None and not flight.active):
             raise asyncio.CancelledError()
 
-    def _key(self, citation, target):
+    def _key(self, citation, target, fingerprint):
         return hashlib.sha256(json.dumps([
             citation['id'], citation['version_id'], citation['source_sha256'],
-            citation['evidence_text_sha256'], target, self.model_fingerprint, TRANSLATION_VERSION,
+            citation['evidence_text_sha256'], target, fingerprint, TRANSLATION_VERSION,
         ], separators=(',', ':')).encode()).hexdigest()
 
     def _response(self, citation, target, translated, cached):
@@ -172,12 +181,14 @@ class KnowledgeTranslationService:
         if target_language not in ('zh-CN', 'en'):
             raise KnowledgeChatValidationError('unsupported translation language')
         args = (str(conversation_id), str(message_id), str(source_id))
-        key = (*args, target_language)
+        settings = self.model_registry.resolve('default', 'knowledge') if self.model_registry else self.model_settings
+        fingerprint = self._fingerprint(settings)
+        key = (*args, target_language, fingerprint)
         # No await between lookup, ownership and waiter registration: one event
         # loop owns all flights, even when two SQLite misses arrive together.
         flight = self._flights.get(key)
         if flight is None or not flight.active:
-            flight = _Flight()
+            flight = _Flight(settings, fingerprint)
             flight.task = asyncio.create_task(self._run(flight, args, target_language))
             flight.task.add_done_callback(_consume)
             self._flights[key] = flight
@@ -195,8 +206,8 @@ class KnowledgeTranslationService:
             # Commit only when a still-interested caller has passed its final
             # authorization. Cancellation before this point writes no cache.
             if not from_cache:
-                self.repository.put(self._key(citation, target_language), citation, target_language,
-                    self.model_fingerprint, TRANSLATION_VERSION, translated)
+                self.repository.put(self._key(citation, target_language, fingerprint), citation, target_language,
+                    fingerprint, TRANSLATION_VERSION, translated)
             return self._response(citation, target_language, translated, from_cache)
         finally:
             flight.waiters -= 1
@@ -224,14 +235,14 @@ class KnowledgeTranslationService:
 
     async def _produce(self, flight, args, target):
         citation = await self._validate(args, flight=flight)
-        key = self._key(citation, target)
+        key = self._key(citation, target, flight.fingerprint)
         cached = await asyncio.to_thread(self.repository.get, key)
         self._live(flight)
         if cached is not None:
             await self._validate(args, citation, flight)
             return citation, cached, True
         protected, replacements = _protect(citation['evidence_text'])
-        settings = self.model_settings
+        settings = flight.settings
         if not settings.api_key.get_secret_value().strip():
             raise KnowledgeTranslationError()
         payload = {'model':settings.name, 'messages':[
@@ -248,7 +259,8 @@ class KnowledgeTranslationService:
         try:
             # No retries, tools, prior messages, full document or shared answer
             # engine: exactly one physical request with a separate wall clock.
-            async with httpx.AsyncClient(transport=self.transport,
+            transport = self.transport or (PublicModelTransport() if self.model_registry else None)
+            async with httpx.AsyncClient(transport=transport,
                     timeout=httpx.Timeout(self.timeout_seconds, connect=min(settings.connect_timeout_seconds, self.timeout_seconds)),
                     follow_redirects=False) as client:
                 await self._validate(args, citation, flight)

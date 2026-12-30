@@ -137,14 +137,14 @@ async def call(function, *args, **kwargs):
 async def capabilities(s=Depends(service)):
     return {'private_sessions': True, 'desktop_runs': 1, 'desktop_options': 1, 'max_items': 50,
             'desktop_context': 2, 'desktop_mcp_plan': 1,
-            'profiles': s.model_profiles(), 'retention': '云端会持久保存获准摘录、问题、回答和运行记录。'}
+            'profiles': s.model_profiles(), 'service_enabled': s.service_enabled(), 'retention': '云端会持久保存获准摘录、问题、回答和运行记录。'}
 
 
 @router.post('/desktop-mcp-plan')
 async def desktop_mcp_plan(body: PlanRequest, s=Depends(service)):
     """An editable suggestion only. No tool execution or server conversation."""
     return await suggest_call(s._profile(body.model_profile_id), body,
-                              transport=getattr(s.engine, 'transport', None))
+                              transport=s.model_transport())
 
 
 @router.post('/desktop-preview')
@@ -173,7 +173,7 @@ async def sources(s=Depends(service)):
 
 @router.get('/model-profiles')
 async def profiles(s=Depends(service)):
-    return {'items': s.model_profiles()}
+    return {'items': s.model_profiles(), 'service_enabled': s.service_enabled()}
 
 
 @router.get('/sessions')

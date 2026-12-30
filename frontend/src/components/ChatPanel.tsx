@@ -29,7 +29,7 @@ interface ChatPanelProps {
   actions?: ReactNode
   skillControls?: ReactNode
   skillBlocked?: boolean
-  controls?: { models:ConversationModel[];settings:ConversationSettings;setSettings:(value:ConversationSettings)=>void;modelError?:string|null }
+  controls?: { models:ConversationModel[];settings:ConversationSettings;setSettings:(value:ConversationSettings)=>void;selected?:ConversationModel;modelLoading?:boolean;modelError?:string|null }
 }
 
 export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCard, readOnly, executionReady, stream, title='新对话', draftKey='default', actions, controls, skillControls, skillBlocked }: ChatPanelProps) {
@@ -50,10 +50,11 @@ export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCa
   const history = useRef<HTMLDivElement>(null)
   useEffect(() => { if (history.current) history.current.scrollTop = history.current.scrollHeight }, [messages])
 
+  const modelBlocked = controls?.modelLoading || !!controls?.modelError
   async function submit(event: FormEvent) {
     event.preventDefault()
     const trimmed = message.trim()
-    if (!trimmed || busy || skillBlocked) return
+    if (!trimmed || busy || skillBlocked || modelBlocked) return
     edit('')
     const accepted = await onSend(trimmed)
     if (accepted === false) {
@@ -87,7 +88,7 @@ export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCa
         {stream}
       </div>
       <form className="composer" onSubmit={submit}>
-        <Input.TextArea aria-label="Message" value={message} onChange={(event) => edit(event.target.value)} onKeyDown={event => handleChatKeyDown(event, edit)} placeholder="输入问题或需求…" rows={3} />
+        <Input.TextArea aria-label="Message" value={message} onChange={(event) => edit(event.target.value)} onKeyDown={event => handleChatKeyDown(event, edit)} placeholder="输入问题或需求…" autoSize={{ minRows: 2, maxRows: 10 }} />
         {progress && <div className="chat-request-status">
           <p role="status">{progress.status === 'generating'
             ? `正在回复，已等待 ${Math.floor(progress.elapsedMs / 1000)} 秒`
@@ -107,13 +108,13 @@ export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCa
             {progress.requestId && <small>请求编号：{progress.requestId}</small>}
           </details>}
         </div>}
-        {controls?.modelError && <p role="alert">{controls.modelError}</p>}
+        {controls?.modelError && <p role="alert" style={{ color: '#b54708' }}>{controls.modelError}</p>}
         <div className="chat-composer-toolbar">
           <div className="chat-composer-options">
             {skillControls}
             {controls && <>
-              <Dropdown trigger={['click']} disabled={busy} menu={{selectable:true,selectedKeys:[controls.settings.model_profile_id],items:controls.models.map(model=>({key:model.id,label:model.name,disabled:!model.configured})),onClick:({key})=>controls.setSettings({...controls.settings,model_profile_id:key})}}>
-                <Button type="text" size="small" aria-label="主模型" disabled={busy}>{controls.models.find(model=>model.id===controls.settings.model_profile_id)?.name ?? '主模型'}<span aria-hidden="true">⌄</span></Button>
+              <Dropdown trigger={['click']} disabled={busy} menu={{selectable:true,selectedKeys:[controls.selected?.id ?? controls.settings.model_profile_id],items:controls.models.map(model=>({key:model.id,label:model.name,disabled:!model.configured})),onClick:({key})=>controls.setSettings({...controls.settings,model_profile_id:key})}}>
+                <Button type="text" size="small" aria-label="主模型" disabled={busy}>{controls.selected?.name ?? (controls.modelError ? '模型不可用' : '主模型')}<span aria-hidden="true">⌄</span></Button>
               </Dropdown>
               <Dropdown trigger={['click']} disabled={busy} menu={{selectable:true,selectedKeys:[controls.settings.analysis_depth],items:[{key:'quick',label:'快速'},{key:'deep',label:'深入'}],onClick:({key})=>controls.setSettings({...controls.settings,analysis_depth:key as 'quick'|'deep'})}}>
                 <Button type="text" size="small" aria-label="分析深度" disabled={busy}>{controls.settings.analysis_depth==='deep'?'深入':'快速'}<span aria-hidden="true">⌄</span></Button>
@@ -123,7 +124,7 @@ export function ChatPanel({ messages, busy, onSend, progress, onCancel, renderCa
           </div>
           {progress?.status === 'generating' && onCancel
             ? <Button aria-label="取消回复" shape="circle" htmlType="button" onClick={onCancel}><span aria-hidden="true">■</span></Button>
-            : <Button aria-label={busy ? '正在回复…' : '发送'} shape="circle" type="primary" disabled={busy || skillBlocked || !message.trim()} htmlType="submit"><span aria-hidden="true">↑</span></Button>}
+            : <Button aria-label={busy ? '正在回复…' : '发送'} shape="circle" type="primary" disabled={busy || skillBlocked || modelBlocked || !message.trim()} htmlType="submit"><span aria-hidden="true">↑</span></Button>}
         </div>
       </form>
     </section>

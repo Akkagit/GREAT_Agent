@@ -8,7 +8,7 @@
 .chat-panel .chat-bubble.user{width:fit-content;max-width:80%;margin-inline-start:auto;margin-inline-end:0}
 .chat-panel .empty-message{padding:24px 0;color:var(--muted);font-size:16px;background:none;border:0}
 .chat-panel .composer{flex-shrink:0;margin:0 14px 14px;padding:10px 12px;border:1px solid var(--line);border-radius:16px;background:white;box-shadow:0 4px 18px #172c5110}
-.chat-panel .composer .ant-input{border:0;box-shadow:none;background:transparent;padding:5px 2px;min-height:64px;max-height:200px;resize:vertical}
+.chat-panel .composer .ant-input{border:0;box-shadow:none;background:transparent;padding:5px 2px;min-height:52px;resize:none;max-height:clamp(110px, 24vh, 220px)!important;overflow-y:auto!important;scrollbar-width:thin;scroll-padding-block:4px}
 .chat-panel .composer .chat-composer-toolbar{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:6px}
 .chat-panel .composer .ant-btn{width:auto;margin:0;flex-shrink:0}
 .chat-panel .composer .ant-btn-circle{width:34px;height:34px;min-width:34px}

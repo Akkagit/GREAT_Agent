@@ -9,6 +9,7 @@ import { SidebarSplit } from '../components/SidebarSplit'
 import { ResearchMaterials } from '../components/ResearchMaterials'
 import { ResearchEvidencePanel, type ResearchEvidenceSelection } from '../components/ResearchEvidencePanel'
 import { MarkdownContent } from '../components/MarkdownContent'
+import { cloudModelSelection, useCloudModelRefresh } from '../components/cloudModelSelection'
 import { ModelStream } from '../components/ModelStream'
 import { RenameTitleButton } from '../components/RenameTitleButton'
 import { useTitleEdits } from '../components/useTitleEdits'
@@ -87,6 +88,12 @@ export function ResearchWorkspace({ sessionId, onLocationChange, fileTitleEdits 
   const [error, setError] = useState<string | null>(null)
   const [newConversation, setNewConversation] = useState(() => activeSkillDraft('research'))
   const alive = useRef(true)
+  const refreshModels = useCallback(() => {
+    researchApi.models().then(result => {
+      if (alive.current) setCatalog(current => current && { ...current, profiles: result.items, service_enabled: result.service_enabled })
+    }).catch(() => { if (alive.current) setError('模型列表读取失败，请刷新重试。') })
+  }, [])
+  useCloudModelRefresh(refreshModels)
   useEffect(() => {
     alive.current = true
     Promise.allSettled([researchApi.catalog(), researchApi.list()]).then(([materials, history]) => {
@@ -228,6 +235,7 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
     if (detailRef.current) acceptDetail({ ...detailRef.current, active_run_id: terminal(next.status) ? null : next.id })
   }
   async function send(recover = false) {
+    if (modelWarning) return
     let current = detailRef.current
     if ((!recover && (skills.busy || skills.error)) || loading || (sessionId && !current) || lock.current || current?.active_run_id || draftRef.current.retry || (!recover && (draftRef.current.pending || materialsChanged))) return
     const question = draftRef.current.text.trim(), target = draftRef.current.target
@@ -290,6 +298,7 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
     if (detailRef.current) acceptDetail({ ...detailRef.current, active_run_id: terminal(next.status) ? null : next.id })
   }
   async function retryRun(recover = false) {
+    if (modelWarning) return
     if (!detailRef.current || detailRef.current.active_run_id || lock.current || draftRef.current.pending) return
     const intent = recover ? draftRef.current.retry : run && retryable(run.status) ? { run_id: run.id, request_id: crypto.randomUUID(), message: run.message } : undefined
     if (!intent || (!recover && draftRef.current.retry)) return
@@ -347,7 +356,8 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
   const sessionTitle = (detail && displayTitle(detail)) || '新对话'
   const runsById = new Map(detail?.runs?.map(historical => [historical.id, historical]) ?? [])
   if (run) runsById.set(run.id, run)
-  const profiles = catalog?.profiles ?? [{ id: 'default', name: '默认模型', configured: true }]
+  const profiles = catalog?.profiles ?? []
+  const { selected: selectedModel, warning: modelWarning } = cloudModelSelection(profiles, modelId, catalog?.service_enabled)
   const [historySearch, setHistorySearch] = useState('')
   const keyword = historySearch.trim().toLocaleLowerCase()
   const visibleSessions = keyword
@@ -400,7 +410,7 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
             active={!!activeRunId}
           />}
           {!!detail.items.length && <ResearchState items={detail.items} onFollowup={followup} onSource={(runId, alias) => { setSource({ sessionId: detail.id, runId, alias }); setMobilePane('chat') }} />}
-          {(activeRunId || run) && <ResearchRunStatus run={run} active={!!activeRunId} stage={detail.stage} onRetry={() => void retryRun()} retryDisabled={busy || !!draft.retry || !!draft.pending} />}
+          {(activeRunId || run) && <ResearchRunStatus run={run} active={!!activeRunId} stage={detail.stage} onRetry={() => void retryRun()} retryDisabled={!!modelWarning || busy || !!draft.retry || !!draft.pending} />}
         </section>
         <section id="research-reports-panel" className="research-report-view" role="tabpanel" aria-labelledby="research-reports-tab" hidden={view !== 'reports'}>{reports.length ? <><Select aria-label="已保存报告" virtual={false} value={selectedReport?.id} onChange={setReportId} options={reports.map(report => ({ value: report.id, label: displayTitle(report) }))} /><div className="rename-title-row"><h2>{reportTitle}</h2>
           {selectedReport && <RenameTitleButton key={selectedReport.id} label="科研报告" title={reportTitle}
@@ -408,24 +418,25 @@ function ResearchTopic({ draftIdentity, sessionId, onLocationChange, onNew, cata
         </div><p className="research-hint">已保存的固定版本 · {selectedReport?.created_at ?? selectedReport?.id}</p><MarkdownContent>{reportText}</MarkdownContent>{selectedReport?.snapshot?.evidence?.length ? <section className="research-report-sources" aria-label="报告证据"><h3>报告来源</h3>{selectedReport.snapshot.evidence.map(evidence => <div key={`${evidence.run_id}-${evidence.alias}`}><span>{evidence.title} · 轮次 {evidence.run_id}</span>{evidence.available ? <Button size="small" aria-label={`查看报告证据 ${evidence.run_id} ${evidence.alias}`} onClick={() => { setSource({ sessionId: detail.id, runId: evidence.run_id, alias: evidence.alias }); setMobilePane('chat') }}>[{evidence.alias}]</Button> : <Tag>来源当前不可用</Tag>}</div>)}</section> : null}</> : <p className="research-empty">完成分析后，可保存并在这里查看报告。</p>}</section>
       </>}
       <form className="research-composer" onSubmit={event => { event.preventDefault(); void send() }}>
+        {modelWarning && <Alert type="warning" role="alert" title={modelWarning}/>}
         {draft.target && <div className="research-followup"><strong>对此追问</strong><p>{draft.targetText}</p><Button type="text" size="small" onClick={() => updateDraft({ ...draftRef.current, target: undefined, targetText: undefined })}>取消追问目标</Button></div>}
-        <Input.TextArea aria-label="科研问题" autoFocus={!sessionId} value={draft.text} onChange={event => updateDraft({ ...draftRef.current, text: event.target.value })} onKeyDown={event => handleChatKeyDown(event, text => updateDraft({ ...draftRef.current, text }))} autoSize={{ minRows: 2, maxRows: 6 }} placeholder={isNew ? '输入研究问题，或选用下方的提问示例…' : '输入问题…'} />
+        <Input.TextArea aria-label="科研问题" autoFocus={!sessionId} value={draft.text} onChange={event => updateDraft({ ...draftRef.current, text: event.target.value })} onKeyDown={event => handleChatKeyDown(event, text => updateDraft({ ...draftRef.current, text }))} autoSize={{ minRows: 2, maxRows: 10 }} placeholder={isNew ? '输入研究问题，或选用下方的提问示例…' : '输入问题…'} />
         <div className="research-composer-actions">
           <div className="research-recovery-actions">
-            {draft.pending && <Button size="small" disabled={busy || !!activeRunId} onClick={() => void send(true)}>恢复提交</Button>}
-            {draft.retry && <Button size="small" disabled={busy || !!activeRunId} onClick={() => void retryRun(true)}>恢复重试</Button>}
+            {draft.pending && <Button size="small" disabled={!!modelWarning || busy || !!activeRunId} onClick={() => void send(true)}>恢复提交</Button>}
+            {draft.retry && <Button size="small" disabled={!!modelWarning || busy || !!activeRunId} onClick={() => void retryRun(true)}>恢复重试</Button>}
             {draft.staleRetryQuestion && <Button size="small" disabled={busy} onClick={continueOriginalQuestion}>以原问题继续追问</Button>}
           </div>
           <div className="research-send-controls">
             <SkillSelector selection={skills} disabled={busy || !!activeRunId || !!draft.pending || !!draft.retry} />
-            <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [modelId], items: profiles.map(profile => ({ key: profile.id, label: `${profile.name}${profile.configured ? '' : '（未配置）'}`, disabled: !profile.configured })), onClick: ({ key }) => { setModelId(key); stageMaterials(materials, key, mode) } }}>
-              <Button className="research-model-button" type="text" size="small" aria-label="科研主模型" disabled={busy}><span>{profiles.find(profile => profile.id === modelId)?.name ?? modelId}</span><span aria-hidden="true">⌄</span></Button>
+            <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [selectedModel?.id ?? modelId], items: profiles.map(profile => ({ key: profile.id, label: `${profile.name}${profile.configured ? '' : '（未配置）'}`, disabled: !profile.configured })), onClick: ({ key }) => { setModelId(key); stageMaterials(materials, key, mode) } }}>
+              <Button className="research-model-button" type="text" size="small" aria-label="科研主模型" disabled={busy}><span>{selectedModel?.name ?? '模型不可用'}</span><span aria-hidden="true">⌄</span></Button>
             </Dropdown>
             <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [mode], items: [{ key: 'quick', label: '快速' }, { key: 'deep', label: '深入' }], onClick: ({ key }) => { const next = key as 'quick' | 'deep'; setMode(next); stageMaterials(materials, modelId, next) } }}>
               <Button className="research-depth-button" type="text" size="small" aria-label="分析深度" disabled={busy}>{mode === 'quick' ? '快速' : '深入'}<span aria-hidden="true">⌄</span></Button>
             </Dropdown>
             {activeRunId ? <Button className="research-stop-button" danger aria-label="停止分析" disabled={busy} onClick={() => void stop()}><span aria-hidden="true">■</span></Button> : null}
-            <Button className="research-send-button" type="primary" htmlType="submit" aria-label="发送问题" loading={busy} disabled={skills.busy || !!skills.error || busy || !!activeRunId || !!draft.pending || !!draft.retry || !draft.text.trim() || materialsChanged}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5m-6 6 6-6 6 6" /></svg></Button>
+            <Button className="research-send-button" type="primary" htmlType="submit" aria-label="发送问题" loading={busy} disabled={!!modelWarning || skills.busy || !!skills.error || busy || !!activeRunId || !!draft.pending || !!draft.retry || !draft.text.trim() || materialsChanged}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5m-6 6 6-6 6 6" /></svg></Button>
           </div>
         </div>
       </form>

@@ -7,6 +7,7 @@ import type { RenamedTitle } from '../api/types'
 import type { WebCitation } from '../api/knowledgeChat'
 import { publicRetrieval, retrievalLabel, terminalKnowledgeStages, watchKnowledgeProgress } from '../monitoring/knowledgeProgress'
 import { MarkdownContent } from './MarkdownContent'
+import { cloudModelSelection } from './cloudModelSelection'
 import { ModelStream } from './ModelStream'
 import { RenameTitleButton } from './RenameTitleButton'
 import { useTitleEdits } from './useTitleEdits'
@@ -82,14 +83,14 @@ function messageFormulas(message: KnowledgeMessage) {
 
 interface Props {
   baseId: string; baseName?: string; scopeLabel?: string; scopeLoading?: boolean; chatId?: string; binding: Omit<KnowledgeBinding, 'binding_revision'>
-  profiles: KnowledgeModelProfile[]; onModelChange: (id: string) => void
+  profiles: KnowledgeModelProfile[]; serviceEnabled?: boolean; onModelChange: (id: string) => void
   onRestoreBinding: (binding: KnowledgeBinding) => void; onCreated: (conversation: KnowledgeConversation) => void
   onSource: (source: KnowledgeSourceSelection | null) => void
   newDraftId?: string; onUpdated?: (conversation: KnowledgeConversation) => void; onNew?: () => void
   onTitleRenamed?: (result: RenamedTitle) => void
   documentTitles?: ReadonlyMap<string, string>
 }
-export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chatId, binding, profiles, onModelChange, onRestoreBinding, onCreated, onSource, newDraftId = 'new', onUpdated, onNew, onTitleRenamed, documentTitles }: Props) {
+export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chatId, binding, profiles, serviceEnabled, onModelChange, onRestoreBinding, onCreated, onSource, newDraftId = 'new', onUpdated, onNew, onTitleRenamed, documentTitles }: Props) {
   const { titles, rememberTitle } = useTitleEdits()
   const [conversation, setConversation] = useState<KnowledgeConversation | null>(null)
   const [searchOn, setSearchOn] = useState(false)
@@ -126,7 +127,7 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
   const messageList = useRef<HTMLDivElement | null>(null)
   const composer = useRef<HTMLFormElement | null>(null)
   const onUpdatedRef = useRef(onUpdated)
-  const profile = profiles.find(item => item.id === binding.model_profile_id)
+  const { selected: profile, warning } = cloudModelSelection(profiles, binding.model_profile_id, serviceEnabled)
   const capabilities = Array.isArray(profile?.capabilities) ? profile.capabilities : []
   const privateSearch = conversation?.visibility !== 'shared' && !!profile?.configured
   const canSearch = privateSearch && capabilities.includes(baseId ? 'joint_search' : 'web_search')
@@ -217,7 +218,8 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
   function edit(value: string) { setDraft(value); writeDraft(draftKey.current, value) }
   // This explicit shortcut is answered by the server without a model request.
   const directoryShortcut = draft.trim() === '查看已连接 Zotero 文献库的目录结构'
-  const canAnswer = !scopeLoading && !!profile && (profile.configured || directoryShortcut)
+  const legacyShortcut = directoryShortcut && serviceEnabled === undefined && !!profile
+  const canAnswer = !scopeLoading && (!warning || legacyShortcut)
   function restoreQuestion(message: string) { if (!readDraft(draftKey.current)) edit(message) }
   async function send(messageOverride?: string) {
     const message = messageOverride ?? draft.trim()
@@ -344,7 +346,7 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
       {onNew && <Button size="small" onClick={onNew}>新建对话</Button>}
     </header>
     {testNotice && <p role="status" className="kw-test-notice">{testNotice}</p>}
-    {!profile?.configured && !directoryShortcut && !(retrievalMode === 'zotero_tools' && !draft.trim()) && <Alert type="warning" title="请在服务器配置模型凭据，再刷新模型列表。" />}
+    {warning && !legacyShortcut && <Alert type="warning" role="alert" title={serviceEnabled === undefined && profile && !profile.configured ? '请在服务器配置模型凭据，再刷新模型列表。' : warning} />}
     {error && !errorRequestId && <Alert type="error" title={error} role="alert" />}
     <div className="kw-messages" ref={messageList} aria-live="polite" aria-busy={loading || busy}>
       {loading && <p role="status">正在恢复文献对话…</p>}
@@ -412,7 +414,7 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
     </div>
     {scopeLabel && <div className="kw-context" aria-label="当前检索范围">{baseName && scopeLabel !== '普通对话' && <span>{baseName} ／ </span>}<strong>{scopeLabel}</strong></div>}
     <form className="kw-composer" ref={composer} onSubmit={event => { event.preventDefault(); void send() }}>
-      <Input.TextArea aria-label="文献问题" placeholder="直接提问，或查询 Zotero 文献库…" autoFocus={!chatId} value={draft} maxLength={2000} autoSize={{ minRows: 2, maxRows: 6 }} onChange={event => edit(event.target.value)} onKeyDown={event => handleChatKeyDown(event, edit)} />
+      <Input.TextArea aria-label="文献问题" placeholder="直接提问，或查询 Zotero 文献库…" autoFocus={!chatId} value={draft} maxLength={2000} autoSize={{ minRows: 2, maxRows: 10 }} onChange={event => edit(event.target.value)} onKeyDown={event => handleChatKeyDown(event, edit)} />
       <div className="kw-composer-actions">
         <Button size="small" type="text" aria-label="联网搜索" className="kw-search-toggle" aria-pressed={webSearch}
           disabled={!canSearch || loading || busy || !!conversation?.active_run_id} onClick={() => setSearchOn(value => !value)}
@@ -428,8 +430,8 @@ export function KnowledgeChat({ baseId, baseName, scopeLabel, scopeLoading, chat
         </Button>
         <Button type="text" size="small" aria-label="Zotero 快捷查询" disabled={loading || busy || !!conversation?.active_run_id} onClick={() => { setSearchOn(false); setAcademicOn(false); edit('查看已连接 Zotero 文献库的目录结构') }}>Zotero</Button>
         <SkillSelector selection={skills} disabled={loading || busy || !!conversation?.active_run_id} />
-        <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [binding.model_profile_id], items: [...profiles.map(item => ({ key: item.id, label: `${item.name}${item.configured ? '' : '（未配置）'}`, disabled: !item.configured })), { type: 'divider' as const }, { key: '__test_connection', label: testing ? '正在测试连接…' : '测试连接', disabled: testing || !profile }], onClick: ({ key }) => { if (key === '__test_connection') void testModel(); else onModelChange(key) } }}>
-          <Button className="kw-model-button" type="text" size="small" aria-label="回答模型" disabled={busy || loading}><span>{profile?.name || '选择模型'}</span><span aria-hidden="true">⌄</span></Button>
+        <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [profile?.id ?? binding.model_profile_id], items: [...profiles.map(item => ({ key: item.id, label: `${item.name}${item.configured ? '' : '（未配置）'}`, disabled: !item.configured })), { type: 'divider' as const }, { key: '__test_connection', label: testing ? '正在测试连接…' : '测试连接', disabled: testing || !profile }], onClick: ({ key }) => { if (key === '__test_connection') void testModel(); else onModelChange(key) } }}>
+          <Button className="kw-model-button" type="text" size="small" aria-label="回答模型" disabled={busy || loading}><span>{profile?.name || '模型不可用'}</span><span aria-hidden="true">⌄</span></Button>
         </Dropdown>
         <Dropdown trigger={['click']} placement="topRight" menu={{ selectable: true, selectedKeys: [analysisDepth], items: [{ key: 'quick', label: '快速' }, { key: 'deep', label: '深入' }], onClick: ({ key }) => { const value = key as 'quick' | 'deep'; setAnalysisDepth(value); writeDepth(draftKey.current, value) } }}>
           <Button className="kw-depth-button" type="text" size="small" aria-label="分析深度" disabled={busy || loading}>{analysisDepth === 'quick' ? '快速' : '深入'}<span aria-hidden="true">⌄</span></Button>

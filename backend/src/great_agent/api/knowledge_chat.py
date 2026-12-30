@@ -24,6 +24,8 @@ from great_agent.db.knowledge_chat_repository import (
 )
 from great_agent.db.knowledge_repository import KnowledgeNotFound
 from great_agent.db.knowledge_models import KnowledgeDocumentModel,KnowledgeVersionModel
+from great_agent.services.desktop_translation import CloudModelsPausedError, FAILURE_MESSAGE, PAUSED_MESSAGE
+from great_agent.services.knowledge_translation_service import KnowledgeTranslationError
 
 router=APIRouter(prefix='/api/v1/knowledge',tags=['knowledge-chat'])
 DB_BUSY_RETRY_SECONDS = 2
@@ -115,6 +117,8 @@ def chat_service(services=Depends(get_services)):
 
 
 def public_error(error):
+    if isinstance(error, CloudModelsPausedError):
+        return HTTPException(error.status_code, detail={'code': error.code, 'message': error.message})
     database_error = error.orig if isinstance(error, OperationalError) else error
     if isinstance(database_error, sqlite3.OperationalError):
         # Extended SQLite codes such as BUSY_SNAPSHOT share the low byte.
@@ -157,31 +161,83 @@ async def doi_lookup(body: DoiLookup, s=Depends(chat_service)):
     return await provider.lookup_doi(body.doi)
 
 
+async def _wait_for_disconnect(request):
+    while (await request.receive())['type'] != 'http.disconnect':
+        pass
+
+
 @router.post('/desktop-translate')
 async def desktop_translate(body: DesktopTranslateInput, request: Request, s=Depends(chat_service)):
-    from great_agent.services.knowledge_translation_service import KnowledgeTranslationError
     if not (body.title.strip() or body.abstract.strip()):
         raise HTTPException(422, detail='请输入标题或摘要。')
 
-    async def disconnected():
-        while (await request.receive())['type'] != 'http.disconnect':
-            pass
-
     generation = asyncio.create_task(s.desktop_translate(**body.model_dump()))
-    monitor = asyncio.create_task(disconnected())
+    monitor = asyncio.create_task(_wait_for_disconnect(request))
     try:
         await asyncio.wait((generation, monitor), return_when=asyncio.FIRST_COMPLETED)
         if generation.done():
             return await generation
         raise HTTPException(499, detail='翻译请求已取消。')
-    except KnowledgeChatValidationError as exc:
+    except (KnowledgeChatValidationError, CloudModelsPausedError) as exc:
         raise public_error(exc) from None
     except (TimeoutError, KnowledgeTranslationError):
-        raise HTTPException(502, detail='标题与摘要翻译未完成，请稍后重试。') from None
+        raise HTTPException(502, detail=FAILURE_MESSAGE) from None
     finally:
         for task in (generation, monitor):
             task.cancel()
         await asyncio.gather(generation, monitor, return_exceptions=True)
+
+
+@router.post('/desktop-translate/stream')
+async def desktop_translate_stream(body: DesktopTranslateInput, request: Request, s=Depends(chat_service)):
+    if not (body.title.strip() or body.abstract.strip()):
+        raise HTTPException(422, detail='请输入标题或摘要。')
+    # Resolve once before committing SSE headers so paused service returns HTTP 503.
+    settings = await call(s.desktop_translation_profile, body.model_profile_id)
+    queue = asyncio.Queue(maxsize=8)
+
+    async def emit(piece):
+        await queue.put(('delta', piece))
+
+    async def produce():
+        try:
+            result = await s.desktop_translate_stream(
+                settings=settings, emit=emit, **body.model_dump(exclude={'model_profile_id'}))
+        except CloudModelsPausedError:
+            await queue.put(('error', {'code': 'CLOUD_PAUSED', 'message': PAUSED_MESSAGE}))
+        except Exception:
+            await queue.put(('error', {'code': 'TRANSLATION', 'message': FAILURE_MESSAGE}))
+        else:
+            await queue.put(('done', result))
+
+    async def stream():
+        generation = asyncio.create_task(produce())
+        tasks = [generation]
+
+        async def disconnect():
+            await _wait_for_disconnect(request)
+            generation.cancel()
+            await queue.put((None, None))
+
+        # Starlette already listens for http.disconnect on ASGI < 2.4.
+        # Newer versions otherwise detect it only on the next write.
+        if tuple(map(int, request.scope.get('asgi', {}).get('spec_version', '2.0').split('.'))) >= (2, 4):
+            tasks.append(asyncio.create_task(disconnect()))
+        try:
+            while True:
+                event, data = await queue.get()
+                if event is None:
+                    break
+                yield f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                if event != 'delta':
+                    break
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    return StreamingResponse(stream(), media_type='text/event-stream',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 
 
 @router.post('/desktop-answer')
@@ -204,7 +260,7 @@ async def desktop_answer(body: DesktopQuestion, s=Depends(chat_service)):
 
 @router.get('/model-profiles')
 async def profiles(s=Depends(chat_service)):
-    return {'items':s.model_profiles()}
+    return {'items': s.model_profiles(), 'service_enabled': s.model_registry is None or s.model_registry.service_enabled()}
 
 
 @router.post('/model-profiles/{profile_id}/test')

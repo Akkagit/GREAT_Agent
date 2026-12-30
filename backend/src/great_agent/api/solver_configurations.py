@@ -157,7 +157,9 @@ async def proposal(config_id: str, body: Proposal, request: Request, lib=Depends
         raise Conflict("配置已更新，请重新生成修改提案。")
     changes = body.changes
     if body.message is not None:
-        task = asyncio.create_task(propose(request.app.state.settings.model, current, body.message))
+        from great_agent.cloud_models import PublicModelTransport
+        settings = request.app.state.cloud_model_registry.resolve('default', 'conversation')
+        task = asyncio.create_task(propose(settings, current, body.message, transport=PublicModelTransport()))
         try:
             while not task.done():
                 if await request.is_disconnected():

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Button, Modal, Popover } from 'antd'
 
 /** Visibility is a convenience; the server enforces administrator permissions. */
-export function AccountActions({onDashboard, onArchive}:{onDashboard?:()=>void; onArchive?:()=>void}) {
+export function AccountActions({onDashboard, onArchive}:{onDashboard?:(page:'usage'|'models')=>void; onArchive?:()=>void}) {
   const [administrator, setAdministrator] = useState(false)
   const [username, setUsername] = useState('')
   const [open, setOpen] = useState(false)
@@ -69,7 +69,8 @@ export function AccountActions({onDashboard, onArchive}:{onDashboard?:()=>void; 
   </>
   const actions = <div className={onArchive ? 'web-account-menu' : 'application-account'} aria-label="账号操作">
     {onArchive && <Button type="link" onClick={() => { setOpen(false); onArchive() }}>历史实验归档</Button>}
-    {administrator && <Button type="link" onClick={() => { setOpen(false); onDashboard?.() }} href={onDashboard?undefined:'/?admin=usage'}>管理看板</Button>}
+    {administrator && <Button type="link" onClick={() => { setOpen(false); onDashboard?.('usage') }} href={onDashboard?undefined:'/?admin=usage'}>管理看板</Button>}
+    {administrator && <Button type="link" onClick={() => { setOpen(false); onDashboard?.('models') }} href={onDashboard?undefined:'/?admin=models'}>云端模型管理</Button>}
     {administrator && <Button type="link" href="/admin/accounts">账号管理</Button>}
     <Button type="link" href="/account">账号设置</Button>
     <form method="post" action="/api/v1/auth/logout">

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Alert, Button, Modal, Tag } from 'antd'
 import { solverConfigurations as api, matchSolverInputs, type ParameterValue, type SolverCatalog, type SolverCheck, type SolverDraft, type SolverDraftSummary, type SolverField, type SolverProposal } from '../api/solverConfigurations'
 import { ResizableWorkbench } from '../components/ResizableWorkbench'
@@ -40,8 +40,23 @@ export function SolverConfigurationWorkspace({ configurationId, history, onNavig
   const xmlInput = useRef<HTMLInputElement>(null)
   const folderInput = useRef<HTMLInputElement>(null)
   const filesInput = useRef<HTMLInputElement>(null)
+  const questionInput = useRef<HTMLTextAreaElement>(null)
   const navigate = useRef(onNavigate)
   useEffect(() => { navigate.current = onNavigate }, [onNavigate])
+
+  useLayoutEffect(() => {
+    const input = questionInput.current
+    if (!input || (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content'))) return
+
+    const resize = () => {
+      const maxPx = Math.min(220, Math.max(110, window.innerHeight * 0.24))
+      input.style.height = 'auto'
+      input.style.height = `${Math.min(input.scrollHeight, maxPx)}px`
+    }
+    resize()
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [question])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -238,6 +253,6 @@ export function SolverConfigurationWorkspace({ configurationId, history, onNavig
     </Modal>
   </main>
 
-  const chat = <section className="solver-assistant"><header><h2>实验助手</h2><p>基于当前程序与算例调整参数</p>{draft && <div><Tag color="blue">{draft.variant.startsWith('pvt') ? 'GREAT-PVT' : 'GREAT-UPD'} / {draft.task}</Tag><Tag>{draft.filename}</Tag></div>}</header><div className="solver-messages"><p className="solver-assistant-note">{draft ? '已读取当前算例。可以描述需要调整的参数，也可以使用手动表单。修改提案接受后才会生效。' : '先选择解算程序和任务，再载入模板或导入算例 XML。'}</p>{sent && <p className="solver-user-message">{sent}</p>}{proposal && <article className="solver-proposal"><header><strong>参数修改提案</strong><Tag color="warning">待接受</Tag></header>{proposal.diff.map(diff => <div key={diff.field}><span>{diff.label}</span><strong>{display(diff.before)} → {display(diff.after)}</strong></div>)}<p>接受后重新检查输入与时间范围。</p><footer><Button type="primary" disabled={locked} onClick={accept}>接受修改</Button><Button disabled={locked} onClick={() => { setProposal(null); setSent('') }}>取消提案</Button></footer></article>}<p className="solver-hint">切换程序、任务或算例会建立新的配置。当前配置的历史版本保留。</p></div><form className="solver-composer" onSubmit={e => { e.preventDefault(); ask() }}><textarea aria-label="描述参数修改" value={question} disabled={locked || !draft || pending} onChange={e => setQuestion(e.target.value)} placeholder="描述你想调整的参数…" onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (!locked && !pending) ask() } }} /><div><small>Enter 发送 · Shift + Enter 换行</small><Button type="primary" htmlType="submit" aria-label="发送" disabled={locked || !draft || pending || !question.trim()}>发送</Button></div></form></section>
+  const chat = <section className="solver-assistant"><header><h2>实验助手</h2><p>基于当前程序与算例调整参数</p>{draft && <div><Tag color="blue">{draft.variant.startsWith('pvt') ? 'GREAT-PVT' : 'GREAT-UPD'} / {draft.task}</Tag><Tag>{draft.filename}</Tag></div>}</header><div className="solver-messages"><p className="solver-assistant-note">{draft ? '已读取当前算例。可以描述需要调整的参数，也可以使用手动表单。修改提案接受后才会生效。' : '先选择解算程序和任务，再载入模板或导入算例 XML。'}</p>{sent && <p className="solver-user-message">{sent}</p>}{proposal && <article className="solver-proposal"><header><strong>参数修改提案</strong><Tag color="warning">待接受</Tag></header>{proposal.diff.map(diff => <div key={diff.field}><span>{diff.label}</span><strong>{display(diff.before)} → {display(diff.after)}</strong></div>)}<p>接受后重新检查输入与时间范围。</p><footer><Button type="primary" disabled={locked} onClick={accept}>接受修改</Button><Button disabled={locked} onClick={() => { setProposal(null); setSent('') }}>取消提案</Button></footer></article>}<p className="solver-hint">切换程序、任务或算例会建立新的配置。当前配置的历史版本保留。</p></div><form className="solver-composer" onSubmit={e => { e.preventDefault(); ask() }}><textarea ref={questionInput} aria-label="描述参数修改" value={question} disabled={locked || !draft || pending} onChange={e => setQuestion(e.target.value)} placeholder="描述你想调整的参数…" onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (!locked && !pending) ask() } }} /><div><small>Enter 发送 · Shift + Enter 换行</small><Button type="primary" htmlType="submit" aria-label="发送" disabled={locked || !draft || pending || !question.trim()}>发送</Button></div></form></section>
   return <ResizableWorkbench idPrefix="solver-configuration" layoutKey="great-solver-configuration-layout-v1" labels={{ history: '实验与配置', center: '参数工作区', chat: '实验助手' }} history={<><Button className="solver-back" onClick={onClose}>返回实验对话</Button>{historyContent}</>} center={center} chat={chat} />
 }

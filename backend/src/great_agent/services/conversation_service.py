@@ -8,6 +8,7 @@ from time import perf_counter
 from uuid import UUID, uuid4
 from sqlalchemy import select, text
 from pydantic import ValidationError
+from great_agent.cloud_models import CloudModelRegistry, PublicModelTransport
 from great_agent.runtime.turn_skills import TurnSkills
 from great_agent.adapters.model_provider import canonicalize_station_selection, ModelProposalError, ModelProviderError, MODEL_ERROR_MESSAGES, ModelTimeout
 from great_agent.adapters.model_streaming import model_preview
@@ -77,7 +78,9 @@ class ConversationService:
 
     Agent state is memory only; every turn loads fresh domain permissions.
     """
-    def __init__(self, session_factory, *, plan_service, engine, timeout_seconds=90, execution_service=None, skill_library=None):
+    def __init__(self, session_factory, *, plan_service, engine, timeout_seconds=90, execution_service=None, skill_library=None,
+                 model_registry: CloudModelRegistry | None = None):
+        self.model_registry = model_registry
         self.skill_library = skill_library
         self.sessions=session_factory
         self.plan_service=plan_service
@@ -100,6 +103,8 @@ class ConversationService:
                 'analysis_depth':'quick' if settings.get('analysis_depth') == 'quick' else 'deep'}
 
     def model_profiles(self):
+        if self.model_registry:
+            return self.model_registry.list_public_profiles("conversation")
         settings = getattr(self.engine, 'settings', None)
         if settings is None:
             return [{'id':'default', 'name':'默认模型', 'configured':False,
@@ -184,7 +189,11 @@ class ConversationService:
                   **({'analysis_depth':analysis_depth} if analysis_depth else {})}
         profile = settings['model_profile_id']
         engine = self.engine
-        if profile != 'default':
+        if self.model_registry:
+            engine = copy(engine)
+            engine.settings = self.model_registry.resolve(profile, 'conversation')
+            engine.transport = getattr(engine, 'transport', None) or PublicModelTransport()
+        elif profile != 'default':
             # Never silently send a saved conversation to another provider after a key is removed.
             if not hasattr(engine, 'settings') or profile not in engine.settings.profile_names():
                 raise ConversationConflict('unknown model profile')

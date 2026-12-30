@@ -1,0 +1,76 @@
+.cm-page, .cm-editor {
+  --cm-line: #d7dee9;
+  --cm-muted: #647188;
+  --cm-brand: #2d48df;
+  color: #17243b;
+  font-size: 13px;
+}
+.cm-page .usage-heading, .cm-page header, .cm-inline, .cm-editor footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+  align-items: center;
+}
+.cm-page .usage-heading { margin: 0 0 15px }
+.cm-page .usage-heading h1 { font-size: 24px; margin-bottom: 3px }
+.cm-page small, .cm-page code, .cm-page time, .cm-actions span { display: block; font-size: 12px; color: var(--cm-muted); font-weight: 400 }
+.cm-page .cm-ok, .cm-editor .cm-ok { color: #087d60 }
+.cm-page .cm-danger, .cm-editor .cm-danger { color: #c32b36 }
+.cm-page .cm-blue { color: var(--cm-brand) }
+.cm-page .ant-btn-primary { background: var(--cm-brand) }
+.cm-metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; margin: 12px 0 16px }
+.cm-metrics > div, .cm-layout > section { background: white; border: 1px solid var(--cm-line); border-radius: 8px; min-width: 0; overflow: hidden }
+.cm-metrics > div { padding: 14px 16px; color: var(--cm-muted) }
+.cm-metrics strong { display: block; margin-top: 8px; color: #17243b; font-size: 18px; overflow-wrap: anywhere }
+.cm-metrics small { display: inline; font-size: 14px }
+.cm-layout { display: grid; grid-template-columns: minmax(0,1fr) minmax(220px,21%); gap: 14px; align-items: start }
+.cm-layout header { padding: 12px 14px; border-bottom: 1px solid #e7ebf3 }
+.cm-page h2 { margin: 0; font-size: 16px }
+.cm-page .ant-input-affix-wrapper { width: 165px }
+.cm-page select, .cm-editor select, .cm-editor input[type=number], .cm-editor fieldset button {
+  font: inherit; color: inherit; background: white; border: 1px solid var(--cm-line); border-radius: 6px; padding: 5px 8px; min-height: 32px;
+}
+.cm-scroll { overflow: auto }
+.cm-page table { border-collapse: collapse; width: 100%; min-width: 840px; table-layout: fixed; text-align: left }
+.cm-page th, .cm-page td { padding: 11px 9px; overflow-wrap: anywhere; line-height: 1.5 }
+.cm-page th { background: #f6f8fc; color: #52627b; padding-block: 10px }
+.cm-page th:nth-child(3) { width: 155px }
+.cm-page th:nth-child(4) { width: 96px }
+.cm-page th:nth-child(5) { width: 72px }
+.cm-page th:last-child { width: 256px; padding-left: 16px }
+.cm-page td { border-top: 1px solid #e7ebf3 }
+.cm-page code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.cm-page em { display: inline-block; border: 1px solid #cad5ff; background: #edf1ff; color: var(--cm-brand); font: 12px/18px var(--app-font,sans-serif); border-radius: 4px; margin-right: 4px; padding: 0 5px }
+.cm-page b + em { margin-left: 5px }
+.cm-page .cm-knowledge { color: #087d60; background: #e8f8f3; border-color: #bae7d6 }
+.cm-page .cm-research { color: #7b3b8a; background: #f6edf8; border-color: #e6c8ec }
+.cm-off { background: #f9fafc; color: var(--cm-muted) }
+.cm-off em { background: #f1f3f7; border-color: var(--cm-line); color: inherit }
+.cm-actions { display: grid; grid-template-columns: repeat(4,43px) 66px; align-items: center; color: var(--cm-brand) }
+.cm-actions button { border: 0; padding: 5px 0; background: none; color: inherit; font: inherit; cursor: pointer }
+.cm-actions .cm-muted { color: var(--cm-muted) }
+.cm-actions > * + * { box-shadow: -1px 0 var(--cm-line); text-align: center }
+.cm-actions button:hover { text-decoration: underline }
+.cm-actions button:disabled { opacity: .5; cursor: wait }
+.cm-layout ul { margin: 0; padding: 0 14px; list-style: none; max-height: 540px; overflow: auto }
+.cm-layout li { margin: 12px 0; padding-left: 10px; border-left: 2px solid #14ae87; line-height: 1.6; overflow-wrap: anywhere }
+.cm-layout li.cm-caution { border-color: #ed9a52 }
+.cm-layout time { margin-top: 2px; font-size: 11px }
+.cm-empty { padding: 16px; text-align: center }
+.cm-editor { display: grid; gap: 12px; margin-top: 16px }
+.cm-editor > label, .cm-fields label { display: grid; gap: 5px; min-width: 0 }
+.cm-editor footer { justify-content: flex-end; margin-top: 4px }
+.cm-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 14px }
+.cm-editor fieldset { padding: 0; margin: 0; border: 0 }
+.cm-editor legend { margin-bottom: 6px; font: inherit; border: none }
+.cm-editor fieldset button { min-width: 70px; margin-right: 6px; cursor: pointer }
+.cm-editor fieldset button[aria-pressed=true] { background: #edf1ff; color: var(--cm-brand); border-color: var(--cm-brand) }
+.cm-editor summary { cursor: pointer; color: var(--cm-brand); margin-bottom: 8px }
+.cm-editor p { overflow-wrap: anywhere }
+@media (max-width: 1340px) { .cm-layout { grid-template-columns: minmax(0,1fr) } }
+@media (max-width: 850px) { .cm-metrics { grid-template-columns: repeat(2,minmax(0,1fr)) } }
+@media (max-width: 500px) {
+  .cm-fields { grid-template-columns: minmax(0,1fr) }
+  .cm-metrics > div { padding: 10px }
+  .cm-metrics strong { font-size: 15px }
+}

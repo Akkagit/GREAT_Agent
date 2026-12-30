@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SolverConfigurationWorkspace } from '../pages/SolverConfigurationWorkspace'
 import { matchSolverInputs, type SolverCatalog, type SolverDraft } from '../api/solverConfigurations'
 
@@ -32,6 +32,47 @@ beforeEach(() => {
 })
 
 describe('solver configuration workbench', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('grows the assistant input without field-sizing and shrinks it after clearing', async () => {
+    vi.stubGlobal('CSS', { ...window.CSS, supports: () => false })
+    vi.stubGlobal('innerHeight', 670)
+    render(<Harness initial="config-1" />)
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '描述参数修改' })
+    await waitFor(() => expect(input).toBeEnabled())
+    expect(input).not.toHaveAttribute('rows', '3')
+    // jsdom has no layout. Only a reset to auto lets scrollHeight shrink.
+    Object.defineProperty(input, 'scrollHeight', { get: () =>
+      Math.max(52, input.value.split('\n').length * 24, parseFloat(input.style.height) || 0),
+    })
+    const change = (value: string) => fireEvent.change(input, { target: { value } })
+    change('采样')
+    expect(input.style.height).toBe('52px')
+    change('采样\n测站\n时段')
+    expect(input).toHaveValue('采样\n测站\n时段')
+    expect(input.style.height).toBe('72px')
+    change('采样\n'.repeat(12))
+    expect(parseFloat(input.style.height)).toBeCloseTo(160.8)
+    for (const [viewport, cap] of [[400, 110], [900, 216], [1200, 220]]) {
+      vi.stubGlobal('innerHeight', viewport)
+      fireEvent.resize(window)
+      expect(input.style.height).toBe(`${cap}px`)
+    }
+    change('')
+    expect(input).toHaveValue('')
+    expect(input.style.height).toBe('52px')
+  })
+
+  it('leaves the assistant height to native field-sizing when supported', async () => {
+    vi.stubGlobal('CSS', { ...window.CSS, supports: (property: string, value: string) =>
+      property === 'field-sizing' && value === 'content' })
+    render(<Harness initial="config-1" />)
+    const input = screen.getByRole('textbox', { name: '描述参数修改' })
+    await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value: '采样\n测站\n时段' } })
+    expect(input.style.height).toBe('')
+  })
+
   it('selects program and task before loading a case and displays UPD-specific inputs', async () => {
     const user = userEvent.setup(); render(<Harness />)
     await user.click(await screen.findByRole('button', { name: /GREAT-UPD/ }))

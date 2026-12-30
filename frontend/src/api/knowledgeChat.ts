@@ -95,7 +95,7 @@ async function request<T>(path: string, method = 'GET', body?: unknown, signal?:
   return value as T
 }
 export const knowledgeChatApi = {
-  models: (signal?: AbortSignal) => request<{ items: KnowledgeModelProfile[] }>('/model-profiles', 'GET', undefined, signal),
+  models: (signal?: AbortSignal) => request<{ items: KnowledgeModelProfile[]; service_enabled?: boolean }>('/model-profiles', 'GET', undefined, signal),
   testModel: (id: string, signal?: AbortSignal) => request<{ configured?: boolean; ok?: boolean; message?: string; status?: string }>(`/model-profiles/${pathId(id)}/test`, 'POST', {}, signal),
   list: (baseId: string, signal?: AbortSignal) => request<{ items: KnowledgeConversation[] }>(baseId ? `/conversations?base_id=${pathId(baseId)}` : '/conversations?unbound=true', 'GET', undefined, signal),
   create: (binding: Omit<KnowledgeBinding, 'binding_revision'>, signal?: AbortSignal) => request<KnowledgeConversation>('/conversations', 'POST', binding, signal),

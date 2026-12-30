@@ -19,6 +19,8 @@ from great_agent.adapters.model_provider import (
     ModelTimeout,
     ModelErrorCategory,
 )
+from great_agent.cloud_models import CloudModelRegistry, PublicModelTransport
+from great_agent.adapters.agentscope_model import AgentScopeModelProvider
 from great_agent.domain.plans import ExperimentSpec
 from great_agent.services.plan_service import FieldDiff, PlanService, diff_specs
 
@@ -53,14 +55,19 @@ class ChatProposal:
 
 class ChatService:
     def __init__(
-        self, *, plan_service: PlanService, provider: ModelProvider
+        self, *, plan_service: PlanService, provider: ModelProvider, model_registry: CloudModelRegistry | None = None
     ) -> None:
         self.plan_service = plan_service
         self.provider = provider
+        self.model_registry = model_registry
 
     async def propose(
         self, experiment_id: UUID, message: str, *, request_id: str | None = None
     ) -> ChatProposal:
+        provider = self.provider
+        if self.model_registry:
+            settings = self.model_registry.resolve('default', 'conversation')
+            provider = AgentScopeModelProvider(settings, transport=getattr(provider, '_transport', None) or PublicModelTransport())
         started = stage_started = perf_counter()
         stage = "plan_load"
         timings: dict[str, float] = {}
@@ -76,7 +83,7 @@ class ChatService:
             stage, stage_started = "model_request", perf_counter()
             _log_stage(request_id=request_id, experiment_id=experiment_id,
                        stage=stage, event="started")
-            untrusted = await self.provider.propose_plan(message, current)
+            untrusted = await provider.propose_plan(message, current)
             timings[f"{stage}_ms"] = (perf_counter() - stage_started) * 1000
             _log_stage(request_id=request_id, experiment_id=experiment_id,
                        stage=stage, event="completed", elapsed_ms=timings[f"{stage}_ms"])

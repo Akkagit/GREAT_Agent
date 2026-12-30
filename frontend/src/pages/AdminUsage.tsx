@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Alert, Button, Select, Table, Tag } from 'antd'
 import './AdminUsage.css'
+import { AdminModels } from './AdminModels'
 
 type Summary = { requests:number; input_tokens:number|null; output_tokens:number|null; cache_ratio:number|null; p95_ms:number|null; p95_first_ms:number|null; avg_first_ms:number|null; success_rate:number|null; usage_known:number }
 type Point = Summary & {date:string}
@@ -27,7 +28,9 @@ function UsageChart({points,latency=false}:{points:Point[];latency?:boolean}) {
   </svg>
 }
 
-export function AdminUsage({onBack}:{onBack:()=>void}) {
+type AdminPage = 'usage' | 'models'
+export function AdminUsage({onBack, page: activePage='usage', onPage}:{onBack:()=>void; page?:AdminPage; onPage?:(page:AdminPage)=>void}) {
+  const models = activePage === 'models'
   const [section,setSection]=useState('调用概览')
   const [start,setStart]=useState(()=>dateString(new Date(Date.now()-6*86400000)))
   const [end,setEnd]=useState(()=>dateString(new Date()))
@@ -36,6 +39,7 @@ export function AdminUsage({onBack}:{onBack:()=>void}) {
   const [data,setData]=useState<Data|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(true)
   const params = new URLSearchParams({start,end,module,account,model,skill,interval,page:String(page),size:'20'}).toString()
   useEffect(()=>{
+    if (models) return
     const controller=new AbortController()
     let active=true
     const timer=window.setTimeout(()=>controller.abort(),15000)
@@ -48,7 +52,7 @@ export function AdminUsage({onBack}:{onBack:()=>void}) {
       .catch(e=>{if(active){setData(null);setError(e instanceof Error?e.message:'看板读取失败。')}})
       .finally(()=>{window.clearTimeout(timer);if(active)setLoading(false)})
     return()=>{active=false;controller.abort();window.clearTimeout(timer)}
-  },[params,revision])
+  },[params,revision,models])
   function days(n:number){setStart(dateString(new Date(Date.now()-(n-1)*86400000)));setEnd(dateString(new Date()));setPage(1)}
   const columns=[
     {title:'时间',dataIndex:'started',render:(v:string)=>new Date(v).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})},
@@ -62,9 +66,14 @@ export function AdminUsage({onBack}:{onBack:()=>void}) {
     {title:'请求状态',dataIndex:'status',render:(v:string)=><Tag color={v==='succeeded'?'green':v==='running'?'blue':'orange'}>{labels[v]||v}</Tag>},
   ]
   return <main className="admin-usage" aria-label="管理看板">
-    <aside aria-label="看板导航">{['调用概览','调用明细','账号统计','模型与技能'].map((item,i)=><button key={item} onClick={()=>setSection(item)} aria-current={section===item?'page':undefined}><span aria-hidden="true">{['▥','☷','♙','◇'][i]}</span>{item}</button>)}</aside>
+    <aside aria-label="看板导航"><strong>数据看板</strong>{['调用概览','调用明细','账号统计','模型与技能'].map((item,i)=><button key={item} onClick={()=>{setSection(item); if(models) onPage?.('usage')}} aria-current={!models && section===item?'page':undefined}><span aria-hidden="true">{['▥','☷','♙','◇'][i]}</span>{item}</button>)}
+      <strong>平台配置</strong>
+      <button aria-current={models?'page':undefined} onClick={()=>onPage?.('models')}><span aria-hidden="true">⚙</span>云端模型管理</button>
+      <a href="/admin/accounts">账号管理 ↗</a>
+    </aside>
     <div className="usage-content">
       <Button type="link" onClick={onBack}>← 返回工作区</Button>
+      {models ? <AdminModels /> : <>
       <div className="usage-heading"><h1>管理看板</h1><Button href={`/api/v1/admin/usage?${params}&export=true`} disabled={loading||!!error}>导出统计 ↓</Button></div>
       <div className="usage-filters">
         <input aria-label="开始日期" type="date" value={start} onChange={e=>{setStart(e.target.value);setPage(1)}}/><span>—</span><input aria-label="结束日期" type="date" value={end} onChange={e=>{setEnd(e.target.value);setPage(1)}}/>
@@ -87,6 +96,7 @@ export function AdminUsage({onBack}:{onBack:()=>void}) {
         {section==='模型与技能'&&<section className="usage-table"><h2>模型统计</h2><Table rowKey="name" dataSource={data.groups.model} columns={[{title:'模型',dataIndex:'name'},{title:'模型请求',dataIndex:'requests'},{title:'输入 tokens',dataIndex:'input_tokens',render:number},{title:'输出 tokens',dataIndex:'output_tokens',render:number},{title:'缓存输入占比',dataIndex:'cache_ratio',render:percent}]}/><h2>技能</h2><p>使用上方技能筛选查看关联调用；同一请求选择多个技能时按一次调用统计。</p>{data.options.skills.map(s=><Button key={s.id} onClick={()=>{setSkill(s.id);setPage(1);setSection('调用明细')}}>{s.name}</Button>)}</section>}
       </>}
       {!data&&loading&&<p role="status">正在读取调用记录…</p>}
+      </>}
     </div>
   </main>
 }

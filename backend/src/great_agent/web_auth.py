@@ -483,6 +483,9 @@ class AuthMiddleware:
         request = Request(scope)
         token = request.cookies.get(COOKIE, "")
         user = None if site_file else await run_in_threadpool(self.store.session, token)
+        if path.startswith("/api/v1/admin/models") and (user is None or user["role"] != "admin"):
+            await error_response(403, "此操作仅限管理员。")(scope, receive, send)
+            return
         if not public and user is None:
             navigate = (scope["method"] == "GET" and not path.startswith("/api/") and
                         (path in {"/", "/account", "/admin/accounts"} or "text/html" in headers.get("accept", "")))
@@ -584,6 +587,7 @@ def install_web_auth(app, project_root, *, database_path=None, local_port=8765, 
         # An already enrolled instance must not silently revert to password-only sign-up.
         with store.connect() as db:
             registration_enabled = not has_sms(db)
+    app.state.web_auth_store = store
     app.add_middleware(AuthMiddleware, store=store, hosts=hosts, public_paths=public_paths)
 
     def clear_cookie(response, request):

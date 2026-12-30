@@ -48,7 +48,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   ensureConversation: (experimentId:string|null,newConversation=false) => request<ConversationDetail>('/conversations', {method:'POST',body:JSON.stringify({experiment_id:experimentId,...(newConversation?{new_conversation:true}:{})})}),
   listConversations: (experimentId:string|null) => request<ConversationSummary[]>(`/conversations${experimentId?`?experiment_id=${encodeURIComponent(experimentId)}`:''}`),
-  conversationModels: () => request<{items:ConversationModel[]}>('/conversations/model-profiles'),
+  conversationModels: () => request<{items:ConversationModel[]; service_enabled?: boolean}>('/conversations/model-profiles'),
   getConversation: (id:string) => request<ConversationDetail>(`/conversations/${id}`),
   renameConversation: (id: string, title: string) => request<RenamedTitle>(`/conversations/${encodeURIComponent(id)}/title`, { method: 'PATCH', body: JSON.stringify({ title }) }),
   sendConversationMessage: (id:string,message:string,clientRequestId:string,signal?:AbortSignal,executionPreviewId?:string,settings?:ConversationSettings & { skill_ids?: string[] }) => request<ConversationTurn>(`/conversations/${id}/messages`,{method:'POST',body:JSON.stringify({message,client_request_id:clientRequestId,...settings,...(executionPreviewId!==undefined?{execution_preview_id:executionPreviewId}:{})}),signal}),

@@ -77,24 +77,26 @@ async def test_shared_menus_and_probe_never_publish_secrets(config):
     sent = []
     def probe(request):
         sent.append(request)
-        return httpx.Response(200, json=completion("OK")) if len(sent) == 1 else httpx.Response(
+        return httpx.Response(200, json=completion("OK")) if len(sent) <= 2 else httpx.Response(
             401, json={"error": "invalid fixture-deepseek"})
     app.state.services.knowledge_chat_service.engine.transport = httpx.MockTransport(probe)
     async with client(app) as api:
         for root in (KB, RS, CHAT):
             result = await api.get(root+"/model-profiles")
             assert [(x["id"],x["configured"]) for x in result.json()["items"]] == [
-                ("default",False), (FLASH,True), (PRO,True)]
+                (FLASH,True), (PRO,True)]
             assert "fixture" not in result.text and "api.deepseek.com" not in result.text
-        assert not (await api.post(KB+"/model-profiles/default/test", json={})).json()["ok"]
+        assert (await api.post(KB+"/model-profiles/default/test", json={})).json()["ok"]
         assert (await api.post(KB+f"/model-profiles/{PRO}/test", json={})).json()["ok"]
         failure = await api.post(KB+f"/model-profiles/{FLASH}/test", json={})
         assert not failure.json()["ok"] and "fixture-deepseek" not in failure.text
-        assert (await api.post(KB+"/model-profiles/arbitrary/test", json={})).status_code == 422
-    assert len(sent) == 2 and sent[0].url == URL
+        missing = await api.post(KB+"/model-profiles/arbitrary/test", json={})
+        assert missing.status_code == 409 and missing.json()["error"]["code"] == "cloud_model_not_found"
+    assert len(sent) == 3 and sent[0].url == URL
+    assert json.loads(sent[1].content)["model"] == PRO
     assert sent[0].headers["Authorization"] == "Bearer fixture-deepseek"
     payload = json.loads(sent[0].content)
-    assert payload["model"] == PRO and payload["thinking"] == {"type":"disabled"}
+    assert payload["model"] == FLASH and payload["thinking"] == {"type":"disabled"}
 
 
 async def test_desktop_knowledge_concurrent_profiles(app):
@@ -113,7 +115,7 @@ async def test_desktop_knowledge_concurrent_profiles(app):
                 "passages":[{"title":"Paper","location":"P1","text":"PPP evidence"}]})
         results = await asyncio.gather(ask("default","quick"), ask(FLASH,"quick"), ask(PRO,"deep"))
         assert all(r.status_code == 200 and "[S1]" in r.json()["answer"] for r in results)
-        assert (await ask("arbitrary", "quick")).status_code == 422
+        assert (await ask("arbitrary", "quick")).status_code == 409
     assert sent[FLASH] == (URL, "Bearer fixture-deepseek", {"type":"disabled"})
     assert sent[PRO] == (URL, "Bearer fixture-deepseek", {"type":"enabled"})
     assert sent["glm-4.7"] == ("https://open.bigmodel.cn/api/paas/v4/chat/completions",

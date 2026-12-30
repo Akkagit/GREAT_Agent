@@ -109,14 +109,19 @@ const labels: Record<string, string> = {
 
 /* ── 主组件 ──────────────────────────────────────────────────── */
 
+function adminPage(): 'usage' | 'models' | false {
+  const value = new URLSearchParams(window.location.search).get('admin')
+  return value === 'usage' || value === 'models' ? value : false
+}
+
 function App({ localWorkbench = false }: { localWorkbench?: boolean }) {
-  const [dashboard,setDashboard]=useState(()=>new URLSearchParams(window.location.search).get('admin')==='usage')
-  function showDashboard(value:boolean){
+  const [dashboard,setDashboard]=useState(adminPage)
+  function showDashboard(value:ReturnType<typeof adminPage>){
     const url=new URL(window.location.href)
-    if(value)url.searchParams.set('admin','usage');else url.searchParams.delete('admin')
+    if(value)url.searchParams.set('admin',value);else url.searchParams.delete('admin')
     window.history.pushState({},'',url);setDashboard(value)
   }
-  useEffect(()=>{const pop=()=>setDashboard(new URLSearchParams(window.location.search).get('admin')==='usage');window.addEventListener('popstate',pop);return()=>window.removeEventListener('popstate',pop)},[])
+  useEffect(()=>{const pop=()=>setDashboard(adminPage());window.addEventListener('popstate',pop);return()=>window.removeEventListener('popstate',pop)},[])
   /* 路由 & 数据状态 */
   const [route, setRoute] = useState(() => ({ ...readLocation(localWorkbench), generation: 0 }))
   // 直接打开配对链接时，不提前初始化后台对话。已打开的工作区则保留其草稿。
@@ -398,16 +403,16 @@ function App({ localWorkbench = false }: { localWorkbench?: boolean }) {
         {!localWorkbench && <DesktopDownload />}
         <SkillsManager key={skillsEntry.visit} label={localWorkbench ? '技能管理' : '工具与技能'} initialConnections={skillsEntry.linked}
           onClose={() => { setSkillsEntry(entry => ({ ...entry, linked: false })); visitWorkspace(route.workspace) }} />
-        <AccountActions onDashboard={()=>showDashboard(true)} onArchive={localWorkbench ? undefined : () => openArchive()} />
+        <AccountActions onDashboard={showDashboard} onArchive={localWorkbench ? undefined : () => openArchive()} />
       </header>
       {researchHandoffError && <Alert role="alert" type="error" title={researchHandoffError} closable onClose={() => setResearchHandoffError(null)} />}
 
       {/* 主内容区 */}
-      {dashboard&&<AdminUsage onBack={()=>showDashboard(false)}/>}
+      {dashboard&&<AdminUsage page={dashboard} onPage={showDashboard} onBack={()=>showDashboard(false)}/>}
       {!localWorkbench && !dashboard && route.workspace === 'archive' && !skillsEntry.linked &&
         <ExperimentArchive experimentId={route.experimentId} fromConfiguration={!!route.configurationId}
           onSelect={openArchive} onResearch={material => void bringToResearch(material)} />}
-      {localWorkbench && <div className="application-workspace" id="workspace-workbench-panel" role="tabpanel" aria-labelledby="workspace-workbench-tab" hidden={dashboard || route.workspace !== 'workbench'}>
+      {localWorkbench && <div className="application-workspace" id="workspace-workbench-panel" role="tabpanel" aria-labelledby="workspace-workbench-tab" hidden={!!dashboard || route.workspace !== 'workbench'}>
       {(workbenchVisited || route.workspace === 'workbench') && (workbenchVisited && route.configurationId && !route.experimentId ? (
         <SolverConfigurationWorkspace configurationId={route.configurationId} history={history} onNavigate={configure} onClose={() => navigate(null)} />
       ) : workbenchVisited && route.experimentId ? (
@@ -433,10 +438,10 @@ function App({ localWorkbench = false }: { localWorkbench?: boolean }) {
           chat={home} />
       ))}
       </div>}
-      <div className="application-workspace application-knowledge-content" id="workspace-knowledge-panel" role="tabpanel" aria-labelledby="workspace-knowledge-tab" hidden={dashboard || route.workspace !== 'knowledge'}>
+      <div className="application-workspace application-knowledge-content" id="workspace-knowledge-panel" role="tabpanel" aria-labelledby="workspace-knowledge-tab" hidden={!!dashboard || route.workspace !== 'knowledge'}>
         {knowledgeVisited && <KnowledgeWorkspace baseId={route.knowledgeBaseId} chatId={route.knowledgeChatId} onLocationChange={navigateKnowledge} fileTitleEdits={fileTitleEdits} />}
       </div>
-      <div className="application-workspace" id="workspace-research-panel" role="tabpanel" aria-labelledby="workspace-research-tab" hidden={dashboard || route.workspace !== 'research'}>
+      <div className="application-workspace" id="workspace-research-panel" role="tabpanel" aria-labelledby="workspace-research-tab" hidden={!!dashboard || route.workspace !== 'research'}>
         {researchVisited && <ResearchWorkspace sessionId={route.researchSessionId} onLocationChange={navigateResearch} fileTitleEdits={fileTitleEdits} />}
       </div>
     </div>

@@ -26,10 +26,14 @@ def packet():
 
 
 @pytest.mark.parametrize("profile", ["default", "secondary"])
-async def test_desktop_request_replay_and_real_worker(research_app, profile):
+async def test_desktop_request_replay_and_real_worker(research_app, profile, monkeypatch):
     service = research_app.state.services.research_service
-    service.model_settings.alternatives = {"secondary": "alternate-research"}
-    expected = service.model_settings.profile_names()[profile]
+    expected = service.model_settings.name
+    if profile == 'secondary':
+        monkeypatch.setattr('great_agent.cloud_models._addresses', lambda url: ['8.8.8.8'])
+        expected = 'alternate-research'
+        service.model_registry.save(dict(id=profile, display_name=profile, provider='test',
+            model_name=expected, base_url='https://model.example.com', api_key='test-key', modules=['research']), 'admin')
     requests = []
 
     def respond(req):
@@ -81,7 +85,8 @@ async def test_desktop_skills_and_model_are_bound_to_the_run(research_app, tmp_p
         sid = (await api.post(ROOT+'/sessions', json={})).json()['id']
         url = ROOT+'/sessions/'+sid+'/desktop-runs'
         body = dict(packet(), skill_ids=[skill['id']], model_profile_id='default')
-        assert (await api.post(url, json=dict(body, model_profile_id='invalid'))).status_code == 422
+        invalid = await api.post(url, json=dict(body, model_profile_id='invalid'))
+        assert invalid.status_code == 409 and invalid.json()['error']['code'] == 'cloud_model_not_found'
         accepted = await api.post(url, json=body)
         assert accepted.status_code == 202, accepted.text
         rid = accepted.json()['id']

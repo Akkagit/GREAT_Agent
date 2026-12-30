@@ -14,6 +14,7 @@ from great_agent.adapters.great_pppflt import RenderedTask
 from great_agent.adapters.agentscope_model import AgentScopeModelProvider
 from great_agent.api.dependencies import AppServices
 from great_agent.app import create_app
+from great_agent.cloud_models import CloudModelRegistry
 from great_agent.config import AppSettings, ConversationSettings
 from great_agent.db.engine import create_engine_and_session_factory
 from great_agent.db.models import Base
@@ -71,7 +72,9 @@ def build_app(
         convergence_hold_seconds=settings.convergence_hold_seconds,
         execution_service=task_service.execution_service,
     )
+    model_registry = CloudModelRegistry(settings.database_path, settings.model)
     chat_service = ChatService(
+        model_registry=model_registry,
         plan_service=plan_service,
         provider=AgentScopeModelProvider(settings.model),
     )
@@ -81,7 +84,7 @@ def build_app(
         from great_agent.runtime.conversation_agent import AgentScopeConversationEngine
         from great_agent.services.conversation_service import ConversationService
         conversation_service = ConversationService(
-            session_factory, plan_service=plan_service,
+            session_factory, model_registry=model_registry, plan_service=plan_service,
             execution_service=task_service.execution_service,
             engine=AgentScopeConversationEngine(
                 settings.model, resource_root=settings.project_root / "config" / "agent",
@@ -123,7 +126,7 @@ def build_app(
                 KnowledgeRetriever(knowledge_repository, settings.knowledge, settings.knowledge.root),
                 KnowledgeChatEngine(settings.model),
                 settings.model,
-                web_search=WebSearch.from_settings(settings),
+                model_registry=model_registry, web_search=WebSearch.from_settings(settings),
                 academic_search=OpenAlexSearch(settings.knowledge.openalex_api_key),
                 skill_library=skill_library,
                 formula_service=FormulaRecognitionService(
@@ -134,7 +137,7 @@ def build_app(
             from great_agent.services.knowledge_translation_service import KnowledgeTranslationService
             knowledge_translation = KnowledgeTranslationService(
                 KnowledgeTranslationRepository(session_factory), settings.model,
-                source_validator=KnowledgeSourceValidator(knowledge_repository, knowledge_service),
+                model_registry=model_registry, source_validator=KnowledgeSourceValidator(knowledge_repository, knowledge_service),
             )
     research_service = None
     if settings.research.enabled:
@@ -144,7 +147,7 @@ def build_app(
         research_service = ResearchService(ResearchRepository(session_factory),
             ResearchMaterials(session_factory, settings, knowledge_service=knowledge_service,
                               retriever=knowledge_chat.retriever if knowledge_chat is not None else None), settings,
-            skill_library=skill_library)
+            skill_library=skill_library, model_registry=model_registry)
     services = AppServices(
         plan_service=plan_service,
         task_service=task_service,
@@ -159,7 +162,7 @@ def build_app(
         research_service=research_service,
         skill_library=skill_library,
     )
-    app = create_app(settings, services=services)
+    app = create_app(settings, services=services, model_registry=model_registry)
     app.state.worker = worker
     app.state.task_repository = repository
     if research_service is not None:

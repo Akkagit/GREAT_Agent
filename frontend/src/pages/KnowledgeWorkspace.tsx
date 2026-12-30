@@ -5,6 +5,7 @@ import { knowledgeChatApi, type KnowledgeBinding, type KnowledgeConversation, ty
 import { BaseWorkspace } from '../components/KnowledgeLibrary'
 import { activeSkillDraft } from '../components/useSkillSelection'
 import { useTitleEdits } from '../components/useTitleEdits'
+import { useCloudModelRefresh } from '../components/cloudModelSelection'
 import { KnowledgeChat } from '../components/KnowledgeChat'
 import { KnowledgeSourcePanel } from '../components/KnowledgeSourcePanel'
 import { LibraryCreate } from '../components/LibraryCreate'
@@ -23,6 +24,13 @@ export function KnowledgeWorkspace({ baseId, chatId, onLocationChange, fileTitle
   const [selected, setSelected] = useState(baseId ?? '')
   const [canShare, setCanShare] = useState(false)
   const [profiles, setProfiles] = useState<KnowledgeModelProfile[]>([])
+  const [serviceEnabled, setServiceEnabled] = useState<boolean>()
+  const refresh = useCallback(() => {
+    knowledgeChatApi.models().then(result => {
+      setProfiles(result.items); setServiceEnabled(result.service_enabled)
+    }).catch(() => setError('模型列表读取失败，请刷新重试。'))
+  }, [])
+  useCloudModelRefresh(refresh)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const saved = useRef(new Map<string, LibraryState>())
@@ -38,7 +46,7 @@ export function KnowledgeWorkspace({ baseId, chatId, onLocationChange, fileTitle
         setBases(items); setCanShare(can_create_shared === true)
         if (route.current.baseId === undefined && !route.current.chatId && items.length) { setSelected(items[0].id); onLocationChange(items[0].id, undefined) }
       } else setError(String(library.reason))
-      if (models.status === 'fulfilled') setProfiles(models.value.items)
+      if (models.status === 'fulfilled') { setProfiles(models.value.items); setServiceEnabled(models.value.service_enabled) }
       else setError(String(models.reason))
       setLoading(false)
     })
@@ -48,13 +56,13 @@ export function KnowledgeWorkspace({ baseId, chatId, onLocationChange, fileTitle
   }, [])
   function changeBase(id: string) { setSelected(id); onLocationChange(id, saved.current.get(id)?.chatId) }
   function updateBase(base: KnowledgeBase) { setBases(rows => [...rows.filter(row => row.id !== base.id), base]) }
-  return <LibraryView key={selected} id={selected} chatId={chatId} bases={bases} profiles={profiles} canShare={canShare} loading={loading} initialError={error}
+  return <LibraryView key={selected} id={selected} chatId={chatId} bases={bases} profiles={profiles} serviceEnabled={serviceEnabled} canShare={canShare} loading={loading} initialError={error}
     initial={saved.current.get(selected)} remember={state => saved.current.set(selected, state)} changeBase={changeBase}
     onChat={id => onLocationChange(selected, id)} updateBase={updateBase} fileTitleEdits={fileTitleEdits} />
 }
 
-function LibraryView({ id, chatId, bases, profiles, canShare, loading, initialError, initial, remember, changeBase, onChat, updateBase, fileTitleEdits }: {
-  id: string; chatId?: string; bases: KnowledgeBase[]; profiles: KnowledgeModelProfile[]; canShare: boolean; loading: boolean; initialError: string
+function LibraryView({ id, chatId, bases, profiles, serviceEnabled, canShare, loading, initialError, initial, remember, changeBase, onChat, updateBase, fileTitleEdits }: {
+  id: string; chatId?: string; bases: KnowledgeBase[]; profiles: KnowledgeModelProfile[]; serviceEnabled?: boolean; canShare: boolean; loading: boolean; initialError: string
   initial?: LibraryState; remember: (state: LibraryState) => void; changeBase: (id: string) => void; onChat: (chat?: string) => void; updateBase: (base: KnowledgeBase) => void
   fileTitleEdits?: ReturnType<typeof useTitleEdits>
 }) {
@@ -254,7 +262,7 @@ function LibraryView({ id, chatId, bases, profiles, canShare, loading, initialEr
         onCreated={next => { updateBase(next); setCreating(null); changeBase(next.id) }} />}
       <div id="kw-chat-panel" role="tabpanel" aria-labelledby="kw-chat-tab" hidden={!!creating || view !== 'chat'}><KnowledgeChat baseId={id} baseName={base?.name} chatId={chatId} newDraftId={draft} documentTitles={documentTitles}
         scopeLoading={unavailable > 0 || Boolean(id) && !documentsLoaded && (ids.length > 0 || scope === 'all_enabled')} scopeLabel={unavailable ? '所选范围待确认' : !documentsLoaded && (ids.length > 0 || scope === 'all_enabled') ? '正在核对文献范围' : selected.length ? (scope === 'all_enabled' ? '全库 ' : '已选 ') + selected.length + ' 篇文献' : '普通对话'} binding={{ base_id: id || null, scope_mode: scope, document_ids: scope === 'selected' ? selected : [], model_profile_id: model }}
-        profiles={profiles} onModelChange={setModel} onRestoreBinding={restore} onCreated={chat => { onChat(chat.id); history(chat) }} onUpdated={history} onTitleRenamed={rememberTitle} onNew={newConversation} onSource={value => { setOpenedId(null); setSource(value); setMobile(value ? 'source' : 'chat') }} /></div>
+        profiles={profiles} serviceEnabled={serviceEnabled} onModelChange={setModel} onRestoreBinding={restore} onCreated={chat => { onChat(chat.id); history(chat) }} onUpdated={history} onTitleRenamed={rememberTitle} onNew={newConversation} onSource={value => { setOpenedId(null); setSource(value); setMobile(value ? 'source' : 'chat') }} /></div>
       <div id="kw-parsing-panel" role="tabpanel" aria-labelledby="kw-parsing-tab" hidden={!!creating || view !== 'parsing'}>
         {base?.can_manage === true && base.visibility === 'shared' && base.publication_status === 'draft' && <div className="kw-publish">{partialNeeded && <Checkbox checked={partial} onChange={e => setPartial(e.target.checked)}>仅发布成功文献</Checkbox>}
           <Button loading={publishing} disabled={!ready.length || (partialNeeded && !partial) || documents.some(row => row.enabled && ['queued','parsing','indexing'].includes(row.latest_job?.status ?? row.status))} onClick={() => void publish()}>发布共享文献库</Button></div>}
